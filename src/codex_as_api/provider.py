@@ -2430,9 +2430,11 @@ def _validate_added_response_output_item(item: dict[str, Any]) -> None:
         raise ChatGPTOAuthProtocolError("custom_tool_call is not supported by the public tool contract")
     _validate_response_item_optional_fields(item, item_type)
     if item_type == "function_call":
-        for field in ("name", "arguments", "call_id"):
-            if not isinstance(item.get(field), str):
-                raise ChatGPTOAuthProtocolError(f"response.output_item.added {item_type} requires string {field}")
+        for field_name in ("name", "arguments", "call_id"):
+            if not isinstance(item.get(field_name), str):
+                raise ChatGPTOAuthProtocolError(
+                    f"response.output_item.added {item_type} requires string {field_name}"
+                )
         return
     if item_type == "message":
         if not isinstance(item.get("role"), str) or not isinstance(item.get("content"), list):

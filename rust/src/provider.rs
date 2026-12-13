@@ -29,7 +29,7 @@ pub const CHATGPT_OAUTH_DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-ap
 // total lifetime cutoff, so active long-lived SSE responses remain valid.
 pub const CHATGPT_OAUTH_DEFAULT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5 * 60);
-pub(crate) const MODEL_CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const MODEL_CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub const REMOTE_COMPACTION_MARKER: &str = "[Remote Responses compacted history]";
 #[cfg(test)]
 const CODEX_UPSTREAM_CONTRACT_JSON: &str =
@@ -62,9 +62,15 @@ fn ensure_catalog_account_unchanged(
 
 fn catalog_error_from_refresh(error: AuthError) -> CatalogError {
     match error {
-        AuthError::RefreshUpstreamHttp { status, message } => {
-            CatalogError::RefreshUpstreamHttp { status, message }
-        }
+        AuthError::RefreshUpstreamHttp {
+            status,
+            message,
+            retry_after,
+        } => CatalogError::UpstreamHttp {
+            status,
+            message,
+            retry_after,
+        },
         AuthError::RefreshTransport(message) => CatalogError::RefreshTransport(message),
         AuthError::RefreshProtocol(message) => CatalogError::RefreshProtocol(message),
         AuthError::Internal(message) => CatalogError::Internal(message),
@@ -931,7 +937,11 @@ pub enum ProviderError {
     #[error("{0}")]
     Request(String),
     #[error("{message}")]
-    UpstreamHttp { status: u16, message: String },
+    UpstreamHttp {
+        status: u16,
+        message: String,
+        retry_after: Option<reqwest::header::HeaderValue>,
+    },
     #[error("{0}")]
     UpstreamTransport(String),
     #[error("{0}")]
@@ -945,9 +955,15 @@ pub enum ProviderError {
 impl From<AuthError> for ProviderError {
     fn from(error: AuthError) -> Self {
         match error {
-            AuthError::RefreshUpstreamHttp { status, message } => {
-                Self::UpstreamHttp { status, message }
-            }
+            AuthError::RefreshUpstreamHttp {
+                status,
+                message,
+                retry_after,
+            } => Self::UpstreamHttp {
+                status,
+                message,
+                retry_after,
+            },
             AuthError::RefreshTransport(message) => Self::UpstreamTransport(message),
             AuthError::RefreshProtocol(message) => Self::UpstreamProtocol(message),
             AuthError::Internal(message) => Self::Request(message),
@@ -1163,6 +1179,7 @@ pub struct ChatGPTOAuthProvider {
     pub base_url: String,
     pub auth_json_path: Option<String>,
     pub timeout: std::time::Duration,
+    pub catalog_timeout: std::time::Duration,
     response_chains: ResponseChainStore,
     model_catalog: ModelCatalogCache,
     version_resolver: crate::codex_version::CodexVersionResolver,
@@ -1175,11 +1192,22 @@ impl ChatGPTOAuthProvider {
         auth_json_path: Option<String>,
         timeout: Option<std::time::Duration>,
     ) -> Result<Self, ProviderError> {
-        Self::with_catalog_ttl(
+        Self::new_with_catalog_timeout(model, base_url, auth_json_path, timeout, None)
+    }
+
+    pub fn new_with_catalog_timeout(
+        model: String,
+        base_url: String,
+        auth_json_path: Option<String>,
+        timeout: Option<std::time::Duration>,
+        catalog_timeout: Option<std::time::Duration>,
+    ) -> Result<Self, ProviderError> {
+        Self::with_catalog_options(
             model,
             base_url,
             auth_json_path,
             timeout,
+            catalog_timeout,
             DEFAULT_CATALOG_TTL,
         )
     }
@@ -1193,17 +1221,39 @@ impl ChatGPTOAuthProvider {
         self
     }
 
-    fn with_catalog_ttl(
+    fn with_catalog_options(
         model: String,
         base_url: String,
         auth_json_path: Option<String>,
         timeout: Option<std::time::Duration>,
+        catalog_timeout: Option<std::time::Duration>,
         catalog_ttl: std::time::Duration,
     ) -> Result<Self, ProviderError> {
         let timeout = timeout.unwrap_or(CHATGPT_OAUTH_DEFAULT_TIMEOUT);
         if timeout.is_zero() {
             return Err(ProviderError::InvalidRequest(
                 "provider timeout must be greater than zero".to_string(),
+            ));
+        }
+        let catalog_timeout = match catalog_timeout {
+            Some(value) => value,
+            None => match std::env::var("CODEX_AS_API_CATALOG_TIMEOUT_SECONDS") {
+                Err(std::env::VarError::NotPresent) => MODEL_CATALOG_TIMEOUT,
+                value => value
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<f64>().ok())
+                    .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+                    .ok_or_else(|| {
+                        ProviderError::InvalidRequest(
+                            "CODEX_AS_API_CATALOG_TIMEOUT_SECONDS must be a positive finite number"
+                                .to_string(),
+                        )
+                    })?,
+            },
+        };
+        if catalog_timeout.is_zero() {
+            return Err(ProviderError::InvalidRequest(
+                "catalog_timeout must be positive".to_string(),
             ));
         }
         if catalog_ttl.is_zero() {
@@ -1263,6 +1313,7 @@ impl ChatGPTOAuthProvider {
             base_url,
             auth_json_path,
             timeout,
+            catalog_timeout,
             response_chains: ResponseChainStore::new(RESPONSE_CHAIN_CAPACITY),
             model_catalog: ModelCatalogCache::new(catalog_ttl),
             version_resolver: crate::codex_version::default_codex_version_resolver().clone(),
@@ -1277,7 +1328,7 @@ impl ChatGPTOAuthProvider {
         timeout: Option<std::time::Duration>,
         catalog_ttl: std::time::Duration,
     ) -> Result<Self, ProviderError> {
-        Self::with_catalog_ttl(model, base_url, auth_json_path, timeout, catalog_ttl)
+        Self::with_catalog_options(model, base_url, auth_json_path, timeout, None, catalog_ttl)
     }
 
     pub fn model_catalog_snapshot(&self) -> Result<Arc<ModelCatalogSnapshot>, ProviderError> {
@@ -1298,17 +1349,20 @@ impl ChatGPTOAuthProvider {
                     "model catalog response is invalid: {message}"
                 )),
                 CatalogError::Auth(message) => ProviderError::Auth(AuthError::OAuth(message)),
-                CatalogError::RefreshUpstreamHttp { status, message } => {
-                    ProviderError::UpstreamHttp { status, message }
-                }
                 CatalogError::RefreshTransport(message) => {
                     ProviderError::UpstreamTransport(message)
                 }
                 CatalogError::RefreshProtocol(message) => ProviderError::UpstreamProtocol(message),
                 CatalogError::Internal(message) => ProviderError::Request(message),
-                CatalogError::UpstreamHttp { status, message } => {
-                    ProviderError::UpstreamHttp { status, message }
-                }
+                CatalogError::UpstreamHttp {
+                    status,
+                    message,
+                    retry_after,
+                } => ProviderError::UpstreamHttp {
+                    status,
+                    message,
+                    retry_after,
+                },
                 CatalogError::Request(message) => ProviderError::CatalogUnavailable(format!(
                     "model catalog request failed: {message}"
                 )),
@@ -1402,7 +1456,7 @@ impl ChatGPTOAuthProvider {
                 builder = builder.header(name.as_str(), value.as_str());
             }
             builder = builder.header(reqwest::header::ACCEPT, "application/json");
-            builder = builder.timeout(MODEL_CATALOG_TIMEOUT);
+            builder = builder.timeout(self.catalog_timeout);
             let response = builder.send().map_err(|error| {
                 CatalogError::Request(auth::redact_text(
                     &error.to_string(),
@@ -1426,10 +1480,12 @@ impl ChatGPTOAuthProvider {
                     .text()
                     .map_err(|error| CatalogError::UpstreamHttp {
                         status: 401,
+                        retry_after: None,
                         message: format!("HTTP 401 and failed to read error body: {error}"),
                     })?;
                 return Err(CatalogError::UpstreamHttp {
                     status: 401,
+                    retry_after: None,
                     message: format!(
                         "ChatGPT OAuth upstream returned HTTP 401 after one refresh: {}",
                         auth::redact_text(
@@ -1445,9 +1501,14 @@ impl ChatGPTOAuthProvider {
                 });
             }
             if !status.is_success() {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .cloned();
                 let body = response.text().map_err(|error| {
                     CatalogError::UpstreamHttp {
                         status: status.as_u16(),
+                        retry_after: retry_after.clone(),
                         message: format!(
                             "ChatGPT OAuth model catalog request failed: HTTP {} and could not read the error body: {error}",
                             status.as_u16()
@@ -1456,6 +1517,7 @@ impl ChatGPTOAuthProvider {
                 })?;
                 return Err(CatalogError::UpstreamHttp {
                     status: status.as_u16(),
+                    retry_after,
                     message: format!(
                         "ChatGPT OAuth model catalog request failed: HTTP {}: {}",
                         status.as_u16(),
@@ -3236,6 +3298,7 @@ impl ChatGPTOAuthProvider {
                     continue;
                 }
                 if !status.is_success() {
+                    let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
                     let body_text = tokio::select! {
                         body = tokio::time::timeout(self.timeout, response.text()) => body,
                         () = wait_for_cancellation(cancellation.clone()) => {
@@ -3246,6 +3309,7 @@ impl ChatGPTOAuthProvider {
                     }
                     .map_err(|_| ProviderError::UpstreamHttp {
                         status: status.as_u16(),
+                        retry_after: retry_after.clone(),
                         message: format!(
                             "ChatGPT OAuth request failed: HTTP {} and the error body exceeded its total timeout",
                             status.as_u16(),
@@ -3254,6 +3318,7 @@ impl ChatGPTOAuthProvider {
                     .map_err(|error| {
                         ProviderError::UpstreamHttp {
                             status: status.as_u16(),
+                            retry_after: retry_after.clone(),
                             message: format!(
                                 "ChatGPT OAuth request failed: HTTP {} and could not read the error body: {}",
                                 status.as_u16(),
@@ -3263,6 +3328,7 @@ impl ChatGPTOAuthProvider {
                     })?;
                     return Err(ProviderError::UpstreamHttp {
                         status: status.as_u16(),
+                        retry_after,
                         message: format!(
                             "ChatGPT OAuth request failed: HTTP {}: {}",
                             status.as_u16(),
@@ -3383,9 +3449,14 @@ impl ChatGPTOAuthProvider {
                         continue;
                     }
                     if !status.is_success() {
+                        let retry_after = response
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .cloned();
                         let body_text = response.text().map_err(|error| {
                             ProviderError::UpstreamHttp {
                                 status: status.as_u16(),
+                                retry_after: retry_after.clone(),
                                 message: format!(
                                     "ChatGPT OAuth request failed: HTTP {} and could not read the error body: {}",
                                     status.as_u16(),
@@ -3396,6 +3467,7 @@ impl ChatGPTOAuthProvider {
                         let redacted = auth::redact_text(&body_text, &token_values);
                         return Err(ProviderError::UpstreamHttp {
                             status: status.as_u16(),
+                            retry_after,
                             message: format!(
                                 "ChatGPT OAuth request failed: HTTP {}: {}",
                                 status.as_u16(),
@@ -6842,6 +6914,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(provider.timeout, CHATGPT_OAUTH_DEFAULT_TIMEOUT);
+        assert_eq!(provider.catalog_timeout, MODEL_CATALOG_TIMEOUT);
+    }
+
+    #[test]
+    fn catalog_timeout_is_independent_of_request_timeout() {
+        let provider = |timeout| {
+            ChatGPTOAuthProvider::new_with_catalog_timeout(
+                String::new(),
+                "http://127.0.0.1:1".to_string(),
+                None,
+                None,
+                Some(timeout),
+            )
+        };
+        let custom = std::time::Duration::from_millis(2500);
+        let configured = provider(custom).unwrap();
+        assert_eq!(configured.catalog_timeout, custom);
+        assert_eq!(configured.timeout, CHATGPT_OAUTH_DEFAULT_TIMEOUT);
+        assert!(provider(std::time::Duration::ZERO).is_err());
     }
 
     #[test]

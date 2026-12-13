@@ -5,7 +5,6 @@ import hashlib
 import hmac
 import json
 import os
-import re
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -40,6 +39,7 @@ from .auth import (
     commit_login,
     load_token_data,
     resolve_auth_path,
+    sanitized_error_detail,
     validate_auth_environment,
 )
 from .codex_config import load_codex_config
@@ -295,12 +295,10 @@ def _public_error_message(exc: BaseException) -> str:
         return "ChatGPT OAuth credentials are unavailable; sign in using the codex-as-api login API"
     if isinstance(exc, (ChatGPTOAuthInvalidRequestError, ChatGPTOAuthModelNotFoundError)):
         return str(exc)
-    if isinstance(exc, ChatGPTOAuthCatalogUnavailableError):
-        return "authenticated model catalog is unavailable"
+    if isinstance(exc, (ChatGPTOAuthCatalogUnavailableError, ChatGPTOAuthUpstreamError)):
+        return str(exc)
     if isinstance(exc, ChatGPTOAuthProtocolError):
         return "upstream protocol validation failed"
-    if isinstance(exc, ChatGPTOAuthUpstreamError):
-        return "upstream request failed"
     return "internal server error"
 
 
@@ -607,23 +605,21 @@ def _health_timestamp(value: float | None) -> str | None:
 def _health_error_message(exc: BaseException) -> str:
     if isinstance(exc, (ChatGPTOAuthMissingError, ChatGPTOAuthRefreshError)):
         return "ChatGPT OAuth credentials are unavailable"
-    if isinstance(exc, ChatGPTOAuthCatalogUnavailableError):
-        return "authenticated model catalog is unavailable"
+    if isinstance(exc, (ChatGPTOAuthCatalogUnavailableError, ChatGPTOAuthUpstreamError)):
+        return str(exc)
     if isinstance(exc, ChatGPTOAuthModelNotFoundError):
         return "configured model is unavailable in the authenticated catalog"
     if isinstance(exc, ChatGPTOAuthInvalidRequestError):
         return "health configuration is invalid"
     if isinstance(exc, ChatGPTOAuthProtocolError):
         return "upstream protocol validation failed"
-    if isinstance(exc, ChatGPTOAuthUpstreamError):
-        return "upstream request failed"
     return "health preflight failed"
 
 
 app = FastAPI(
     title="codex-as-api",
     description="Local OpenAI-compatible API server backed by ChatGPT/Codex OAuth.",
-    version="1.0.3",
+    version="1.0.4",
 )
 
 
@@ -860,21 +856,34 @@ async def _management_status() -> JSONResponse:
     return JSONResponse(content={"status": status}, headers={"Cache-Control": "no-store"})
 
 
+def _retry_headers(exc: BaseException) -> dict[str, str]:
+    if isinstance(exc, ChatGPTOAuthUpstreamError) and exc.retry_after:
+        return {"Retry-After": exc.retry_after}
+    return {}
+
+
+def _anthropic_provider_error_response(exc: ChatGPTOAuthError) -> JSONResponse:
+    status = _error_status(exc)
+    return JSONResponse(
+        status_code=status,
+        headers=_retry_headers(exc),
+        content=format_anthropic_error(status, _public_error_message(exc)),
+    )
+
+
 @app.exception_handler(ChatGPTOAuthError)
 async def _chatgpt_oauth_error_handler(request: Request, exc: ChatGPTOAuthError) -> JSONResponse:
-    status = _error_status(exc)
     if request.url.path.startswith("/v1/messages"):
-        return JSONResponse(
-            status_code=status,
-            content=format_anthropic_error(status, _public_error_message(exc)),
-        )
+        return _anthropic_provider_error_response(exc)
+    status = _error_status(exc)
     error_type = _error_type(exc)
     message = _public_error_message(exc)
     if request.url.path == "/v1/images/generations" and isinstance(exc, ChatGPTOAuthProtocolError):
-        detail = re.sub(r"[A-Za-z0-9_-]{32,}", "[redacted]", str(exc))[:500]
+        detail = sanitized_error_detail(str(exc))
         message = f"{message}: {detail}"
     return JSONResponse(
         status_code=status,
+        headers=_retry_headers(exc),
         content={
             "error": {
                 "message": message,
@@ -1920,6 +1929,7 @@ async def health() -> JSONResponse:
     except Exception as exc:  # noqa: BLE001 - health must retain its safe diagnostic schema
         return JSONResponse(
             status_code=503,
+            headers=_retry_headers(exc),
             content={
                 "status": "error",
                 "auth_available": not isinstance(
@@ -1961,6 +1971,7 @@ async def health() -> JSONResponse:
     except Exception as exc:  # noqa: BLE001 - health must retain its safe diagnostic schema
         return JSONResponse(
             status_code=503,
+            headers=_retry_headers(exc),
             content={
                 "status": "error",
                 "auth_available": True,
@@ -2552,11 +2563,7 @@ async def anthropic_count_tokens(http_request: Request) -> JSONResponse:
         context_window = _context_window(capability)
         auto_compact_token_limit = None if context_window is None else _auto_compact_token_limit(capability)
     except ChatGPTOAuthError as exc:
-        status = _error_status(exc)
-        return JSONResponse(
-            status_code=status,
-            content=format_anthropic_error(status, _public_error_message(exc)),
-        )
+        return _anthropic_provider_error_response(exc)
     return JSONResponse(
         content={
             "input_tokens": input_tokens,
@@ -2676,8 +2683,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
         )
         service_tier = _anthropic_service_tier(body)
     except ChatGPTOAuthError as exc:
-        status = _error_status(exc)
-        return JSONResponse(status_code=status, content=format_anthropic_error(status, _public_error_message(exc)))
+        return _anthropic_provider_error_response(exc)
 
     try:
         resolved_model = await run_in_threadpool(
@@ -2687,11 +2693,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
             raw_body=body,
         )
     except ChatGPTOAuthError as exc:
-        status = _error_status(exc)
-        return JSONResponse(
-            status_code=status,
-            content=format_anthropic_error(status, _public_error_message(exc)),
-        )
+        return _anthropic_provider_error_response(exc)
     request_model = resolved_model[1].slug
     nested_request_effort = body.get("reasoning", {}).get("effort") if isinstance(body.get("reasoning"), dict) else None
     allow_disabled_fallback = thinking_disabled and explicit_effort is None and nested_request_effort is None
@@ -2728,11 +2730,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
             _resolved_model=resolved_model,
         )
     except ChatGPTOAuthError as exc:
-        status = _error_status(exc)
-        return JSONResponse(
-            status_code=status,
-            content=format_anthropic_error(status, _public_error_message(exc)),
-        )
+        return _anthropic_provider_error_response(exc)
 
     suppress_thinking_output = thinking_disabled or effective_reasoning_effort in {"none", "disabled"}
 
@@ -2805,11 +2803,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
                 media_type="text/event-stream",
             )
         except ChatGPTOAuthError as exc:
-            status = _error_status(exc)
-            return JSONResponse(
-                status_code=status,
-                content=format_anthropic_error(status, _public_error_message(exc)),
-            )
+            return _anthropic_provider_error_response(exc)
 
     # Non-streaming
     try:
@@ -2839,8 +2833,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
             _prepared_request=prepared_request,
         )
     except ChatGPTOAuthError as exc:
-        status = _error_status(exc)
-        return JSONResponse(status_code=status, content=format_anthropic_error(status, _public_error_message(exc)))
+        return _anthropic_provider_error_response(exc)
 
     request_id = f"msg_{uuid.uuid4().hex[:24]}"
     try:
@@ -2853,11 +2846,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
             thinking_disabled=suppress_thinking_output,
         )
     except ChatGPTOAuthError as exc:
-        status = _error_status(exc)
-        return JSONResponse(
-            status_code=status,
-            content=format_anthropic_error(status, _public_error_message(exc)),
-        )
+        return _anthropic_provider_error_response(exc)
     _append_anthropic_usage_log(
         model=display_client_model,
         backend_model=request_model,

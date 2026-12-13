@@ -36,7 +36,11 @@ pub enum AuthError {
     #[error("{0}")]
     Refresh(String),
     #[error("{message}")]
-    RefreshUpstreamHttp { status: u16, message: String },
+    RefreshUpstreamHttp {
+        status: u16,
+        message: String,
+        retry_after: Option<reqwest::header::HeaderValue>,
+    },
     #[error("{0}")]
     RefreshTransport(String),
     #[error("{0}")]
@@ -933,6 +937,10 @@ fn refresh_from_observed(
         }
         return Err(AuthError::RefreshUpstreamHttp {
             status: status.as_u16(),
+            retry_after: response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .cloned(),
             message: format!(
                 "ChatGPT OAuth token refresh failed: HTTP {}",
                 status.as_u16()

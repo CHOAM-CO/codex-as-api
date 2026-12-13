@@ -104,8 +104,6 @@ pub enum CatalogError {
     Invalid(String),
     #[error("model catalog authentication failed: {0}")]
     Auth(String),
-    #[error("{message}")]
-    RefreshUpstreamHttp { status: u16, message: String },
     #[error("{0}")]
     RefreshTransport(String),
     #[error("{0}")]
@@ -113,7 +111,11 @@ pub enum CatalogError {
     #[error("{0}")]
     Internal(String),
     #[error("{message}")]
-    UpstreamHttp { status: u16, message: String },
+    UpstreamHttp {
+        status: u16,
+        message: String,
+        retry_after: Option<reqwest::header::HeaderValue>,
+    },
     #[error("model catalog request failed: {0}")]
     Request(String),
 }

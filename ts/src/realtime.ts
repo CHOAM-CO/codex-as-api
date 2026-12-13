@@ -309,6 +309,7 @@ export async function createRealtimeCall(
   const voiceSessionId = options.voiceSessionId == null ? undefined : validateVoiceSessionId(options.voiceSessionId);
   const baseUrl = resolveRealtimeBaseUrl(options.baseUrl);
   const auth = await realtimeAuthHeaders(options.authPath, options.versionResolver, mode);
+  const secrets = [auth.token.access_token, auth.token.refresh_token, auth.token.id_token, auth.token.account_id];
 
   const url = mode === "live" ? `${baseUrl}/realtime/calls?${REALTIME_CALL_QUERY}` : `${baseUrl}/realtime/calls`;
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -371,7 +372,7 @@ export async function createRealtimeCall(
           `upstream realtime call creation timed out after ${timeoutMs}ms`,
         );
       }
-      const detail = redactText(String(err), auth.token.access_token);
+      const detail = redactText(String(err), ...secrets);
       throw new ChatGPTOAuthUpstreamError(
         502,
         `upstream realtime call creation failed: ${detail}`,
@@ -379,10 +380,11 @@ export async function createRealtimeCall(
     }
 
     if (!response.ok) {
-      const detail = redactText(text, auth.token.access_token);
+      const detail = redactText(text, ...secrets);
       throw new ChatGPTOAuthUpstreamError(
         response.status,
         `upstream realtime call creation failed: HTTP ${response.status}: ${detail}`,
+        response.headers.get("retry-after"),
       );
     }
   } finally {

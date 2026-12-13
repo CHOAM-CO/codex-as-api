@@ -89,13 +89,15 @@ def response_failure_message(event: dict[str, Any], status: str) -> str:
     error: Any = event.get("error")
     incomplete_details: Any = event.get("incomplete_details")
     if isinstance(response, dict):
-        error = response.get("error", error)
-        incomplete_details = response.get("incomplete_details", incomplete_details)
+        error = response.get("error") or error
+        incomplete_details = response.get("incomplete_details") or incomplete_details
+    if error is None and event.get("type") == "error":
+        error = event
     detail_parts: list[str] = []
     if isinstance(error, dict):
-        message = error.get("message") or error.get("code") or error.get("type")
-        if isinstance(message, str) and message:
-            detail_parts.append(message)
+        for part in (error.get("code") or error.get("type"), error.get("message")):
+            if isinstance(part, str) and part and part not in detail_parts:
+                detail_parts.append(part)
     elif isinstance(error, str) and error:
         detail_parts.append(error)
     if isinstance(incomplete_details, dict):
@@ -104,7 +106,9 @@ def response_failure_message(event: dict[str, Any], status: str) -> str:
             detail_parts.append(reason)
     elif isinstance(incomplete_details, str) and incomplete_details:
         detail_parts.append(incomplete_details)
-    detail = "; ".join(detail_parts) if detail_parts else json.dumps(event, ensure_ascii=False)[:500]
+    detail = "; ".join(detail_parts)
+    if not detail:
+        detail = "no failure detail" if event.get("type") else json.dumps(event, ensure_ascii=False)
     return f"OpenAI protocol response {status}: {detail}"
 
 

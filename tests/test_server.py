@@ -172,7 +172,8 @@ def recording_backend(model_catalog_document) -> Iterator[RecordingBackend]:
             del args
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    # Keep per-test shutdown responsive without changing request timeouts.
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
     host, port = httpd.server_address
     try:
@@ -460,16 +461,52 @@ def test_health_catalog_upstream_401_preserves_upstream_taxonomy(monkeypatch):
     assert body["auth_available"] is True
     assert body["catalog_status"] == "unavailable"
     assert body["error"] == {
-        "message": "upstream request failed",
+        "message": "catalog authentication rejected",
         "type": "upstream_error",
     }
     models_response = test_client.get("/v1/models")
     assert models_response.status_code == 401
     assert models_response.json()["error"] == {
-        "message": "upstream request failed",
+        "message": "catalog authentication rejected",
         "type": "upstream_error",
         "code": "upstream_error",
     }
+
+
+@pytest.mark.parametrize(
+    ("status", "hint", "expected"),
+    [
+        (429, "7", "7"),
+        (503, "Wed, 21 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        (429, "1\r\nx: bad", None),
+        (400, "7", None),
+    ],
+)
+def test_upstream_detail_and_retry_headers(client, monkeypatch, status, hint, expected):
+    import codex_as_api.server as server_mod
+
+    def rejected_catalog():
+        raise ChatGPTOAuthUpstreamError(
+            status,
+            "usage_limit_reached Bearer sentinel eyJabc.xyz.sig " + "a" * 32
+            + ' session-token.0=sentinel token="two sentinel"'
+            + " Cookie: session=sentinel; x=sentinel\n" + "busy " * 150,
+            hint,
+        )
+
+    monkeypatch.setattr(server_mod._provider, "get_model_catalog", rejected_catalog)
+    for response in (
+        client.get("/v1/models"),
+        client.get("/health"),
+        client.post("/v1/messages", json={
+            "model": "claude-sonnet-4-5", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]
+        }),
+    ):
+        assert response.headers.get("retry-after") == expected
+        message = response.json()["error"]["message"]
+        assert len(message) == 500
+        assert message.startswith("usage_limit_reached [redacted]")
+        assert not any(secret in message for secret in ("sentinel", "eyJabc", "xyz.sig", "a" * 32))
 
 
 def test_health_unexpected_failure_keeps_flat_safe_schema(monkeypatch):
@@ -690,7 +727,8 @@ def test_catalog_fetch_uses_pinned_query_and_oauth_headers(
     assert request["path"] == f"{contract['path']}?{contract['client_version_query']}={version}"
     assert snapshot.key == tuple(scope_values[field] for field in contract["cache_scope"])
     assert provider.catalog_ttl == DEFAULT_MODEL_CATALOG_TTL_SECONDS == contract["cache_ttl_seconds"]
-    assert provider.catalog_timeout == DEFAULT_MODEL_CATALOG_TIMEOUT_SECONDS == contract["request_timeout_seconds"]
+    assert provider.catalog_timeout == DEFAULT_MODEL_CATALOG_TIMEOUT_SECONDS == 15.0
+    assert provider.catalog_timeout >= contract["request_timeout_seconds"]
     assert contract["allow_stale_on_refresh_error"] is False
     assert request["headers"]["accept"] == "application/json"
     assert request["headers"]["authorization"].startswith("Bearer ")
@@ -3262,7 +3300,7 @@ def test_openai_runtime_stream_failure_is_reported_in_band(client, monkeypatch, 
         if failure == "response_failed":
             yield {
                 "type": "response.failed",
-                "response": {"error": {"message": "access_token=sentinel"}},
+                "response": {"error": {"code": "context_length_exceeded", "message": "access_token=sentinel"}},
             }
 
     monkeypatch.setattr(server_mod._provider, "_post_sse", failing_sse)
@@ -3278,7 +3316,9 @@ def test_openai_runtime_stream_failure_is_reported_in_band(client, monkeypatch, 
     assert response.status_code == 200
     assert "partial" in response.text
     assert '"error"' in response.text
-    expected = "upstream request failed" if failure == "response_failed" else "upstream protocol validation failed"
+    expected = (
+        "context_length_exceeded; [redacted]" if failure == "response_failed" else "upstream protocol validation failed"
+    )
     assert expected in response.text
     assert "sentinel" not in response.text
     assert "data: [DONE]" not in response.text
@@ -3352,7 +3392,7 @@ def test_anthropic_runtime_stream_failure_is_reported_in_band(client, monkeypatc
         if failure == "response_failed":
             yield {
                 "type": "response.failed",
-                "response": {"error": {"message": "access_token=sentinel"}},
+                "response": {"error": {"code": "context_length_exceeded", "message": "access_token=sentinel"}},
             }
 
     monkeypatch.setattr(server_mod._provider, "_post_sse", failing_sse)
@@ -3371,7 +3411,9 @@ def test_anthropic_runtime_stream_failure_is_reported_in_band(client, monkeypatc
     assert "event: message_start" in response.text
     assert "partial" in response.text
     assert "event: error" in response.text
-    expected = "upstream request failed" if failure == "response_failed" else "upstream protocol validation failed"
+    expected = (
+        "context_length_exceeded; [redacted]" if failure == "response_failed" else "upstream protocol validation failed"
+    )
     assert expected in response.text
     assert "sentinel" not in response.text
 

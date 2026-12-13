@@ -27,15 +27,19 @@ pub fn response_failure_message(event: &Value, status: &str) -> String {
 
     let mut detail_parts: Vec<String> = Vec::new();
 
-    match &error {
+    let error = if error.is_null() && event["type"] == "error" {
+        event
+    } else {
+        &error
+    };
+    match error {
         Value::Object(map) => {
-            let message = map
-                .get("message")
-                .or_else(|| map.get("code"))
-                .or_else(|| map.get("type"));
-            if let Some(Value::String(s)) = message {
-                if !s.is_empty() {
-                    detail_parts.push(s.clone());
+            let code = map.get("code").or_else(|| map.get("type"));
+            for part in [code, map.get("message")].into_iter().flatten() {
+                if let Some(s) = part.as_str() {
+                    if !s.is_empty() && !detail_parts.iter().any(|v| v == s) {
+                        detail_parts.push(s.to_owned());
+                    }
                 }
             }
         }
@@ -60,7 +64,9 @@ pub fn response_failure_message(event: &Value, status: &str) -> String {
         _ => {}
     }
 
-    let detail = if detail_parts.is_empty() {
+    let detail = if detail_parts.is_empty() && event.get("type").is_some() {
+        "no failure detail".to_string()
+    } else if detail_parts.is_empty() {
         serde_json::to_string(event)
             .expect("serde_json::Value must serialize")
             .chars()

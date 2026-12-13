@@ -226,27 +226,65 @@ fn error_response_with_type(
     )
 }
 
+fn with_retry_after(error: &ProviderError, mut response: Response) -> Response {
+    if let ProviderError::UpstreamHttp {
+        status: 429 | 503,
+        retry_after: Some(header),
+        ..
+    } = error
+    {
+        if let Ok(value) = header.to_str() {
+            const HTTP_DATE: &str = "%a, %d %b %Y %H:%M:%S GMT";
+            if (!value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()))
+                || chrono::NaiveDateTime::parse_from_str(value, HTTP_DATE)
+                    .is_ok_and(|date| date.format(HTTP_DATE).to_string() == value)
+            {
+                response
+                    .headers_mut()
+                    .insert(reqwest::header::RETRY_AFTER, header.clone());
+            }
+        }
+    }
+    response
+}
+
+fn sanitized_error_detail(message: &str) -> String {
+    // Redact before truncation so the boundary cannot expose a token prefix.
+    static SECRET: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(concat!(
+            r#"(?i)\b(?:set-|auth[_-])?cookie["']?\s*[:=]\s*["']?[^\r\n"']*"#,
+            r#"|\bbearer\s+[^\s,;"']+"#,
+            r"|\b(?:authorization|(?:(?:access|refresh|id|session|auth|csrf)[_-]?)?token(?:\.\d+)?|",
+            r"api[_-]?key|password|client_secret|chatgpt-account-id)",
+            r#"["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:(?:bearer|basic)\s+)?[^\s,;"']+)"#,
+            r"|\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*|[A-Za-z0-9_-]{32,}",
+        )).unwrap()
+    });
+    SECRET
+        .replace_all(message, "[redacted]")
+        .chars()
+        .take(500)
+        .collect()
+}
+
 fn provider_error_response(error: &ProviderError) -> axum::response::Response {
     let status = map_error_status(error);
-    error_response_with_type(
-        status,
-        public_error_message(error),
-        provider_error_type(error),
+    with_retry_after(
+        error,
+        error_response_with_type(
+            status,
+            public_error_message(error),
+            provider_error_type(error),
+        )
+        .into_response(),
     )
-    .into_response()
 }
 
 fn image_generation_error_response(error: &ProviderError) -> Response {
     let ProviderError::UpstreamProtocol(detail) = error else {
         return provider_error_response(error);
     };
-    static OPAQUE_VALUE: std::sync::LazyLock<fancy_regex::Regex> =
-        std::sync::LazyLock::new(|| fancy_regex::Regex::new(r"[A-Za-z0-9_-]{32,}").unwrap());
-    let detail: String = OPAQUE_VALUE
-        .replace_all(detail, "[redacted]")
-        .chars()
-        .take(500)
-        .collect();
+    let detail = sanitized_error_detail(detail);
     error_response_with_type(
         StatusCode::BAD_GATEWAY,
         format!("{}: {detail}", public_error_message(error)),
@@ -260,12 +298,18 @@ fn public_error_message(error: &ProviderError) -> String {
         ProviderError::Auth(_) => {
             "ChatGPT OAuth credentials are unavailable; use the native login API".to_string()
         }
-        ProviderError::CatalogUnavailable(_) => {
+        ProviderError::CatalogUnavailable(message) if message.is_empty() => {
             "authenticated model catalog is unavailable".to_string()
         }
         ProviderError::UpstreamProtocol(_) => "upstream protocol validation failed".to_string(),
-        ProviderError::UpstreamHttp { .. } | ProviderError::UpstreamTransport(_) => {
-            "upstream request failed".to_string()
+        ProviderError::CatalogUnavailable(message)
+        | ProviderError::UpstreamHttp { message, .. }
+        | ProviderError::UpstreamTransport(message) => {
+            if message.is_empty() {
+                "upstream request failed".to_string()
+            } else {
+                sanitized_error_detail(message)
+            }
         }
         ProviderError::Request(_) => "internal server error".to_string(),
         _ => error.to_string(),
@@ -286,32 +330,35 @@ fn provider_error_type(error: &ProviderError) -> &'static str {
     }
 }
 
-fn health_error_message(error: &ProviderError) -> &'static str {
+fn health_error_message(error: &ProviderError) -> String {
     match error {
         ProviderError::Auth(_) => "ChatGPT OAuth credentials are unavailable",
-        ProviderError::CatalogUnavailable(_) => "authenticated model catalog is unavailable",
+        ProviderError::CatalogUnavailable(_)
+        | ProviderError::UpstreamHttp { .. }
+        | ProviderError::UpstreamTransport(_) => return public_error_message(error),
         ProviderError::ModelNotFound(_) => {
             "configured model is unavailable in the authenticated catalog"
-        }
-        ProviderError::UpstreamHttp { .. } | ProviderError::UpstreamTransport(_) => {
-            "upstream request failed"
         }
         ProviderError::UpstreamProtocol(_) => "upstream protocol validation failed",
         ProviderError::InvalidRequest(_) => "health configuration is invalid",
         ProviderError::Request(_) => "health preflight failed",
     }
+    .to_string()
 }
 
 fn anthropic_provider_error_response(error: &ProviderError) -> axum::response::Response {
     let status = map_error_status(error);
-    (
-        status,
-        Json(format_anthropic_error(
-            status.as_u16(),
-            &public_error_message(error),
-        )),
+    with_retry_after(
+        error,
+        (
+            status,
+            Json(format_anthropic_error(
+                status.as_u16(),
+                &public_error_message(error),
+            )),
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
 fn join_error_response(_error: tokio::task::JoinError) -> axum::response::Response {
@@ -2878,25 +2925,28 @@ async fn health(State(state): State<AppState>) -> axum::response::Response {
         Ok(Ok(snapshot)) => snapshot,
         Ok(Err(error)) => {
             let auth_available = auth_available && !matches!(error, ProviderError::Auth(_));
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "status": "error",
-                    "auth_available": auth_available,
-                    "catalog_status": "unavailable",
-                    "catalog_fetched_at": null,
-                    "catalog_expires_at": null,
-                    "model": null,
-                    "reasoning_effort": null,
-                    "context_window": null,
-                    "auto_compact_token_limit": null,
-                    "error": {
-                        "type": provider_error_type(&error),
-                        "message": health_error_message(&error),
-                    },
-                })),
-            )
-                .into_response();
+            return with_retry_after(
+                &error,
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "status": "error",
+                        "auth_available": auth_available,
+                        "catalog_status": "unavailable",
+                        "catalog_fetched_at": null,
+                        "catalog_expires_at": null,
+                        "model": null,
+                        "reasoning_effort": null,
+                        "context_window": null,
+                        "auto_compact_token_limit": null,
+                        "error": {
+                            "type": provider_error_type(&error),
+                            "message": health_error_message(&error),
+                        },
+                    })),
+                )
+                    .into_response(),
+            );
         }
         Err(_) => {
             return (
@@ -4622,22 +4672,7 @@ async fn anthropic_messages(
         .await
         .map_err(join_error_response)?;
 
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let status_code = match map_error_status(&error) {
-                    StatusCode::UNAUTHORIZED => 401u16,
-                    StatusCode::INTERNAL_SERVER_ERROR => 500u16,
-                    status => status.as_u16(),
-                };
-                let body = format_anthropic_error(status_code, &public_error_message(&error));
-                return Err((
-                    StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                    Json(body),
-                )
-                    .into_response());
-            }
-        };
+        let prepared = prepared.map_err(|error| anthropic_provider_error_response(&error))?;
 
         let cancellation = Arc::new(AtomicBool::new(false));
         let prepared = prepared.cancel_when(cancellation.clone());
@@ -4770,22 +4805,7 @@ async fn anthropic_messages(
         .await
         .map_err(join_error_response)?;
 
-        let response = match result {
-            Ok(response) => response,
-            Err(e) => {
-                let status_code = match map_error_status(&e) {
-                    StatusCode::UNAUTHORIZED => 401u16,
-                    StatusCode::INTERNAL_SERVER_ERROR => 500u16,
-                    s => s.as_u16(),
-                };
-                let body = format_anthropic_error(status_code, &public_error_message(&e));
-                return Err((
-                    StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                    Json(body),
-                )
-                    .into_response());
-            }
-        };
+        let response = result.map_err(|error| anthropic_provider_error_response(&error))?;
 
         let out = internal_response_to_anthropic_with_options(
             &response,
@@ -4890,8 +4910,10 @@ mod live_catalog_tests {
                 "ChatGPT OAuth credentials are unavailable",
             ),
             (
-                ProviderError::CatalogUnavailable("secret catalog body".to_string()),
-                "authenticated model catalog is unavailable",
+                ProviderError::CatalogUnavailable(
+                    "catalog invalid Cookie: auth=secret; sid=secret".to_string(),
+                ),
+                "catalog invalid [redacted]",
             ),
             (
                 ProviderError::ModelNotFound("private-model".to_string()),
@@ -4900,13 +4922,16 @@ mod live_catalog_tests {
             (
                 ProviderError::UpstreamHttp {
                     status: 500,
-                    message: "secret upstream body".to_string(),
+                    message: "quota exceeded Bearer secret eyJabc.xyz.sig".to_string(),
+                    retry_after: None,
                 },
-                "upstream request failed",
+                "quota exceeded [redacted] [redacted]",
             ),
             (
-                ProviderError::UpstreamTransport("secret transport detail".to_string()),
-                "upstream request failed",
+                ProviderError::UpstreamTransport(
+                    "connection reset access_token=shortSecret".to_string(),
+                ),
+                "connection reset [redacted]",
             ),
             (
                 ProviderError::UpstreamProtocol("secret payload".to_string()),
@@ -4924,6 +4949,42 @@ mod live_catalog_tests {
 
         for (error, expected) in cases {
             assert_eq!(health_error_message(&error), expected);
+        }
+    }
+
+    #[test]
+    fn upstream_errors_bound_details_and_validate_retry_after() {
+        for (status, value, valid) in [
+            (503, "Wed, 21 Oct 2015 07:28:00 GMT", true),
+            (429, "7", true),
+            (429, "later", false),
+            (500, "7", false),
+        ] {
+            let error = ProviderError::UpstreamHttp {
+                status,
+                retry_after: Some(value.parse().unwrap()),
+                message: format!(
+                    "context_length_exceeded {} session-token.0=shortSecret token=\"two wordsSecret\" {}",
+                    "a".repeat(32),
+                    "busy ".repeat(200)
+                ),
+            };
+            let detail = public_error_message(&error);
+            assert_eq!(detail.len(), 500);
+            assert!(detail.starts_with("context_length_exceeded [redacted]"));
+            assert!(!detail.contains("Secret"));
+            for response in [
+                provider_error_response(&error),
+                anthropic_provider_error_response(&error),
+            ] {
+                assert_eq!(
+                    response
+                        .headers()
+                        .get("retry-after")
+                        .map(|v| v.to_str().unwrap()),
+                    valid.then_some(value)
+                );
+            }
         }
     }
 
@@ -5021,7 +5082,8 @@ mod live_catalog_tests {
         if status != 200 {
             return (
                 StatusCode::from_u16(status).expect("test model status must be valid"),
-                "upstream catalog detail",
+                [("retry-after", "23")],
+                "usage_limit_reached Bearer shortSecret",
             )
                 .into_response();
         }
@@ -5332,11 +5394,12 @@ mod live_catalog_tests {
                 .as_u64()
                 .expect("models_request.cache_ttl_seconds must be unsigned")
         );
-        assert_eq!(
-            crate::provider::MODEL_CATALOG_TIMEOUT.as_secs(),
-            models_contract["request_timeout_seconds"]
-                .as_u64()
-                .expect("models_request.request_timeout_seconds must be unsigned")
+        assert_eq!(crate::provider::MODEL_CATALOG_TIMEOUT.as_secs(), 15);
+        assert!(
+            crate::provider::MODEL_CATALOG_TIMEOUT.as_secs()
+                >= models_contract["request_timeout_seconds"]
+                    .as_u64()
+                    .expect("models_request.request_timeout_seconds must be unsigned")
         );
         let actual_key = crate::model_catalog::CatalogKey {
             account_id: "account-id".to_string(),
@@ -5485,7 +5548,10 @@ mod live_catalog_tests {
         assert_eq!(health_body["status"], "error");
         assert_eq!(health_body["catalog_status"], "unavailable");
         assert_eq!(health_body["error"]["type"], "upstream_error");
-        assert_eq!(health_body["error"]["message"], "upstream request failed");
+        assert!(health_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 401"));
         for field in [
             "model",
             "reasoning_effort",
@@ -5510,17 +5576,23 @@ mod live_catalog_tests {
 
         let response = client.get(format!("{api}/v1/models")).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "23");
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["type"], "upstream_error");
 
         let health = client.get(format!("{api}/health")).send().await.unwrap();
         assert_eq!(health.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(health.headers()["retry-after"], "23");
         let health_body: Value = health.json().await.unwrap();
         assert_eq!(health_body["status"], "error");
         assert_eq!(health_body["auth_available"], true);
         assert_eq!(health_body["catalog_status"], "unavailable");
         assert_eq!(health_body["error"]["type"], "upstream_error");
-        assert_eq!(health_body["error"]["message"], "upstream request failed");
+        assert_eq!(health_body["error"]["message"], body["error"]["message"]);
+        assert!(health_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("usage_limit_reached [redacted]"));
         assert_eq!(state.model_requests.lock().unwrap().len(), 2);
 
         api_handle.abort();
@@ -6294,7 +6366,7 @@ mod live_catalog_tests {
         assert_eq!(health_body["error"]["type"], "catalog_unavailable");
         assert_eq!(
             health_body["error"]["message"],
-            "authenticated model catalog is unavailable"
+            "upstream model catalog has no model with list visibility for default selection"
         );
         assert!(health_body["catalog_fetched_at"].as_str().is_some());
         assert!(health_body["catalog_expires_at"].as_str().is_some());
@@ -6396,7 +6468,7 @@ mod live_catalog_tests {
         assert_eq!(body["error"]["type"], "catalog_unavailable");
         assert_eq!(
             body["error"]["message"],
-            "authenticated model catalog is unavailable"
+            "configured model is unavailable in the authenticated catalog"
         );
         assert!(body["catalog_fetched_at"].as_str().is_some());
         assert!(body["catalog_expires_at"].as_str().is_some());
@@ -9848,7 +9920,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn anthropic_nonstream_masks_upstream_error_details() {
+    async fn anthropic_nonstream_preserves_upstream_error_reasons() {
         let (upstream_url, upstream_handle) = start_fixed_status_upstream(500).await;
         let (api_url, auth_path, api_handle) = start_api_server(
             &upstream_url,
@@ -9874,8 +9946,10 @@ mod tests {
             reqwest::StatusCode::INTERNAL_SERVER_ERROR
         );
         let body: Value = response.json().await.unwrap();
-        assert_eq!(body["error"]["message"], json!("upstream request failed"));
-        assert!(!body.to_string().contains("upstream rejected request"));
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("upstream rejected request"));
 
         api_handle.abort();
         upstream_handle.abort();

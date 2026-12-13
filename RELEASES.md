@@ -1,5 +1,10 @@
 # Release Notes
 
+## v1.0.4
+
+- Preserve bounded, redacted upstream reasons in JSON, health and streaming errors, including quota and context-limit failures. Forward valid `Retry-After` headers on upstream HTTP 429 and 503 responses.
+- Raise the model catalog request timeout from 5 to 15 seconds across all runtimes. Set `CODEX_AS_API_CATALOG_TIMEOUT_SECONDS` or override it per provider with `catalogTimeout` (TypeScript, milliseconds) or `catalog_timeout` (Python, seconds; Rust, `Duration`).
+
 ## v1.0.3
 
 ### Align ChatGPT Live (GPT Live) defaults with upstream Codex

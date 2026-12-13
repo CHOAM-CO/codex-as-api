@@ -2381,8 +2381,17 @@ def test_provider_uses_fixed_default_timeouts_and_catalog_ttl():
     provider = ChatGPTOAuthProvider()
 
     assert provider.timeout == 300
-    assert provider.catalog_timeout == 5
+    assert provider.catalog_timeout == 15
     assert provider.catalog_ttl == 300
+
+
+def test_catalog_timeout_overrides(monkeypatch):
+    monkeypatch.setenv("CODEX_AS_API_CATALOG_TIMEOUT_SECONDS", "2.5")
+    assert ChatGPTOAuthProvider().catalog_timeout == 2.5
+    monkeypatch.setenv("CODEX_AS_API_CATALOG_TIMEOUT_SECONDS", "nan")
+    with pytest.raises(ValueError):
+        ChatGPTOAuthProvider()
+    assert ChatGPTOAuthProvider(catalog_timeout=4).catalog_timeout == 4
 
 
 def test_provider_catalog_cache_is_instance_scoped_across_different_ttls(model_catalog_document):

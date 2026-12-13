@@ -80,7 +80,7 @@ import {
 export const CHATGPT_OAUTH_DEFAULT_BASE_URL =
   "https://chatgpt.com/backend-api/codex";
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000;
-export const MODEL_CATALOG_TIMEOUT_MS = 5_000;
+export const MODEL_CATALOG_TIMEOUT_MS = 15_000;
 const REMOTE_COMPACTION_MARKER = "[Remote Responses compacted history]";
 const RESPONSES_LITE_PAYLOAD = Symbol("responses-lite-payload");
 const REASONING_MODES = new Set(["standard", "pro"]);
@@ -397,6 +397,7 @@ export class ChatGPTOAuthProvider {
   private baseUrl: string;
   private authJsonPath: string | undefined;
   private timeout: number;
+  readonly catalogTimeout: number;
   private readonly modelCatalog: ModelCatalogCache;
   private readonly versionResolver: CodexVersionProvider;
   private readonly responseChains = new ResponseChainStore();
@@ -411,6 +412,7 @@ export class ChatGPTOAuthProvider {
       baseUrl?: string;
       authJsonPath?: string;
       timeout?: number;
+      catalogTimeout?: number;
       modelCatalogTtlMs?: number;
       now?: () => number;
       monotonicNow?: () => number;
@@ -439,6 +441,11 @@ export class ChatGPTOAuthProvider {
     this.timeout = opts.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
     if (!Number.isFinite(this.timeout) || this.timeout <= 0) {
       throw new ChatGPTOAuthInvalidRequestError("timeout must be a positive finite number");
+    }
+    const seconds = process.env.CODEX_AS_API_CATALOG_TIMEOUT_SECONDS;
+    this.catalogTimeout = opts.catalogTimeout ?? (seconds === undefined ? MODEL_CATALOG_TIMEOUT_MS : Number(seconds) * 1000);
+    if (!Number.isInteger(this.catalogTimeout) || this.catalogTimeout <= 0 || this.catalogTimeout > 2_147_483_647) {
+      throw new ChatGPTOAuthInvalidRequestError("catalogTimeout must be a positive 32-bit integer in milliseconds");
     }
     this.modelCatalog = new ModelCatalogCache(
       opts.modelCatalogTtlMs,
@@ -1820,7 +1827,7 @@ export class ChatGPTOAuthProvider {
           method: "GET",
           redirect: "manual",
           headers: this.getHeaders(token, clientVersion),
-          signal: AbortSignal.timeout(MODEL_CATALOG_TIMEOUT_MS),
+          signal: AbortSignal.timeout(this.catalogTimeout),
         });
       } catch (err) {
         throw new ChatGPTOAuthCatalogUnavailableError(
@@ -1862,6 +1869,7 @@ export class ChatGPTOAuthProvider {
         throw new ChatGPTOAuthUpstreamError(
           response.status,
           `upstream model catalog request failed: HTTP ${response.status}: ${body}`,
+          response.headers.get("retry-after"),
         );
       }
       let value: unknown;
@@ -1943,6 +1951,7 @@ export class ChatGPTOAuthProvider {
         throw new ChatGPTOAuthUpstreamError(
           response.status,
           `ChatGPT OAuth request failed: HTTP ${response.status}: ${redacted}`,
+          response.headers.get("retry-after"),
         );
       }
 
@@ -2044,6 +2053,7 @@ export class ChatGPTOAuthProvider {
         throw new ChatGPTOAuthUpstreamError(
           response.status,
           `ChatGPT OAuth request failed: HTTP ${response.status}: ${redacted}`,
+          response.headers.get("retry-after"),
         );
       }
 

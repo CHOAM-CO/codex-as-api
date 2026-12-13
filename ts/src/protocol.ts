@@ -41,12 +41,12 @@ export function responseFailureMessage(event: Record<string, unknown>, status: s
     error = r["error"] ?? error;
     incompleteDetails = r["incomplete_details"] ?? incompleteDetails;
   }
+  if (error == null && event.type === "error") error = event;
   const detailParts: string[] = [];
   if (error !== null && typeof error === "object") {
     const e = error as Record<string, unknown>;
-    const message = e["message"] || e["code"] || e["type"];
-    if (typeof message === "string" && message) {
-      detailParts.push(message);
+    for (const part of [e.code ?? e.type, e.message]) {
+      if (typeof part === "string" && part && !detailParts.includes(part)) detailParts.push(part);
     }
   } else if (typeof error === "string" && error) {
     detailParts.push(error);
@@ -63,7 +63,7 @@ export function responseFailureMessage(event: Record<string, unknown>, status: s
   const detail =
     detailParts.length > 0
       ? detailParts.join("; ")
-      : JSON.stringify(event).slice(0, 500);
+      : event.type ? "no failure detail" : JSON.stringify(event);
   return `OpenAI protocol response ${status}: ${detail}`;
 }
 

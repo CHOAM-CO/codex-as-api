@@ -103,6 +103,7 @@ async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
       });
       res.writeHead(status, {
         "content-type": "text/plain; charset=utf-8",
+        ...(status === 429 ? { "retry-after": "23" } : {}),
         location,
       });
       res.end(responseBody);
@@ -633,16 +634,18 @@ describe("POST /v1/realtime/calls", () => {
   });
 
   it("surfaces upstream failures as JSON errors", async () => {
-    upstream.setResponse(403, "Voice session access denied.");
+    upstream.setResponse(429, "Voice quota exceeded. Bearer shortSecret account-123 refresh-token");
     try {
       const response = await fetch(`${baseUrl}/v1/realtime/calls`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sdp: OFFER }),
       });
-      assert.equal(response.status, 403);
+      assert.equal(response.status, 429);
+      assert.equal(response.headers.get("retry-after"), "23");
       const body = await response.json() as { error: { message: string } };
-      assert.equal(body.error.message, "upstream request failed");
+      assert.match(body.error.message, /Voice quota exceeded\. \[redacted\]/);
+      assert.doesNotMatch(body.error.message, /shortSecret|account-123|refresh-token/);
     } finally {
       upstream.setResponse(201, "v=0\r\n");
     }

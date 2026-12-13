@@ -13,6 +13,7 @@ import {
   ChatGPTOAuthRefreshError,
   ChatGPTOAuthUnavailableError,
   ChatGPTOAuthUpstreamError,
+  sanitizedErrorDetail,
   validateAuthEnvironment,
 } from "./auth.js";
 import type {
@@ -404,7 +405,7 @@ function publicErrorMessage(err: unknown): string {
     return PUBLIC_AUTH_ERROR_MESSAGE;
   }
   if (err instanceof ChatGPTOAuthCatalogUnavailableError) {
-    return "authenticated model catalog is unavailable";
+    return err.message;
   }
   if (err instanceof ChatGPTOAuthProtocolError) {
     return "upstream protocol validation failed";
@@ -413,7 +414,7 @@ function publicErrorMessage(err: unknown): string {
     err instanceof ChatGPTOAuthUpstreamError
     || err instanceof ChatGPTOAuthUnavailableError
   ) {
-    return "upstream request failed";
+    return err.message;
   }
   if (err instanceof ChatGPTOAuthError) return PUBLIC_AUTH_ERROR_MESSAGE;
   return "internal server error";
@@ -424,7 +425,7 @@ function healthErrorMessage(err: unknown): string {
     return "ChatGPT OAuth credentials are unavailable";
   }
   if (err instanceof ChatGPTOAuthCatalogUnavailableError) {
-    return "authenticated model catalog is unavailable";
+    return err.message;
   }
   if (err instanceof ChatGPTOAuthModelNotFoundError) {
     return "configured model is unavailable in the authenticated catalog";
@@ -436,9 +437,13 @@ function healthErrorMessage(err: unknown): string {
     return "upstream protocol validation failed";
   }
   if (err instanceof ChatGPTOAuthUpstreamError || err instanceof ChatGPTOAuthUnavailableError) {
-    return "upstream request failed";
+    return err.message;
   }
   return "health preflight failed";
+}
+
+function forwardRetryAfter(err: unknown, res: Response): void {
+  if (err instanceof ChatGPTOAuthUpstreamError && err.retryAfter) res.set("Retry-After", err.retryAfter);
 }
 
 function handleError(err: unknown, res: Response): void {
@@ -453,6 +458,7 @@ function handleError(err: unknown, res: Response): void {
     return;
   }
 
+  forwardRetryAfter(err, res);
   res.status(status).json(body);
 }
 
@@ -562,6 +568,7 @@ function handleAnthropicError(err: unknown, res: Response): void {
     return;
   }
 
+  forwardRetryAfter(err, res);
   res.status(status).json(body);
 }
 
@@ -570,6 +577,7 @@ export interface CreateAppOptions {
   codexConfig?: CodexConfig;
   model?: string;
   authPath?: string;
+  catalogTimeout?: number;
   versionResolver?: CodexVersionProvider;
   loginManager?: LoginManager;
 }
@@ -640,6 +648,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
     new ChatGPTOAuthProvider({
       model,
       authJsonPath: authPath,
+      catalogTimeout: opts?.catalogTimeout,
       versionResolver: opts?.versionResolver,
     });
   const realtimeVersionResolver: CodexVersionProvider | undefined =
@@ -812,6 +821,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
       });
     } catch (err) {
       const type = errorType(err);
+      forwardRetryAfter(err, res);
       res.status(503).json({
         status: "error",
         auth_available: authAvailable || type !== "authentication_error",
@@ -1550,7 +1560,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
         res.json({ created: Math.floor(Date.now() / 1000), data });
       } catch (err) {
         if (err instanceof ChatGPTOAuthProtocolError) {
-          const detail = err.message.replace(/[A-Za-z0-9_-]{32,}/g, "[redacted]").slice(0, 500);
+          const detail = sanitizedErrorDetail(err.message);
           res.status(502).json({ error: {
             message: `upstream protocol validation failed: ${detail}`,
             type: "upstream_protocol_error",

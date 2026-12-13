@@ -687,8 +687,10 @@ describe("server error handling", () => {
     });
   });
 
-  it("masks upstream-controlled error details at JSON and SSE boundaries", async () => {
-    const secret = "access_token=UPSTREAM_REFLECTION_SECRET";
+  it("preserves reasons and redacts credentials at JSON and SSE boundaries", async () => {
+    const secret = "context_length_exceeded access_token=fooSecret Bearer barSecret eyJabc.xyz.sig "
+      + 'session-token.0=shortSecret token="two wordsSecret" '
+      + "a".repeat(32) + " Cookie: session=bazSecret; second=quxSecret";
     const cases: Array<{
       makeError: () => Error;
       publicMessage: string;
@@ -696,12 +698,12 @@ describe("server error handling", () => {
     }> = [
       {
         makeError: () => new ChatGPTOAuthUpstreamError(529, secret),
-        publicMessage: "upstream request failed",
+        publicMessage: "context_length_exceeded [redacted]",
         status: 529,
       },
       {
         makeError: () => new ChatGPTOAuthUnavailableError(secret),
-        publicMessage: "upstream request failed",
+        publicMessage: "context_length_exceeded [redacted]",
         status: 502,
       },
       {
@@ -711,7 +713,7 @@ describe("server error handling", () => {
       },
       {
         makeError: () => new ChatGPTOAuthCatalogUnavailableError(secret),
-        publicMessage: "authenticated model catalog is unavailable",
+        publicMessage: "context_length_exceeded [redacted]",
         status: 503,
       },
     ];
@@ -738,7 +740,7 @@ describe("server error handling", () => {
           assert.equal(response.status, testCase.status);
           const text = await response.text();
           assert.equal(text.includes(testCase.publicMessage), true);
-          assert.equal(text.includes(secret), false);
+          assert.doesNotMatch(text, /Secret|eyJabc|xyz\.sig|a{32}/);
         }
       });
 
@@ -764,7 +766,7 @@ describe("server error handling", () => {
           assert.equal(response.status, 200);
           const text = await response.text();
           assert.equal(text.includes(testCase.publicMessage), true);
-          assert.equal(text.includes(secret), false);
+          assert.doesNotMatch(text, /Secret|eyJabc|xyz\.sig|a{32}/);
         }
       });
     }
@@ -794,11 +796,18 @@ describe("server error handling", () => {
     });
   });
 
+  it("validates retry hints and caps sanitized messages", () => {
+    const date = "Wed, 21 Oct 2015 07:28:00 GMT";
+    assert.equal(new ChatGPTOAuthUpstreamError(503, "busy", date).retryAfter, date);
+    assert.equal(new ChatGPTOAuthUpstreamError(429, "busy", "1\r\nx: bad").retryAfter, undefined);
+    assert.equal(new ChatGPTOAuthUpstreamError(429, "busy ".repeat(200)).message.length, 500);
+  });
+
   it("preserves structured upstream statuses across OpenAI and Anthropic routes", async () => {
     for (const status of [401, 429, 529]) {
       const provider = {
         async chat() {
-          throw new ChatGPTOAuthUpstreamError(status, "upstream status without parseable digits");
+          throw new ChatGPTOAuthUpstreamError(status, "upstream status without parseable digits", "7");
         },
       };
       await withServer(provider, async (baseUrl) => {
@@ -827,6 +836,8 @@ describe("server error handling", () => {
         });
         assert.equal(openai.status, status);
         assert.equal(anthropic.status, status);
+        assert.equal(openai.headers.get("retry-after"), status === 429 ? "7" : null);
+        assert.equal(anthropic.headers.get("retry-after"), status === 429 ? "7" : null);
         const openaiBody = await openai.json() as { error: { type: string } };
         assert.equal(openaiBody.error.type, "upstream_error");
         const body = await anthropic.json() as { error: { type: string } };
@@ -1775,7 +1786,7 @@ describe("server model defaults", () => {
         assert.equal(body.auto_compact_token_limit, null);
         assert.deepEqual(body.error, {
           type: "catalog_unavailable",
-          message: "authenticated model catalog is unavailable",
+          message: "selected model publishes a non-positive context window",
         });
       }, { model: capability.slug });
     }
@@ -2052,7 +2063,7 @@ describe("live model catalog routes", () => {
         assert.deepEqual(models.error, {
           type: "catalog_unavailable",
           code: "catalog_unavailable",
-          message: "authenticated model catalog is unavailable",
+          message: "upstream model catalog is not valid JSON",
         });
 
         const healthResponse = await fetch(`${baseUrl}/health`);
@@ -2064,7 +2075,7 @@ describe("live model catalog routes", () => {
         assert.equal(health.catalog_status, "unavailable");
         assert.deepEqual(health.error, {
           type: "catalog_unavailable",
-          message: "authenticated model catalog is unavailable",
+          message: "upstream model catalog is not valid JSON",
         });
       }, { model: "gpt-5.6-sol", authPath: auth.authPath });
     } finally {
@@ -2284,13 +2295,25 @@ describe("live model catalog routes", () => {
           DEFAULT_MODEL_CATALOG_TTL_MS,
           contract.cache_ttl_seconds * 1_000,
         );
-        assert.equal(
-          MODEL_CATALOG_TIMEOUT_MS,
-          contract.request_timeout_seconds * 1_000,
-        );
+        assert.equal(MODEL_CATALOG_TIMEOUT_MS, 15_000);
+        assert.ok(MODEL_CATALOG_TIMEOUT_MS >= contract.request_timeout_seconds * 1_000);
       });
     } finally {
       fs.rmSync(auth.directory, { recursive: true, force: true });
+    }
+  });
+
+  it("allows catalog timeout overrides independently of the request timeout", () => {
+    const prev = process.env.CODEX_AS_API_CATALOG_TIMEOUT_SECONDS;
+    try {
+      process.env.CODEX_AS_API_CATALOG_TIMEOUT_SECONDS = "2.5";
+      assert.equal(new ChatGPTOAuthProvider().catalogTimeout, 2500);
+      process.env.CODEX_AS_API_CATALOG_TIMEOUT_SECONDS = "bad";
+      assert.throws(() => new ChatGPTOAuthProvider(), /catalogTimeout/);
+      assert.equal(new ChatGPTOAuthProvider({ catalogTimeout: 123 }).catalogTimeout, 123);
+    } finally {
+      if (prev === undefined) delete process.env.CODEX_AS_API_CATALOG_TIMEOUT_SECONDS;
+      else process.env.CODEX_AS_API_CATALOG_TIMEOUT_SECONDS = prev;
     }
   });
 
@@ -4413,7 +4436,7 @@ describe("Anthropic compatibility helper routes", () => {
         } else {
           const error = body.error as { type: string; message: string };
           assert.equal(error.type, "api_error");
-          assert.equal(error.message, "authenticated model catalog is unavailable");
+          assert.match(error.message, /^selected model publishes a non-positive (maximum )?context window$/);
         }
       }, {
         model: testCase.slug,

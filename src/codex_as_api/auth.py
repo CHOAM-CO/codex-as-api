@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable
+from email.utils import format_datetime, parsedate_to_datetime
 from typing import Any, cast
 
 from .strict_json import JS_SAFE_INTEGER, strict_json_loads
@@ -118,8 +119,35 @@ class ChatGPTOAuthModelNotFoundError(ChatGPTOAuthError):
     pass
 
 
+def sanitized_error_detail(message: str) -> str:
+    # Redact before truncation so the boundary cannot expose a token prefix.
+    message = re.sub(r'''(?i)\b(?:set-|auth[_-])?cookie["']?\s*[:=]\s*["']?[^\r\n"']*''', "[redacted]", message)
+    message = re.sub(r'''(?i)\bbearer\s+[^\s,;"']+''', "[redacted]", message)
+    message = re.sub(
+        r"(?i)\b(?:authorization|(?:(?:access|refresh|id|session|auth|csrf)[_-]?)?token(?:\.\d+)?|"
+        r"api[_-]?key|password|client_secret|chatgpt-account-id)"
+        r'''["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:basic\s+)?[^\s,;"']+)''',
+        "[redacted]",
+        message,
+    )
+    message = re.sub(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*", "[redacted]", message)
+    return re.sub(r"[A-Za-z0-9_-]{32,}", "[redacted]", message)[:500]
+
+
+def _valid_retry_after(value: str) -> bool:
+    if value.isascii() and value.isdigit():
+        return True
+    if not value.endswith(" GMT"):
+        return False
+    try:
+        return format_datetime(parsedate_to_datetime(value), usegmt=True) == value
+    except (ValueError, OverflowError):
+        return False
+
+
 class ChatGPTOAuthCatalogUnavailableError(ChatGPTOAuthError):
-    pass
+    def __init__(self, message: str) -> None:
+        super().__init__(sanitized_error_detail(message) or "authenticated model catalog is unavailable")
 
 
 class ChatGPTOAuthProtocolError(ChatGPTOAuthError):
@@ -143,8 +171,11 @@ class _AuthWriteCleanupError(RuntimeError):
 
 
 class ChatGPTOAuthUpstreamError(ChatGPTOAuthError):
-    def __init__(self, status: int, message: str) -> None:
-        super().__init__(message)
+    def __init__(self, status: int, message: str, retry_after: str | None = None) -> None:
+        super().__init__(sanitized_error_detail(message) or "upstream request failed")
+        self.retry_after = (
+            retry_after if status in {429, 503} and retry_after and _valid_retry_after(retry_after) else None
+        )
         self.status = status
 
 
@@ -589,7 +620,11 @@ def _refresh_token(current: ChatGPTTokenData, *, refresh_if_expiring: bool) -> C
                 raise ChatGPTOAuthRefreshError(
                     "ChatGPT OAuth refresh token is invalid; sign in using the codex-as-api login API"
                 ) from None
-            raise ChatGPTOAuthUpstreamError(status, f"ChatGPT OAuth token refresh failed: HTTP {status}") from None
+            raise ChatGPTOAuthUpstreamError(
+                status,
+                f"ChatGPT OAuth token refresh failed: HTTP {status}",
+                exc.headers.get("Retry-After") if exc.headers else None,
+            ) from None
         except (
             urllib.error.URLError,
             TimeoutError,

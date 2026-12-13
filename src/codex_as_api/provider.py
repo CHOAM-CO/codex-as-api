@@ -471,6 +471,8 @@ class ChatGPTOAuthProvider:
         self.timeout = (
             CHATGPT_OAUTH_DEFAULT_TIMEOUT if timeout is None else _validate_positive_finite(timeout, "timeout")
         )
+        if catalog_timeout is None and "CODEX_AS_API_CATALOG_TIMEOUT_SECONDS" in os.environ:
+            catalog_timeout = float(os.environ["CODEX_AS_API_CATALOG_TIMEOUT_SECONDS"])
         self.catalog_timeout = (
             DEFAULT_MODEL_CATALOG_TIMEOUT_SECONDS
             if catalog_timeout is None
@@ -580,7 +582,9 @@ class ChatGPTOAuthProvider:
                         f"ChatGPT OAuth model catalog authentication failed after credential refresh: {redacted}",
                     ) from exc
                 raise ChatGPTOAuthUpstreamError(
-                    exc.code, f"ChatGPT OAuth model catalog request failed: HTTP {exc.code}: {redacted}"
+                    exc.code,
+                    f"ChatGPT OAuth model catalog request failed: HTTP {exc.code}: {redacted}",
+                    exc.headers.get("Retry-After") if exc.headers else None,
                 ) from exc
             except ChatGPTOAuthError:
                 raise
@@ -2052,6 +2056,7 @@ class ChatGPTOAuthProvider:
                 raise ChatGPTOAuthUpstreamError(
                     exc.code,
                     f"ChatGPT OAuth request failed: HTTP {exc.code}: {redacted}",
+                    exc.headers.get("Retry-After") if exc.headers else None,
                 ) from exc
             except ChatGPTOAuthError:
                 raise
@@ -2108,6 +2113,7 @@ class ChatGPTOAuthProvider:
                 raise ChatGPTOAuthUpstreamError(
                     exc.code,
                     f"ChatGPT OAuth request failed: HTTP {exc.code}: {redacted}",
+                    exc.headers.get("Retry-After") if exc.headers else None,
                 ) from exc
             except ChatGPTOAuthError:
                 raise

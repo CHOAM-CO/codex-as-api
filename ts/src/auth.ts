@@ -65,26 +65,43 @@ export class ChatGPTOAuthRefreshError extends ChatGPTOAuthError {
   }
 }
 
+export function sanitizedErrorDetail(message: string): string {
+  // Redact before truncation so the boundary cannot expose a token prefix.
+  return message
+    .replace(/\b(?:set-|auth[_-])?cookie["']?\s*[:=]\s*["']?[^\r\n"']*/gi, "[redacted]")
+    .replace(/\bbearer\s+[^\s,;"']+/gi, "[redacted]")
+    .replace(/\b(?:authorization|(?:(?:access|refresh|id|session|auth|csrf)[_-]?)?token(?:\.\d+)?|api[_-]?key|password|client_secret|chatgpt-account-id)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:basic\s+)?[^\s,;"']+)/gi, "[redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, "[redacted]")
+    .replace(/[A-Za-z0-9_-]{32,}/g, "[redacted]")
+    .slice(0, 500);
+}
+
 export class ChatGPTOAuthUpstreamError extends ChatGPTOAuthError {
   readonly status: number;
+  readonly retryAfter?: string;
 
-  constructor(status: number, message: string) {
-    super(message);
+  constructor(status: number, message: string, retryAfter?: string | null) {
+    super(sanitizedErrorDetail(message) || "upstream request failed");
     this.name = "ChatGPTOAuthUpstreamError";
     this.status = status;
+    if ((status === 429 || status === 503) && retryAfter && (
+      /^[0-9]+$/.test(retryAfter) || (retryAfter.endsWith(" GMT") && new Date(retryAfter).toUTCString() === retryAfter)
+    )) {
+      this.retryAfter = retryAfter;
+    }
   }
 }
 
 export class ChatGPTOAuthUnavailableError extends ChatGPTOAuthError {
   constructor(message: string) {
-    super(message);
+    super(sanitizedErrorDetail(message) || "upstream request failed");
     this.name = "ChatGPTOAuthUnavailableError";
   }
 }
 
 export class ChatGPTOAuthCatalogUnavailableError extends ChatGPTOAuthError {
   constructor(message: string) {
-    super(message);
+    super(sanitizedErrorDetail(message) || "authenticated model catalog is unavailable");
     this.name = "ChatGPTOAuthCatalogUnavailableError";
   }
 }
@@ -728,6 +745,7 @@ async function performRefresh(
     throw new ChatGPTOAuthUpstreamError(
       response.status,
       `ChatGPT OAuth token refresh failed: HTTP ${response.status}`,
+      response.headers.get("retry-after"),
     );
   }
   let responsePayload: unknown;

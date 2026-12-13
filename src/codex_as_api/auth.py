@@ -121,17 +121,20 @@ class ChatGPTOAuthModelNotFoundError(ChatGPTOAuthError):
 
 def sanitized_error_detail(message: str) -> str:
     # Redact before truncation so the boundary cannot expose a token prefix.
-    message = re.sub(r'''(?i)\b(?:set-|auth[_-])?cookie["']?\s*[:=]\s*["']?[^\r\n"']*''', "[redacted]", message)
-    message = re.sub(r'''(?i)\bbearer\s+[^\s,;"']+''', "[redacted]", message)
     message = re.sub(
-        r"(?i)\b(?:authorization|(?:(?:access|refresh|id|session|auth|csrf)[_-]?)?token(?:\.\d+)?|"
-        r"api[_-]?key|password|client_secret|chatgpt-account-id)"
-        r'''["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:basic\s+)?[^\s,;"']+)''',
+        r'''(?i)\b(?:set-)?cookie["']?[ \t]*[:=][ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+(?:;[ \t]*[^\s,;]+)*)''',
         "[redacted]",
         message,
     )
+    message = re.sub(
+        r'''(?i)\bauthorization["']?[ \t]*[:=][ \t]*'''
+        r'''(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:(?:bearer|basic)[ \t]+)?[^\s,;"']+)''',
+        "[redacted]",
+        message,
+    )
+    message = re.sub(r'''(?i)\bbearer[ \t]+[^\s,;"']+''', "[redacted]", message)
     message = re.sub(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*", "[redacted]", message)
-    return re.sub(r"[A-Za-z0-9_-]{32,}", "[redacted]", message)[:500]
+    return re.sub(r"\bsk-[A-Za-z0-9_-]{16,}", "[redacted]", message)[:500]
 
 
 def _valid_retry_after(value: str) -> bool:
@@ -171,12 +174,13 @@ class _AuthWriteCleanupError(RuntimeError):
 
 
 class ChatGPTOAuthUpstreamError(ChatGPTOAuthError):
-    def __init__(self, status: int, message: str, retry_after: str | None = None) -> None:
+    def __init__(self, status: int | None, message: str, retry_after: str | None = None) -> None:
         super().__init__(sanitized_error_detail(message) or "upstream request failed")
         self.retry_after = (
             retry_after if status in {429, 503} and retry_after and _valid_retry_after(retry_after) else None
         )
-        self.status = status
+        self.upstream_status = status
+        self.status = 502 if status is None else status
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -631,7 +635,7 @@ def _refresh_token(current: ChatGPTTokenData, *, refresh_if_expiring: bool) -> C
             OSError,
             http.client.HTTPException,
         ):
-            raise ChatGPTOAuthUpstreamError(502, "ChatGPT OAuth token refresh failed") from None
+            raise ChatGPTOAuthUpstreamError(None, "ChatGPT OAuth token refresh failed") from None
         except (UnicodeError, ValueError):
             raise ChatGPTOAuthProtocolError("ChatGPT OAuth token refresh returned invalid JSON") from None
         if not isinstance(payload, dict):

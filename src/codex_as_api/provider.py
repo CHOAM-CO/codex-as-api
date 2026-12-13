@@ -1036,12 +1036,12 @@ class ChatGPTOAuthProvider:
                     yield raw_delta_event
             elif typ == "response.failed":
                 raise ChatGPTOAuthUpstreamError(
-                    502,
+                    None,
                     response_failure_message(event, "failed"),
                 )
             elif typ == "response.incomplete":
                 raise ChatGPTOAuthUpstreamError(
-                    502,
+                    None,
                     response_failure_message(event, "incomplete"),
                 )
             elif typ == "response.completed":
@@ -1250,12 +1250,12 @@ class ChatGPTOAuthProvider:
                 output_items.append(item)
             elif typ == "response.failed":
                 raise ChatGPTOAuthUpstreamError(
-                    502,
+                    None,
                     response_failure_message(event, "failed"),
                 )
             elif typ == "response.incomplete":
                 raise ChatGPTOAuthUpstreamError(
-                    502,
+                    None,
                     response_failure_message(event, "incomplete"),
                 )
             elif typ == "response.completed":
@@ -1557,12 +1557,12 @@ class ChatGPTOAuthProvider:
                 final_output.append(deepcopy(item))
             elif typ == "response.failed":
                 raise ChatGPTOAuthUpstreamError(
-                    502,
+                    None,
                     response_failure_message(event, "failed"),
                 )
             elif typ == "response.incomplete":
                 raise ChatGPTOAuthUpstreamError(
-                    502,
+                    None,
                     response_failure_message(event, "incomplete"),
                 )
             elif typ == "response.completed":
@@ -2062,7 +2062,7 @@ class ChatGPTOAuthProvider:
                 raise
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 raise ChatGPTOAuthUpstreamError(
-                    502,
+                    None,
                     f"ChatGPT OAuth transport failed: {redact_text(str(exc), *token_values)}",
                 ) from exc
             return
@@ -2119,7 +2119,7 @@ class ChatGPTOAuthProvider:
                 raise
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 raise ChatGPTOAuthUpstreamError(
-                    502,
+                    None,
                     f"ChatGPT OAuth transport failed: {redact_text(str(exc), *token_values)}",
                 ) from exc
         raise AssertionError("unreachable ChatGPT OAuth request retry state")
@@ -2332,7 +2332,7 @@ def _validate_response_event(event: object) -> dict[str, Any]:
         raise ChatGPTOAuthProtocolError("ChatGPT OAuth SSE event requires a string type")
     if event_type == "error":
         raise ChatGPTOAuthUpstreamError(
-            502,
+            None,
             response_failure_message(event, "error"),
         )
     if event_type in _UNSUPPORTED_RESPONSE_EVENT_TYPES:

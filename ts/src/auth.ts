@@ -68,11 +68,11 @@ export class ChatGPTOAuthRefreshError extends ChatGPTOAuthError {
 export function sanitizedErrorDetail(message: string): string {
   // Redact before truncation so the boundary cannot expose a token prefix.
   return message
-    .replace(/\b(?:set-|auth[_-])?cookie["']?\s*[:=]\s*["']?[^\r\n"']*/gi, "[redacted]")
-    .replace(/\bbearer\s+[^\s,;"']+/gi, "[redacted]")
-    .replace(/\b(?:authorization|(?:(?:access|refresh|id|session|auth|csrf)[_-]?)?token(?:\.\d+)?|api[_-]?key|password|client_secret|chatgpt-account-id)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:basic\s+)?[^\s,;"']+)/gi, "[redacted]")
+    .replace(/\b(?:set-)?cookie["']?[ \t]*[:=][ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+(?:;[ \t]*[^\s,;]+)*)/gi, "[redacted]")
+    .replace(/\bauthorization["']?[ \t]*[:=][ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:(?:bearer|basic)[ \t]+)?[^\s,;"']+)/gi, "[redacted]")
+    .replace(/\bbearer[ \t]+[^\s,;"']+/gi, "[redacted]")
     .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, "[redacted]")
-    .replace(/[A-Za-z0-9_-]{32,}/g, "[redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, "[redacted]")
     .slice(0, 500);
 }
 

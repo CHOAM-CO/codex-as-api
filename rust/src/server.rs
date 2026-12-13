@@ -226,7 +226,7 @@ fn error_response_with_type(
     )
 }
 
-fn with_retry_after(error: &ProviderError, mut response: Response) -> Response {
+fn with_retry_after(error: &ProviderError, mut body: Value) -> Value {
     if let ProviderError::UpstreamHttp {
         status: 429 | 503,
         retry_after: Some(header),
@@ -239,25 +239,29 @@ fn with_retry_after(error: &ProviderError, mut response: Response) -> Response {
                 || chrono::NaiveDateTime::parse_from_str(value, HTTP_DATE)
                     .is_ok_and(|date| date.format(HTTP_DATE).to_string() == value)
             {
-                response
-                    .headers_mut()
-                    .insert(reqwest::header::RETRY_AFTER, header.clone());
+                body["error"]["retry_after"] = json!(value);
             }
         }
     }
-    response
+    body
+}
+
+fn json_error_response(status: StatusCode, body: Value) -> Response {
+    if let Some(value) = body["error"]["retry_after"].as_str() {
+        (status, [(reqwest::header::RETRY_AFTER, value)], Json(&body)).into_response()
+    } else {
+        (status, Json(body)).into_response()
+    }
 }
 
 fn sanitized_error_detail(message: &str) -> String {
     // Redact before truncation so the boundary cannot expose a token prefix.
     static SECRET: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
         fancy_regex::Regex::new(concat!(
-            r#"(?i)\b(?:set-|auth[_-])?cookie["']?\s*[:=]\s*["']?[^\r\n"']*"#,
-            r#"|\bbearer\s+[^\s,;"']+"#,
-            r"|\b(?:authorization|(?:(?:access|refresh|id|session|auth|csrf)[_-]?)?token(?:\.\d+)?|",
-            r"api[_-]?key|password|client_secret|chatgpt-account-id)",
-            r#"["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:(?:bearer|basic)\s+)?[^\s,;"']+)"#,
-            r"|\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*|[A-Za-z0-9_-]{32,}",
+            r#"(?i)\b(?:set-)?cookie["']?[ \t]*[:=][ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+(?:;[ \t]*[^\s,;]+)*)"#,
+            r#"|\bauthorization["']?[ \t]*[:=][ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:(?:bearer|basic)[ \t]+)?[^\s,;"']+)"#,
+            r#"|\bbearer[ \t]+[^\s,;"']+"#,
+            r"|(?-i)\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*|\bsk-[A-Za-z0-9_-]{16,}",
         )).unwrap()
     });
     SECRET
@@ -267,17 +271,20 @@ fn sanitized_error_detail(message: &str) -> String {
         .collect()
 }
 
-fn provider_error_response(error: &ProviderError) -> axum::response::Response {
-    let status = map_error_status(error);
+fn openai_error_payload(error: &ProviderError) -> Value {
+    let error_type = provider_error_type(error);
     with_retry_after(
         error,
-        error_response_with_type(
-            status,
-            public_error_message(error),
-            provider_error_type(error),
-        )
-        .into_response(),
+        json!({"error": {
+            "message": public_error_message(error),
+            "type": error_type,
+            "code": error_type,
+        }}),
     )
+}
+
+fn provider_error_response(error: &ProviderError) -> axum::response::Response {
+    json_error_response(map_error_status(error), openai_error_payload(error))
 }
 
 fn image_generation_error_response(error: &ProviderError) -> Response {
@@ -346,19 +353,29 @@ fn health_error_message(error: &ProviderError) -> String {
     .to_string()
 }
 
-fn anthropic_provider_error_response(error: &ProviderError) -> axum::response::Response {
-    let status = map_error_status(error);
+fn health_error_detail(error: &ProviderError) -> Value {
+    let mut detail = json!({
+        "type": provider_error_type(error),
+        "message": health_error_message(error),
+    });
+    if let ProviderError::UpstreamHttp { status, .. } = error {
+        detail["upstream_status"] = json!(status);
+    }
+    detail
+}
+
+fn anthropic_error_payload(error: &ProviderError) -> Value {
     with_retry_after(
         error,
-        (
-            status,
-            Json(format_anthropic_error(
-                status.as_u16(),
-                &public_error_message(error),
-            )),
-        )
-            .into_response(),
+        format_anthropic_error(
+            map_error_status(error).as_u16(),
+            &public_error_message(error),
+        ),
     )
+}
+
+fn anthropic_provider_error_response(error: &ProviderError) -> axum::response::Response {
+    json_error_response(map_error_status(error), anthropic_error_payload(error))
 }
 
 fn join_error_response(_error: tokio::task::JoinError) -> axum::response::Response {
@@ -794,11 +811,10 @@ fn anthropic_sse_event(chunk: &str) -> Event {
     Event::default().event(event_type).data(data)
 }
 
-fn anthropic_stream_error_event(status: u16, message: &str) -> Event {
-    Event::default().event("error").data(
-        serde_json::to_string(&format_anthropic_error(status, message))
-            .expect("Anthropic error JSON value must serialize"),
-    )
+fn anthropic_stream_error_event(error: &ProviderError) -> Event {
+    Event::default()
+        .event("error")
+        .data(anthropic_error_payload(error).to_string())
 }
 
 fn openai_sse_json(payload: &Value) -> Result<Event, ProviderError> {
@@ -810,30 +826,13 @@ fn openai_sse_json(payload: &Value) -> Result<Event, ProviderError> {
 }
 
 fn openai_stream_error_event(error: &ProviderError) -> Event {
-    Event::default().data(
-        json!({
-            "error": {
-                "message": public_error_message(error),
-                "type": provider_error_type(error),
-                "code": provider_error_type(error),
-            }
-        })
-        .to_string(),
-    )
+    Event::default().data(openai_error_payload(error).to_string())
 }
 
 fn responses_stream_error_event(error: &ProviderError) -> Event {
-    Event::default().event("error").data(
-        json!({
-            "type": "error",
-            "error": {
-                "message": public_error_message(error),
-                "type": provider_error_type(error),
-                "code": provider_error_type(error),
-            }
-        })
-        .to_string(),
-    )
+    let mut body = openai_error_payload(error);
+    body["type"] = json!("error");
+    Event::default().event("error").data(body.to_string())
 }
 
 struct DownstreamEventReceiver {
@@ -2925,11 +2924,11 @@ async fn health(State(state): State<AppState>) -> axum::response::Response {
         Ok(Ok(snapshot)) => snapshot,
         Ok(Err(error)) => {
             let auth_available = auth_available && !matches!(error, ProviderError::Auth(_));
-            return with_retry_after(
-                &error,
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({
+            return json_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                with_retry_after(
+                    &error,
+                    json!({
                         "status": "error",
                         "auth_available": auth_available,
                         "catalog_status": "unavailable",
@@ -2939,13 +2938,9 @@ async fn health(State(state): State<AppState>) -> axum::response::Response {
                         "reasoning_effort": null,
                         "context_window": null,
                         "auto_compact_token_limit": null,
-                        "error": {
-                            "type": provider_error_type(&error),
-                            "message": health_error_message(&error),
-                        },
-                    })),
-                )
-                    .into_response(),
+                        "error": health_error_detail(&error),
+                    }),
+                ),
             );
         }
         Err(_) => {
@@ -2991,10 +2986,7 @@ async fn health(State(state): State<AppState>) -> axum::response::Response {
                     "reasoning_effort": null,
                     "context_window": null,
                     "auto_compact_token_limit": null,
-                    "error": {
-                        "type": provider_error_type(&error),
-                        "message": health_error_message(&error),
-                    },
+                    "error": health_error_detail(&error),
                 })),
             )
                 .into_response();
@@ -3036,10 +3028,7 @@ async fn health(State(state): State<AppState>) -> axum::response::Response {
                     "reasoning_effort": null,
                     "context_window": null,
                     "auto_compact_token_limit": null,
-                    "error": {
-                        "type": provider_error_type(&error),
-                        "message": health_error_message(&error),
-                    },
+                    "error": health_error_detail(&error),
                 })),
             )
                 .into_response();
@@ -3061,10 +3050,7 @@ async fn health(State(state): State<AppState>) -> axum::response::Response {
                     "reasoning_effort": null,
                     "context_window": null,
                     "auto_compact_token_limit": null,
-                    "error": {
-                        "type": provider_error_type(&error),
-                        "message": health_error_message(&error),
-                    },
+                    "error": health_error_detail(&error),
                 })),
             )
                 .into_response();
@@ -3086,10 +3072,7 @@ async fn health(State(state): State<AppState>) -> axum::response::Response {
                         "reasoning_effort": null,
                         "context_window": null,
                         "auto_compact_token_limit": null,
-                        "error": {
-                            "type": provider_error_type(&error),
-                            "message": health_error_message(&error),
-                        },
+                        "error": health_error_detail(&error),
                     })),
                 )
                     .into_response()
@@ -4742,17 +4725,7 @@ async fn anthropic_messages(
                 ))),
             };
             if let Some(error) = error {
-                let status_code = match map_error_status(&error) {
-                    StatusCode::UNAUTHORIZED => 401u16,
-                    StatusCode::INTERNAL_SERVER_ERROR => 500u16,
-                    status => status.as_u16(),
-                };
-                let _ = sender
-                    .send(anthropic_stream_error_event(
-                        status_code,
-                        &public_error_message(&error),
-                    ))
-                    .await;
+                let _ = sender.send(anthropic_stream_error_event(&error)).await;
             }
         });
 
@@ -4929,7 +4902,7 @@ mod live_catalog_tests {
             ),
             (
                 ProviderError::UpstreamTransport(
-                    "connection reset access_token=shortSecret".to_string(),
+                    "connection reset Authorization: shortSecret".to_string(),
                 ),
                 "connection reset [redacted]",
             ),
@@ -4949,11 +4922,57 @@ mod live_catalog_tests {
 
         for (error, expected) in cases {
             assert_eq!(health_error_message(&error), expected);
+            assert_eq!(
+                health_error_detail(&error).get("upstream_status").is_some(),
+                matches!(error, ProviderError::UpstreamHttp { .. })
+            );
         }
     }
 
     #[test]
-    fn upstream_errors_bound_details_and_validate_retry_after() {
+    fn diagnostic_ids_survive_redaction_and_secrets_are_removed_before_truncation() {
+        let diagnostics = concat!(
+            "request_id=550e8400-e29b-41d4-a716-446655440000 req_abcdef0123456789abcdef0123456789 ",
+            "context_length_exceeded max_output_tokens=4096 very_long_snake_case_error_code_for_diagnostics ",
+            "model-with-a-very-long-diagnostic-slug token=invalid password=required api_key=missing ",
+            "session-token.0=invalid client_secret=missing chatgpt-account-id=unknown ",
+            "basic plan does not support gpt-6.3-astra; Basic authentication required"
+        );
+        let message = format!("Cookie: sid=one; other=two {diagnostics}");
+        assert_eq!(
+            sanitized_error_detail(&message),
+            format!("[redacted] {diagnostics}")
+        );
+        let secrets = [
+            "activeAccess",
+            "activeRefresh",
+            "activeIdentity",
+            "activeAccount",
+        ];
+        let prefix = format!("{} ", "x".repeat(483));
+        let message = format!("{prefix}{} suffix", secrets.join(" "));
+        assert_eq!(
+            sanitized_error_detail(&auth::redact_text(&message, &secrets)),
+            format!("{prefix}*** *** *** *** ")
+        );
+        for secret in [
+            "Authorization: Basic dXNlcjpwYXNz",
+            "Bearer longBearerToken",
+            "Cookie: sid=one; other=two",
+            "Set-Cookie: sid=one",
+            "eyJabc.payload.signature",
+            &format!("sk-{}", "a".repeat(50)),
+        ] {
+            let message = format!("{prefix}{secret} suffix");
+            assert_eq!(
+                sanitized_error_detail(&message),
+                format!("{prefix}[redacted] suffi")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_errors_bound_details_and_validate_retry_after() {
         for (status, value, valid) in [
             (503, "Wed, 21 Oct 2015 07:28:00 GMT", true),
             (429, "7", true),
@@ -4964,8 +4983,9 @@ mod live_catalog_tests {
                 status,
                 retry_after: Some(value.parse().unwrap()),
                 message: format!(
-                    "context_length_exceeded {} session-token.0=shortSecret token=\"two wordsSecret\" {}",
-                    "a".repeat(32),
+                    "context_length_exceeded Bearer firstSecret Authorization: Basic secondSecret eyJabc.xyz.sig \
+                     sk-0123456789abcdefSecret Authorization: authSecret\nCookie: sid=thirdSecret; x=fourthSecret\n\
+                     Set-Cookie: foo=lastSecret\n{{\"Cookie\":\"sid=jsonSecret\",\"code\":\"keep_this_code\"}} {}",
                     "busy ".repeat(200)
                 ),
             };
@@ -4973,6 +4993,9 @@ mod live_catalog_tests {
             assert_eq!(detail.len(), 500);
             assert!(detail.starts_with("context_length_exceeded [redacted]"));
             assert!(!detail.contains("Secret"));
+            assert!(!detail.contains("eyJabc"));
+            assert!(detail.contains("keep_this_code"));
+            let expected = valid.then(|| json!(value));
             for response in [
                 provider_error_response(&error),
                 anthropic_provider_error_response(&error),
@@ -4984,6 +5007,25 @@ mod live_catalog_tests {
                         .map(|v| v.to_str().unwrap()),
                     valid.then_some(value)
                 );
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["error"].get("retry_after"), expected.as_ref());
+            }
+            for event in [
+                openai_stream_error_event(&error),
+                responses_stream_error_event(&error),
+                anthropic_stream_error_event(&error),
+            ] {
+                let sse = Sse::new(stream::iter([Ok::<_, std::convert::Infallible>(event)]));
+                let bytes = axum::body::to_bytes(sse.into_response().into_body(), 4096)
+                    .await
+                    .unwrap();
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let (_, data) = text.split_once("data: ").unwrap();
+                let body: Value = serde_json::from_str(data).unwrap();
+                assert_eq!(body["error"].get("retry_after"), expected.as_ref());
             }
         }
     }
@@ -5579,6 +5621,8 @@ mod live_catalog_tests {
         assert_eq!(response.headers()["retry-after"], "23");
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["type"], "upstream_error");
+        assert_eq!(body["error"]["retry_after"], "23");
+        assert!(body["error"].get("upstream_status").is_none());
 
         let health = client.get(format!("{api}/health")).send().await.unwrap();
         assert_eq!(health.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
@@ -5588,6 +5632,8 @@ mod live_catalog_tests {
         assert_eq!(health_body["auth_available"], true);
         assert_eq!(health_body["catalog_status"], "unavailable");
         assert_eq!(health_body["error"]["type"], "upstream_error");
+        assert_eq!(health_body["error"]["upstream_status"], 429);
+        assert_eq!(health_body["error"]["retry_after"], "23");
         assert_eq!(health_body["error"]["message"], body["error"]["message"]);
         assert!(health_body["error"]["message"]
             .as_str()

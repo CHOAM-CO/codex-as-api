@@ -16,6 +16,7 @@ import {
   ChatGPTOAuthRefreshError,
   ChatGPTOAuthUnavailableError,
   ChatGPTOAuthUpstreamError,
+  redactText,
 } from "../auth.js";
 import {
   ChatGPTOAuthProvider,
@@ -688,14 +689,19 @@ describe("server error handling", () => {
   });
 
   it("preserves reasons and redacts credentials at JSON and SSE boundaries", async () => {
-    const secret = "context_length_exceeded access_token=fooSecret Bearer barSecret eyJabc.xyz.sig "
-      + 'session-token.0=shortSecret token="two wordsSecret" '
-      + "a".repeat(32) + " Cookie: session=bazSecret; second=quxSecret";
+    const secret = "context_length_exceeded Bearer barSecret eyJabc.xyz.sig Authorization: Basic anotherSecret "
+      + "sk-0123456789abcdefSecret Authorization: fooSecret\nCookie: session=bazSecret; second=quxSecret\n"
+      + 'Set-Cookie: id=shortSecret\n{"Cookie":"sid=jsonSecret","code":"keep_this_code"}';
     const cases: Array<{
       makeError: () => Error;
       publicMessage: string;
       status: number;
     }> = [
+      {
+        makeError: () => new ChatGPTOAuthUpstreamError(429, secret, "23"),
+        publicMessage: "context_length_exceeded [redacted]",
+        status: 429,
+      },
       {
         makeError: () => new ChatGPTOAuthUpstreamError(529, secret),
         publicMessage: "context_length_exceeded [redacted]",
@@ -740,7 +746,9 @@ describe("server error handling", () => {
           assert.equal(response.status, testCase.status);
           const text = await response.text();
           assert.equal(text.includes(testCase.publicMessage), true);
-          assert.doesNotMatch(text, /Secret|eyJabc|xyz\.sig|a{32}/);
+          assert.doesNotMatch(text, /Secret|eyJabc|xyz\.sig/);
+          if (testCase.publicMessage.includes("context_length_exceeded")) assert.match(text, /keep_this_code/);
+          assert.equal(JSON.parse(text).error.retry_after, testCase.status === 429 ? "23" : undefined);
         }
       });
 
@@ -749,10 +757,15 @@ describe("server error handling", () => {
           yield { type: "content", text: "partial" };
           throw testCase.makeError();
         },
+        async *createResponsesStream() {
+          yield { type: "response.output_text.delta", delta: "partial" };
+          throw testCase.makeError();
+        },
       };
       await withServer(streamingProvider, async (baseUrl) => {
         for (const [route, body] of [
           ["/v1/chat/completions", { stream: true, messages: [{ role: "user", content: "hello" }] }],
+          ["/v1/responses", { stream: true, input: "hello" }],
           ["/v1/messages", { model: "claude-sonnet-4-6", max_tokens: 64, stream: true, messages: [{ role: "user", content: "hello" }] }],
         ] as const) {
           const response = await fetch(`${baseUrl}${route}`, {
@@ -766,7 +779,9 @@ describe("server error handling", () => {
           assert.equal(response.status, 200);
           const text = await response.text();
           assert.equal(text.includes(testCase.publicMessage), true);
-          assert.doesNotMatch(text, /Secret|eyJabc|xyz\.sig|a{32}/);
+          assert.doesNotMatch(text, /Secret|eyJabc|xyz\.sig/);
+          const data = text.split("\n").filter(line => line.startsWith("data: ")).at(-1)!;
+          assert.equal(JSON.parse(data.slice(6)).error.retry_after, testCase.status === 429 ? "23" : undefined);
         }
       });
     }
@@ -794,6 +809,45 @@ describe("server error handling", () => {
       const body = await response.json() as { error: { type: string } };
       assert.equal(body.error.type, "upstream_error");
     });
+  });
+
+  it("preserves diagnostic identifiers and masks exact OAuth values before truncation", () => {
+    const diagnostics = "request_id=550e8400-e29b-41d4-a716-446655440000 req_abcdef0123456789abcdef0123456789 "
+      + "context_length_exceeded max_output_tokens=4096 very_long_snake_case_error_code_for_diagnostics "
+      + "model-with-a-very-long-diagnostic-slug token=invalid password=required api_key=missing "
+      + "session-token.0=invalid client_secret=missing chatgpt-account-id=unknown "
+      + "basic plan does not support gpt-6.3-astra; Basic authentication required";
+    const error = new ChatGPTOAuthUpstreamError(400, `Cookie: sid=one; other=two ${diagnostics}`);
+    assert.equal(error.message, `[redacted] ${diagnostics}`);
+    const credentials = ["activeAccess", "activeRefresh", "activeIdentity", "activeAccount"];
+    const prefix = "x".repeat(483) + " ";
+    const message = redactText(prefix + credentials.join(" ") + " suffix", ...credentials);
+    assert.equal(new ChatGPTOAuthUpstreamError(400, message).message, prefix + "*** *** *** *** ");
+    for (const secret of [
+      "Authorization: Basic dXNlcjpwYXNz",
+      "Bearer longBearerToken",
+      "Cookie: sid=one; other=two",
+      "Set-Cookie: sid=one",
+      "eyJabc.payload.signature",
+      "sk-" + "a".repeat(50),
+    ]) {
+      const capped = new ChatGPTOAuthUpstreamError(400, prefix + secret + " suffix");
+      assert.equal(capped.message, prefix + "[redacted] suffi");
+    }
+  });
+
+  it("distinguishes upstream HTTP errors from transport failures in health", async () => {
+    for (const error of [new ChatGPTOAuthUpstreamError(429, "busy", "7"), new ChatGPTOAuthUnavailableError("offline")]) {
+      await withServer({ async catalogSnapshot() { throw error; } }, async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/health`);
+        assert.equal(response.status, 503);
+        const body = await response.json() as { error: { upstream_status?: number; retry_after?: string } };
+        const http = error instanceof ChatGPTOAuthUpstreamError;
+        assert.equal(body.error.upstream_status, http ? 429 : undefined);
+        assert.equal(body.error.retry_after, http ? "7" : undefined);
+        assert.equal(response.headers.get("retry-after"), http ? "7" : null);
+      });
+    }
   });
 
   it("validates retry hints and caps sanitized messages", () => {

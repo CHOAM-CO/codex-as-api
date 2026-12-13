@@ -1,5 +1,10 @@
 # Release Notes
 
+## v1.0.5
+
+- Keep request IDs, model names and long diagnostic codes intact while redacting active OAuth credentials, authentication headers, JWTs and `sk-` keys before truncation.
+- Include `error.upstream_status` on upstream HTTP failures in `/health` and `error.retry_after` in JSON and streaming errors when a valid retry hint is available.
+
 ## v1.0.4
 
 - Preserve bounded, redacted upstream reasons in JSON, health and streaming errors, including quota and context-limit failures. Forward valid `Retry-After` headers on upstream HTTP 429 and 503 responses.

@@ -2282,6 +2282,7 @@ function sse(eventType: string, data: Record<string, unknown>): string {
 export function formatAnthropicError(
   status: number,
   message: string,
+  retryAfter?: string,
 ): Record<string, unknown> {
   const typeMap: Record<number, string> = {
     400: "invalid_request_error",
@@ -2297,6 +2298,7 @@ export function formatAnthropicError(
     error: {
       type: typeMap[status] ?? "api_error",
       message,
+      ...(retryAfter && { retry_after: retryAfter }),
     },
   };
 }

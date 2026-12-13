@@ -619,7 +619,7 @@ def _health_error_message(exc: BaseException) -> str:
 app = FastAPI(
     title="codex-as-api",
     description="Local OpenAI-compatible API server backed by ChatGPT/Codex OAuth.",
-    version="1.0.4",
+    version="1.0.5",
 )
 
 
@@ -862,12 +862,32 @@ def _retry_headers(exc: BaseException) -> dict[str, str]:
     return {}
 
 
+def _retry_fields(exc: BaseException) -> dict[str, str]:
+    if isinstance(exc, ChatGPTOAuthUpstreamError) and exc.retry_after:
+        return {"retry_after": exc.retry_after}
+    return {}
+
+
+def _health_error(exc: BaseException) -> dict[str, str | int]:
+    error: dict[str, str | int] = {"message": _health_error_message(exc), "type": _error_type(exc)}
+    if isinstance(exc, ChatGPTOAuthUpstreamError) and exc.upstream_status is not None:
+        error["upstream_status"] = exc.upstream_status
+        error.update(_retry_fields(exc))
+    return error
+
+
+def _anthropic_provider_error(status: int, exc: BaseException) -> dict[str, Any]:
+    body = format_anthropic_error(status, _public_error_message(exc))
+    body["error"].update(_retry_fields(exc))
+    return body
+
+
 def _anthropic_provider_error_response(exc: ChatGPTOAuthError) -> JSONResponse:
     status = _error_status(exc)
     return JSONResponse(
         status_code=status,
         headers=_retry_headers(exc),
-        content=format_anthropic_error(status, _public_error_message(exc)),
+        content=_anthropic_provider_error(status, exc),
     )
 
 
@@ -889,6 +909,7 @@ async def _chatgpt_oauth_error_handler(request: Request, exc: ChatGPTOAuthError)
                 "message": message,
                 "type": error_type,
                 "code": error_type,
+                **_retry_fields(exc),
             }
         },
     )
@@ -1943,10 +1964,7 @@ async def health() -> JSONResponse:
                 "reasoning_effort": None,
                 "context_window": None,
                 "auto_compact_token_limit": None,
-                "error": {
-                    "message": _health_error_message(exc),
-                    "type": _error_type(exc),
-                },
+                "error": _health_error(exc),
             },
         )
     try:
@@ -1982,10 +2000,7 @@ async def health() -> JSONResponse:
                 "reasoning_effort": None,
                 "context_window": None,
                 "auto_compact_token_limit": None,
-                "error": {
-                    "message": _health_error_message(exc),
-                    "type": _error_type(exc),
-                },
+                "error": _health_error(exc),
             },
         )
     return JSONResponse(
@@ -2218,6 +2233,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                             "message": _public_error_message(exc),
                             "type": error_type,
                             "code": error_type,
+                            **_retry_fields(exc),
                         }
                     }
                     yield f"data: {json.dumps(error)}\n\n"
@@ -2794,7 +2810,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
                     yield chunk
             except Exception as exc:  # noqa: BLE001 - serialize runtime stream failures in-band
                 status = _error_status(exc) if isinstance(exc, ChatGPTOAuthError) else 500
-                error = format_anthropic_error(status, _public_error_message(exc))
+                error = _anthropic_provider_error(status, exc)
                 yield f"event: error\ndata: {json.dumps(error, ensure_ascii=False)}\n\n"
 
         try:
@@ -3220,6 +3236,7 @@ async def openai_responses(http_request: Request) -> JSONResponse | StreamingRes
                         "message": _public_error_message(exc),
                         "type": error_type,
                         "code": error_type,
+                        **_retry_fields(exc),
                     },
                 }
                 yield f"event: error\ndata: {json.dumps(error, ensure_ascii=False)}\n\n"

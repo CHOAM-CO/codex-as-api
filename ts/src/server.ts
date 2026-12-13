@@ -442,16 +442,23 @@ function healthErrorMessage(err: unknown): string {
   return "health preflight failed";
 }
 
+function retryAfter(err: unknown): string | undefined {
+  return err instanceof ChatGPTOAuthUpstreamError ? err.retryAfter : undefined;
+}
+
+function openAIError(err: unknown) {
+  const type = errorType(err);
+  return { message: publicErrorMessage(err), type, code: type, retry_after: retryAfter(err) };
+}
+
 function forwardRetryAfter(err: unknown, res: Response): void {
-  if (err instanceof ChatGPTOAuthUpstreamError && err.retryAfter) res.set("Retry-After", err.retryAfter);
+  const hint = retryAfter(err);
+  if (hint) res.set("Retry-After", hint);
 }
 
 function handleError(err: unknown, res: Response): void {
   const status = errorStatus(err);
-  const type = errorType(err);
-  const body = {
-    error: { message: publicErrorMessage(err), type, code: type },
-  };
+  const body = { error: openAIError(err) };
 
   if (res.headersSent) {
     if (!res.writableEnded) res.end();
@@ -535,30 +542,19 @@ async function writeWithBackpressure(
 
 function writeOpenAIStreamError(err: unknown, res: Response): void {
   if (res.writableEnded) return;
-  const type = errorType(err);
-  res.write(
-    `data: ${JSON.stringify({
-      error: { message: publicErrorMessage(err), type, code: type },
-    })}\n\n`,
-  );
+  res.write(`data: ${JSON.stringify({ error: openAIError(err) })}\n\n`);
   res.end();
 }
 
 function writeResponsesStreamError(err: unknown, res: Response): void {
   if (res.writableEnded) return;
-  const type = errorType(err);
-  res.write(
-    `event: error\ndata: ${JSON.stringify({
-      type: "error",
-      error: { message: publicErrorMessage(err), type, code: type },
-    })}\n\n`,
-  );
+  res.write(`event: error\ndata: ${JSON.stringify({ type: "error", error: openAIError(err) })}\n\n`);
   res.end();
 }
 
 function handleAnthropicError(err: unknown, res: Response): void {
   const status = errorStatus(err);
-  const body = formatAnthropicError(status, publicErrorMessage(err));
+  const body = formatAnthropicError(status, publicErrorMessage(err), retryAfter(err));
 
   if (res.headersSent) {
     if (!res.writableEnded) {
@@ -835,6 +831,8 @@ export function createApp(opts?: CreateAppOptions): express.Express {
         error: {
           type,
           message: healthErrorMessage(err),
+          upstream_status: err instanceof ChatGPTOAuthUpstreamError ? err.status : undefined,
+          retry_after: retryAfter(err),
         },
       });
     }

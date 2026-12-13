@@ -19,6 +19,7 @@ from codex_as_api.auth import (
     ChatGPTOAuthCatalogUnavailableError,
     ChatGPTOAuthMissingError,
     ChatGPTOAuthUpstreamError,
+    redact_text,
 )
 from codex_as_api.codex_config import CodexConfig
 from codex_as_api.messages import AssistantResponse, Message, MessageRole, Usage
@@ -463,6 +464,7 @@ def test_health_catalog_upstream_401_preserves_upstream_taxonomy(monkeypatch):
     assert body["error"] == {
         "message": "catalog authentication rejected",
         "type": "upstream_error",
+        "upstream_status": 401,
     }
     models_response = test_client.get("/v1/models")
     assert models_response.status_code == 401
@@ -473,6 +475,50 @@ def test_health_catalog_upstream_401_preserves_upstream_taxonomy(monkeypatch):
     }
 
 
+def test_health_omits_upstream_status_when_token_refresh_times_out(client, auth_json_factory, monkeypatch):
+    auth_json_factory(access_payload={"exp": 1})
+
+    def timeout(request, *, timeout):
+        assert json.loads(request.data)["grant_type"] == "refresh_token"
+        raise TimeoutError("refresh timed out")
+
+    monkeypatch.setattr("codex_as_api.auth._urlopen_no_redirect", timeout)
+    response = client.get("/health")
+
+    assert response.status_code == 503
+    assert response.json()["error"] == {
+        "message": "ChatGPT OAuth token refresh failed",
+        "type": "upstream_error",
+    }
+    assert "retry-after" not in response.headers
+
+
+def test_diagnostics_survive_redaction_and_secrets_are_removed_before_truncation():
+    diagnostics = (
+        "request_id=550e8400-e29b-41d4-a716-446655440000 req_abcdef0123456789abcdef0123456789 "
+        "context_length_exceeded max_output_tokens=4096 very_long_snake_case_error_code_for_diagnostics "
+        "model-with-a-very-long-diagnostic-slug token=invalid password=required api_key=missing "
+        "session-token.0=invalid client_secret=missing chatgpt-account-id=unknown "
+        "basic plan does not support gpt-6.3-astra; Basic authentication required"
+    )
+    error = ChatGPTOAuthUpstreamError(400, f"Cookie: sid=one; other=two {diagnostics}")
+    assert str(error) == f"[redacted] {diagnostics}"
+    credentials = ("activeAccess", "activeRefresh", "activeIdentity", "activeAccount")
+    prefix = "x" * 483 + " "
+    message = redact_text(prefix + " ".join(credentials) + " suffix", *credentials)
+    assert str(ChatGPTOAuthUpstreamError(400, message)) == prefix + "*** *** *** *** "
+    for secret in (
+        "Authorization: Basic dXNlcjpwYXNz",
+        "Bearer longBearerToken",
+        "Cookie: sid=one; other=two",
+        "Set-Cookie: sid=one",
+        "eyJabc.payload.signature",
+        "sk-" + "a" * 50,
+    ):
+        detail = str(ChatGPTOAuthUpstreamError(400, prefix + secret + " suffix"))
+        assert detail == prefix + "[redacted] suffi"
+
+
 @pytest.mark.parametrize(
     ("status", "hint", "expected"),
     [
@@ -480,6 +526,7 @@ def test_health_catalog_upstream_401_preserves_upstream_taxonomy(monkeypatch):
         (503, "Wed, 21 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2015 07:28:00 GMT"),
         (429, "1\r\nx: bad", None),
         (400, "7", None),
+        (502, "7", None),
     ],
 )
 def test_upstream_detail_and_retry_headers(client, monkeypatch, status, hint, expected):
@@ -488,9 +535,9 @@ def test_upstream_detail_and_retry_headers(client, monkeypatch, status, hint, ex
     def rejected_catalog():
         raise ChatGPTOAuthUpstreamError(
             status,
-            "usage_limit_reached Bearer sentinel eyJabc.xyz.sig " + "a" * 32
-            + ' session-token.0=sentinel token="two sentinel"'
-            + " Cookie: session=sentinel; x=sentinel\n" + "busy " * 150,
+            "usage_limit_reached Bearer sentinel eyJabc.xyz.sig Authorization: Basic sentinel sk-sentinel0123456789 "
+            "Authorization: sentinel\nCookie: session=sentinel; x=sentinel\nSet-Cookie: id=sentinel\n"
+            '{"Cookie":"sid=sentinel","code":"keep_this_code"} ' + "busy " * 150,
             hint,
         )
 
@@ -503,10 +550,18 @@ def test_upstream_detail_and_retry_headers(client, monkeypatch, status, hint, ex
         }),
     ):
         assert response.headers.get("retry-after") == expected
-        message = response.json()["error"]["message"]
+        error = response.json()["error"]
+        assert error.get("retry_after") == expected
+        assert ("retry_after" in error) == (expected is not None)
+        if response.request.url.path == "/health":
+            assert error["upstream_status"] == status
+        else:
+            assert "upstream_status" not in error
+        message = error["message"]
         assert len(message) == 500
         assert message.startswith("usage_limit_reached [redacted]")
-        assert not any(secret in message for secret in ("sentinel", "eyJabc", "xyz.sig", "a" * 32))
+        assert "keep_this_code" in message
+        assert not any(secret in message for secret in ("sentinel", "eyJabc", "xyz.sig"))
 
 
 def test_health_unexpected_failure_keeps_flat_safe_schema(monkeypatch):
@@ -3290,6 +3345,29 @@ def test_compact_rejects_invalid_previous_response_id_before_upstream(
     assert recording_backend.requests.empty()
 
 
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/responses", {"input": "hi"}),
+        ("/v1/messages", {"model": "claude-sonnet-4-5", "max_tokens": 64,
+                          "messages": [{"role": "user", "content": "hi"}]}),
+    ],
+)
+def test_stream_retry_hint(client, monkeypatch, route, body):
+    import codex_as_api.server as server_mod
+
+    def failing_sse(*args, **kwargs):
+        yield {"type": "response.output_text.delta", "delta": "partial"}
+        raise ChatGPTOAuthUpstreamError(429, "quota", "23")
+
+    monkeypatch.setattr(server_mod._provider, "_post_sse", failing_sse)
+    response = client.post(route, json={"stream": True, **body})
+    assert response.status_code == 200
+    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+    assert events[-1]["error"]["retry_after"] == "23"
+
+
 @pytest.mark.parametrize("failure", ["response_failed", "truncated_eof"])
 def test_openai_runtime_stream_failure_is_reported_in_band(client, monkeypatch, failure):
     import codex_as_api.server as server_mod
@@ -3300,7 +3378,7 @@ def test_openai_runtime_stream_failure_is_reported_in_band(client, monkeypatch, 
         if failure == "response_failed":
             yield {
                 "type": "response.failed",
-                "response": {"error": {"code": "context_length_exceeded", "message": "access_token=sentinel"}},
+                "response": {"error": {"code": "context_length_exceeded", "message": "Bearer sentinel"}},
             }
 
     monkeypatch.setattr(server_mod._provider, "_post_sse", failing_sse)
@@ -3392,7 +3470,7 @@ def test_anthropic_runtime_stream_failure_is_reported_in_band(client, monkeypatc
         if failure == "response_failed":
             yield {
                 "type": "response.failed",
-                "response": {"error": {"code": "context_length_exceeded", "message": "access_token=sentinel"}},
+                "response": {"error": {"code": "context_length_exceeded", "message": "Bearer sentinel"}},
             }
 
     monkeypatch.setattr(server_mod._provider, "_post_sse", failing_sse)

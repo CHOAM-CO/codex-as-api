@@ -1,7 +1,9 @@
 //! OAuth client identity and token handling informed by OpenAI Codex
 //! rust-v0.164.0 `codex-rs/login/src/oauth/client.rs`, Apache-2.0.
 //! Project credentials are stored separately; no Codex CLI credentials are imported.
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
@@ -22,6 +24,10 @@ pub const CHATGPT_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const DEFAULT_AUTH_PATH: &str = "~/.codex-as-api/auth.json";
 pub const DEFAULT_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 pub const REFRESH_URL_OVERRIDE_ENV: &str = "CODEX_REFRESH_TOKEN_URL_OVERRIDE";
+pub const ENCRYPTION_KEY_ENV: &str = "CODEX_AS_API_ENCRYPTION_KEY";
+const AUTH_ENCRYPTION_FORMAT: &str = "codex-as-api-auth-encrypted-v1";
+const AUTH_ENCRYPTION_ALG: &str = "AES-256-GCM";
+const AUTH_ENCRYPTION_AAD: &[u8] = b"codex-as-api-auth-v1";
 const REFRESH_WINDOW_MINUTES: i64 = 5;
 
 static REFRESH_LOCKS: std::sync::LazyLock<Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<()>>>>> =
@@ -275,16 +281,162 @@ pub fn redact_text(text: &str, values: &[&str]) -> String {
 
 pub fn load_token_data(auth_json_path: Option<&str>) -> Result<ChatGPTTokenData, AuthError> {
     let path = resolve_auth_path(auth_json_path)?;
-    let raw = fs::read_to_string(&path).map_err(|e| {
+    let (data, encrypted) = read_auth_document(&path)?;
+    let token = token_data_from_document(&data, path.clone())?;
+    if !encrypted && encryption_key_from_env()?.is_some() {
+        write_auth_json(&path, &data)?;
+    }
+    Ok(token)
+}
+
+fn read_auth_document(path: &Path) -> Result<(Value, bool), AuthError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AuthError::Missing("ChatGPT OAuth auth file not found".to_string())
         } else {
             AuthError::Missing("ChatGPT OAuth auth file is unavailable".to_string())
         }
     })?;
-    let data = strict_json::parse_str(&raw)
+    parse_auth_document(&raw)
+}
+
+fn parse_auth_document(raw: &str) -> Result<(Value, bool), AuthError> {
+    let parsed = strict_json::parse_str(raw)
         .map_err(|_| AuthError::OAuth("ChatGPT OAuth auth file is invalid JSON".to_string()))?;
-    token_data_from_document(&data, path)
+    let encrypted = parsed
+        .as_object()
+        .and_then(|object| object.get("format"))
+        .and_then(Value::as_str)
+        == Some(AUTH_ENCRYPTION_FORMAT);
+    if encrypted {
+        let key = encryption_key_from_env()?.ok_or_else(|| {
+            AuthError::OAuth(format!("encrypted auth file requires {ENCRYPTION_KEY_ENV}"))
+        })?;
+        let data = decrypt_auth_document(&key, &parsed)?;
+        Ok((data, true))
+    } else {
+        Ok((parsed, false))
+    }
+}
+
+fn encryption_key_from_env() -> Result<Option<[u8; 32]>, AuthError> {
+    match std::env::var(ENCRYPTION_KEY_ENV) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(AuthError::OAuth(format!(
+            "{ENCRYPTION_KEY_ENV} must contain valid Unicode"
+        ))),
+        Ok(raw) => parse_encryption_key(&raw).map(Some),
+    }
+}
+
+fn parse_encryption_key(raw: &str) -> Result<[u8; 32], AuthError> {
+    if raw.is_empty() || raw != raw.trim() {
+        return Err(AuthError::OAuth(format!(
+            "{ENCRYPTION_KEY_ENV} must not be empty or contain surrounding whitespace"
+        )));
+    }
+    let decoded = if raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let mut bytes = Vec::with_capacity(32);
+        for chunk in raw.as_bytes().chunks_exact(2) {
+            let hi = (chunk[0] as char).to_digit(16).unwrap() as u8;
+            let lo = (chunk[1] as char).to_digit(16).unwrap() as u8;
+            bytes.push((hi << 4) | lo);
+        }
+        Some(bytes)
+    } else {
+        let candidates = [
+            URL_SAFE_NO_PAD.decode(raw).ok(),
+            STANDARD_NO_PAD.decode(raw).ok(),
+            STANDARD.decode(raw).ok(),
+            URL_SAFE.decode(raw).ok(),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|bytes| bytes.len() == 32)
+    }
+    .ok_or_else(|| {
+        AuthError::OAuth(format!(
+            "{ENCRYPTION_KEY_ENV} must be a base64 or 64-character hex value that decodes to 32 bytes"
+        ))
+    })?;
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&decoded);
+    Ok(key)
+}
+
+fn encrypt_auth_document(key: &[u8; 32], data: &Value) -> Result<Value, AuthError> {
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|_| AuthError::OAuth("failed to initialize auth encryption".to_string()))?;
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let plaintext = serde_json::to_vec(data)
+        .map_err(|error| AuthError::OAuth(format!("failed to serialize auth data: {error}")))?;
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: &plaintext,
+                aad: AUTH_ENCRYPTION_AAD,
+            },
+        )
+        .map_err(|_| AuthError::OAuth("failed to encrypt auth data".to_string()))?;
+    Ok(serde_json::json!({
+        "format": AUTH_ENCRYPTION_FORMAT,
+        "alg": AUTH_ENCRYPTION_ALG,
+        "nonce": STANDARD_NO_PAD.encode(nonce.as_slice()),
+        "ciphertext": STANDARD_NO_PAD.encode(ciphertext),
+    }))
+}
+
+fn decrypt_auth_document(key: &[u8; 32], envelope: &Value) -> Result<Value, AuthError> {
+    let object = envelope
+        .as_object()
+        .ok_or_else(|| AuthError::OAuth("encrypted auth file must be an object".to_string()))?;
+    if object.get("format").and_then(Value::as_str) != Some(AUTH_ENCRYPTION_FORMAT)
+        || object.get("alg").and_then(Value::as_str) != Some(AUTH_ENCRYPTION_ALG)
+    {
+        return Err(AuthError::OAuth(
+            "encrypted auth file has an unsupported format".to_string(),
+        ));
+    }
+    let nonce_text = object
+        .get("nonce")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AuthError::OAuth("encrypted auth file is missing nonce".to_string()))?;
+    let ciphertext_text = object
+        .get("ciphertext")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AuthError::OAuth("encrypted auth file is missing ciphertext".to_string()))?;
+    let nonce_bytes = STANDARD_NO_PAD
+        .decode(nonce_text)
+        .or_else(|_| STANDARD.decode(nonce_text))
+        .map_err(|_| AuthError::OAuth("encrypted auth file nonce is invalid".to_string()))?;
+    if nonce_bytes.len() != 12 {
+        return Err(AuthError::OAuth(
+            "encrypted auth file nonce is invalid".to_string(),
+        ));
+    }
+    let ciphertext = STANDARD_NO_PAD
+        .decode(ciphertext_text)
+        .or_else(|_| STANDARD.decode(ciphertext_text))
+        .map_err(|_| AuthError::OAuth("encrypted auth file ciphertext is invalid".to_string()))?;
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|_| AuthError::OAuth("failed to initialize auth decryption".to_string()))?;
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &ciphertext,
+                aad: AUTH_ENCRYPTION_AAD,
+            },
+        )
+        .map_err(|_| {
+            AuthError::OAuth(format!(
+                "failed to decrypt auth file; check {ENCRYPTION_KEY_ENV}"
+            ))
+        })?;
+    strict_json::parse_slice(&plaintext)
+        .map_err(|_| AuthError::OAuth("decrypted auth file is invalid JSON".to_string()))
 }
 
 fn token_data_from_document(data: &Value, path: PathBuf) -> Result<ChatGPTTokenData, AuthError> {
@@ -503,9 +655,7 @@ pub fn local_auth_status(auth_json_path: Option<&str>) -> &'static str {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "unauthenticated",
         Err(_) => return "reauthentication_required",
     };
-    match strict_json::parse_str(&raw)
-        .and_then(|data| token_data_from_document(&data, path).map_err(|_| String::new()))
-    {
+    match parse_auth_document(&raw).and_then(|(data, _)| token_data_from_document(&data, path)) {
         Ok(_) => "authenticated",
         Err(_) => "reauthentication_required",
     }
@@ -642,7 +792,11 @@ fn write_auth_json_with_sync(
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    let payload = serde_json::to_string_pretty(data)
+    let document = match encryption_key_from_env()? {
+        Some(key) => encrypt_auth_document(&key, data)?,
+        None => data.clone(),
+    };
+    let payload = serde_json::to_string_pretty(&document)
         .map_err(|e| AuthError::OAuth(format!("failed to serialize auth data: {}", e)))?
         + "\n";
 
@@ -1017,9 +1171,7 @@ fn persist_refresh_payload(
     }
     validate_refreshed_token_accounts(payload, &current.account_id)?;
 
-    let auth_raw = fs::read_to_string(&current.auth_path)
-        .map_err(|_| AuthError::Internal("failed to re-read auth file".to_string()))?;
-    let mut data = strict_json::parse_str(&auth_raw)
+    let (mut data, _) = read_auth_document(&current.auth_path)
         .map_err(|_| AuthError::Internal("failed to parse auth file".to_string()))?;
 
     let exact = token_data_from_document(&data, current.auth_path.clone()).map_err(|_| {
@@ -1087,6 +1239,45 @@ mod tests {
     use std::io::Write;
 
     static AUTH_PATH_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn encryption_key_accepts_base64_and_hex_and_rejects_other_values() {
+        let raw = [7u8; 32];
+        let base64 = STANDARD.encode(raw);
+        assert_eq!(parse_encryption_key(&base64).unwrap(), raw);
+        let hex = "07".repeat(32);
+        assert_eq!(parse_encryption_key(&hex).unwrap(), raw);
+        assert!(parse_encryption_key("").is_err());
+        assert!(parse_encryption_key("not-a-key").is_err());
+        assert!(parse_encryption_key(&format!(" {base64}")).is_err());
+        assert!(parse_encryption_key(&STANDARD.encode([1u8; 16])).is_err());
+    }
+
+    #[test]
+    fn encrypted_auth_document_round_trips_with_fresh_nonce_and_rejects_wrong_key() {
+        let key = [9u8; 32];
+        let data = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "access-secret",
+                "refresh_token": "refresh-secret",
+                "id_token": "id-secret",
+                "account_id": "account"
+            }
+        });
+        let first = encrypt_auth_document(&key, &data).unwrap();
+        let second = encrypt_auth_document(&key, &data).unwrap();
+        assert_eq!(first["format"], AUTH_ENCRYPTION_FORMAT);
+        assert_eq!(first["alg"], AUTH_ENCRYPTION_ALG);
+        assert_ne!(first["nonce"], second["nonce"]);
+        assert_ne!(first["ciphertext"], second["ciphertext"]);
+        let serialized = first.to_string();
+        assert!(!serialized.contains("refresh-secret"));
+        assert!(!serialized.contains("access-secret"));
+        assert_eq!(decrypt_auth_document(&key, &first).unwrap(), data);
+        assert_eq!(decrypt_auth_document(&key, &second).unwrap(), data);
+        assert!(decrypt_auth_document(&[8u8; 32], &first).is_err());
+    }
 
     #[test]
     fn login_deadline_guard_runs_after_temp_sync_and_preserves_existing_store() {

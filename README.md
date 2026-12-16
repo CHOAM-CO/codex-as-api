@@ -228,6 +228,7 @@ Environment variables (Python, Rust, and TypeScript):
 | `CODEX_AS_API_AUTH_PATH` | `CODEX_AS_API_HOME/auth.json`, else `~/.codex-as-api/auth.json` | Explicit application-owned OAuth store path; not an import command |
 | `CODEX_AS_API_HOME` | `~/.codex-as-api` | Application-owned credential directory |
 | `CODEX_AS_API_ADMIN_KEY` | unset (management disabled) | Independent bearer key for `/auth/*`; never use an OAuth token as this key |
+| `CODEX_AS_API_ENCRYPTION_KEY` | unset (plaintext store) | Rust: optional 32-byte key (base64 or 64-character hex) for AES-256-GCM encryption of the OAuth store |
 | `CODEX_AS_API_RESPONSES_LITE` | `auto` | Responses Lite mode: `auto`, `on`, or `off` |
 | `CODEX_AS_API_CODEX_METADATA` | `off` | Add Codex-style per-turn `client_metadata` and related backend headers |
 | `CODEX_HOME` | `~/.codex` | Optional Codex model/config discovery only; never used to find credentials |
@@ -248,6 +249,23 @@ NO_PROXY=localhost,127.0.0.1,::1 codex-as-api
 The server's own listener is unaffected: it binds to `CODEX_AS_API_HOST` and
 `CODEX_AS_API_PORT` as usual. Loopback requests stay local when loopback
 addresses are present in `NO_PROXY`, which is the default in the example above.
+
+### Encryption at rest (Rust)
+
+The Rust server encrypts the OAuth credential store with AES-256-GCM when
+`CODEX_AS_API_ENCRYPTION_KEY` is set. The key must decode to 32 bytes as base64
+or 64-character hex, for example with `openssl rand -base64 32`. Keep the key in
+the server environment, not in the credential file.
+
+When the key is set, new logins and token refreshes are encrypted automatically
+and existing plaintext credential files are encrypted on first read. When an
+encrypted store is present, the server decrypts it automatically for each
+request. A missing or wrong key makes the encrypted store unavailable and the
+API reports that credentials are unavailable; no plaintext fallback is written.
+
+```bash
+CODEX_AS_API_ENCRYPTION_KEY="$(openssl rand -base64 32)" codex-as-api
+```
 
 The server also reads root-level Codex CLI settings from `~/.codex/config.toml`:
 

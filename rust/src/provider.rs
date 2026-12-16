@@ -3496,6 +3496,155 @@ impl ChatGPTOAuthProvider {
 
         unreachable!("ChatGPT OAuth request retry state")
     }
+
+    pub fn transcribe_audio(&self, wav: &[u8]) -> Result<String, ProviderError> {
+        use std::io::Read;
+
+        let client_version = self
+            .version_resolver
+            .resolve_blocking()
+            .map_err(provider_error_from_version_error)?;
+        let url = self.transcribe_url();
+        for attempt in 0..2 {
+            let (mut headers, token) = self.headers(&client_version)?;
+            let boundary = format!("----codex-as-api-{}", uuid::Uuid::new_v4().simple());
+            headers.insert(
+                "Content-Type".to_string(),
+                format!("multipart/form-data; boundary={boundary}"),
+            );
+            headers.insert("Accept".to_string(), "application/json".to_string());
+            let token_values = [
+                token.access_token.as_str(),
+                token.refresh_token.as_str(),
+                token.id_token.as_str(),
+                token.account_id.as_str(),
+            ];
+            let body = transcribe_multipart_body(&boundary, wav);
+            let client = reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| ProviderError::Request(error.to_string()))?;
+            let mut builder = client.post(&url);
+            for (key, value) in &headers {
+                builder = builder.header(key.as_str(), value.as_str());
+            }
+            builder = builder
+                .timeout(crate::transcribe::UPSTREAM_TIMEOUT)
+                .body(body);
+
+            match builder.send() {
+                Ok(response) => {
+                    let status = response.status();
+                    if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                        drop(response);
+                        auth::refresh_after_unauthorized(&token)?;
+                        continue;
+                    }
+                    if !status.is_success() {
+                        let retry_after =
+                            response.headers().get(reqwest::header::RETRY_AFTER).cloned();
+                        let message = if status == reqwest::StatusCode::GATEWAY_TIMEOUT {
+                            "Codex transcription timed out".to_string()
+                        } else {
+                            "Codex transcription failed".to_string()
+                        };
+                        return Err(ProviderError::UpstreamHttp {
+                            status: status.as_u16(),
+                            message,
+                            retry_after,
+                        });
+                    }
+                    let content_type_ok = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| {
+                            value
+                                .split(';')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .eq_ignore_ascii_case("application/json")
+                        });
+                    if !content_type_ok {
+                        return Err(ProviderError::UpstreamProtocol(
+                            "Invalid transcription response".to_string(),
+                        ));
+                    }
+                    let mut bytes = Vec::new();
+                    response
+                        .take((crate::transcribe::MAX_TRANSCRIPTION_RESPONSE_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)
+                        .map_err(|error| {
+                            ProviderError::UpstreamTransport(format!(
+                                "Codex transcription failed: {}",
+                                auth::redact_text(&error.to_string(), &token_values)
+                            ))
+                        })?;
+                    if bytes.len() > crate::transcribe::MAX_TRANSCRIPTION_RESPONSE_BYTES {
+                        return Err(ProviderError::UpstreamProtocol(
+                            "Invalid transcription response".to_string(),
+                        ));
+                    }
+                    let payload = strict_json::parse_slice(&bytes).map_err(|_| {
+                        ProviderError::UpstreamProtocol(
+                            "Invalid transcription response".to_string(),
+                        )
+                    })?;
+                    let text = payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            ProviderError::UpstreamProtocol(
+                                "Invalid transcription response".to_string(),
+                            )
+                        })?;
+                    if text.chars().count() > crate::transcribe::MAX_TRANSCRIPTION_TEXT_CHARS {
+                        return Err(ProviderError::UpstreamProtocol(
+                            "Invalid transcription response".to_string(),
+                        ));
+                    }
+                    return Ok(text.to_string());
+                }
+                Err(error) => {
+                    if error.is_timeout() {
+                        return Err(ProviderError::UpstreamHttp {
+                            status: 504,
+                            message: "Codex transcription timed out".to_string(),
+                            retry_after: None,
+                        });
+                    }
+                    return Err(ProviderError::UpstreamTransport(format!(
+                        "Codex transcription failed: {}",
+                        auth::redact_text(&error.to_string(), &token_values)
+                    )));
+                }
+            }
+        }
+
+        unreachable!("ChatGPT OAuth transcription retry state")
+    }
+
+    fn transcribe_url(&self) -> String {
+        if let Some(prefix) = self.base_url.strip_suffix("/backend-api/codex") {
+            format!("{prefix}/backend-api/transcribe")
+        } else {
+            format!("{}/transcribe", self.base_url)
+        }
+    }
+}
+
+fn transcribe_multipart_body(boundary: &str, wav: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(wav.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
 }
 
 async fn wait_for_cancellation(cancellation: Option<Arc<AtomicBool>>) {

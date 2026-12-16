@@ -89,6 +89,7 @@ pub struct Usage {
     pub total_tokens: i64,
     pub cached_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +200,7 @@ mod tests {
             total_tokens: 150,
             cached_tokens: Some(20),
             cache_write_tokens: None,
+            reasoning_tokens: None,
         };
         assert_eq!(u.total_tokens, 150);
         assert_eq!(u.cached_tokens, Some(20));
@@ -212,8 +214,10 @@ mod tests {
             total_tokens: 150,
             cached_tokens: Some(0),
             cache_write_tokens: Some(9),
+            reasoning_tokens: Some(4),
         };
         assert_eq!(u.cache_write_tokens, Some(9));
+        assert_eq!(u.reasoning_tokens, Some(4));
     }
 
     #[test]
@@ -224,6 +228,7 @@ mod tests {
             total_tokens: 7,
             cached_tokens: Some(2),
             cache_write_tokens: None,
+            reasoning_tokens: None,
         };
         let value = serde_json::to_value(u).unwrap();
         assert_eq!(value["prompt_tokens"], 4);

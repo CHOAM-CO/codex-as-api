@@ -6677,12 +6677,30 @@ pub(crate) fn parse_usage(value: &Value) -> Result<Usage, ProviderError> {
         }
     };
 
+    let reasoning_tokens = match obj.get("output_tokens_details") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let details = value.as_object().ok_or_else(|| {
+                invalid("usage output_tokens_details must be an object or null".to_string())
+            })?;
+            match details.get("reasoning_tokens") {
+                None | Some(Value::Null) => None,
+                Some(value) => {
+                    Some(value.as_i64().filter(|value| *value >= 0).ok_or_else(|| {
+                        invalid("usage reasoning_tokens must be a non-negative integer".to_string())
+                    })?)
+                }
+            }
+        }
+    };
+
     Ok(Usage {
         prompt_tokens: prompt,
         completion_tokens: completion,
         total_tokens: total,
         cached_tokens,
         cache_write_tokens,
+        reasoning_tokens,
     })
 }
 

@@ -1,7 +1,7 @@
 use axum::extract::rejection::JsonRejection;
 use axum::extract::Request;
 use axum::extract::{DefaultBodyLimit, OriginalUri, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::Response;
@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::anthropic_adapter::{
     anthropic_request_to_internal, anthropic_request_to_internal_for_model,
@@ -405,6 +406,15 @@ fn openai_usage_value(usage: &crate::messages::Usage) -> Value {
             .as_object_mut()
             .expect("usage literal must be an object")
             .insert("prompt_tokens_details".to_string(), Value::Object(details));
+    }
+    if let Some(reasoning_tokens) = usage.reasoning_tokens {
+        value
+            .as_object_mut()
+            .expect("usage literal must be an object")
+            .insert(
+                "completion_tokens_details".to_string(),
+                json!({"reasoning_tokens": reasoning_tokens}),
+            );
     }
     value
 }
@@ -1318,6 +1328,24 @@ fn management_router(
         .layer(middleware::from_fn_with_state(key, management_guard))
 }
 
+fn browser_extension_cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            origin.to_str().is_ok_and(|origin| {
+                origin.starts_with("chrome-extension://")
+                    || origin.starts_with("moz-extension://")
+                    || origin.starts_with("safari-web-extension://")
+            })
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers(Any)
+        .expose_headers([
+            HeaderName::from_static("retry-after"),
+            HeaderName::from_static("retry-after-ms"),
+        ])
+        .max_age(Duration::from_secs(600))
+}
+
 pub fn create_router(state: AppState) -> Router {
     let login = crate::device_login::DeviceLogin::new(login_commit(state.auth_path.as_deref()))
         .expect("failed to construct device login HTTP client");
@@ -1329,6 +1357,7 @@ pub fn create_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
+        .route("/v1/models/{id}", get(model_by_id))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/responses", post(openai_responses))
         .route("/v1/responses/compact", post(openai_responses_compact))
@@ -1338,6 +1367,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/v1/messages/compact", post(compact))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/messages", post(anthropic_messages))
+        .layer(browser_extension_cors())
         .layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT_BYTES))
         .with_state(state)
         .merge(management)
@@ -1871,10 +1901,20 @@ fn reject_unsupported_openai_controls(req: &ChatCompletionRequest) -> Result<boo
             })?;
         }
     }
+    for (name, value) in [
+        ("max_tokens", req.max_tokens),
+        ("max_completion_tokens", req.max_completion_tokens),
+    ] {
+        if let Some(limit) = value {
+            if limit <= 0 {
+                return Err(ProviderError::InvalidRequest(format!(
+                    "{name} must be a positive integer when provided"
+                )));
+            }
+        }
+    }
     for (name, present) in [
         ("temperature", req.temperature.is_some()),
-        ("max_tokens", req.max_tokens.is_some()),
-        ("max_completion_tokens", req.max_completion_tokens.is_some()),
         ("top_p", req.top_p.is_some()),
         ("frequency_penalty", req.frequency_penalty.is_some()),
         ("presence_penalty", req.presence_penalty.is_some()),
@@ -2874,6 +2914,47 @@ fn append_anthropic_usage_log(
     }
 }
 
+fn openai_model_value(model: &ModelInfo, created: i64) -> Value {
+    let supported_efforts: Vec<&str> = model
+        .supported_reasoning_levels
+        .iter()
+        .map(|level| level.effort.as_str())
+        .collect();
+    json!({
+        "id": model.slug,
+        "object": "model",
+        "created": created,
+        "owned_by": "openai",
+        "display_name": model.display_name,
+        "description": model.description,
+        "priority": model.priority,
+        "visibility": model.visibility,
+        "supported_in_api": model.supported_in_api,
+        "default_reasoning_level": model.default_reasoning_level,
+        "supported_reasoning_levels": model.supported_reasoning_levels,
+        "reasoning": {
+            "supported_efforts": supported_efforts,
+            "default_effort": model.default_reasoning_level,
+        },
+        "supports_reasoning": !supported_efforts.is_empty(),
+        "multi_agent_reasoning_effort": model.multi_agent_reasoning_effort,
+        "supports_reasoning_summary_parameter": model.supports_reasoning_summary_parameter,
+        "default_reasoning_summary": model.default_reasoning_summary,
+        "comp_hash": model.comp_hash,
+        "service_tiers": model.service_tiers,
+        "default_service_tier": model.default_service_tier,
+        "support_verbosity": model.support_verbosity,
+        "default_verbosity": model.default_verbosity,
+        "supports_image_detail_original": model.supports_image_detail_original,
+        "context_window": model.context_window,
+        "max_context_window": model.max_context_window,
+        "auto_compact_token_limit": model.auto_compact_token_limit,
+        "effective_context_window_percent": model.effective_context_window_percent,
+        "input_modalities": model.input_modalities,
+        "use_responses_lite": model.use_responses_lite,
+    })
+}
+
 async fn models(State(state): State<AppState>) -> axum::response::Response {
     let provider = state.provider.clone();
     let snapshot = match task::spawn_blocking(move || provider.model_catalog_snapshot()).await {
@@ -2881,40 +2962,40 @@ async fn models(State(state): State<AppState>) -> axum::response::Response {
         Ok(Err(error)) => return provider_error_response(&error),
         Err(error) => return join_error_response(error),
     };
+    let created = snapshot.fetched_at.timestamp();
     let data: Vec<Value> = snapshot
         .models
         .iter()
-        .map(|model| {
-            json!({
-                "id": model.slug,
-                "object": "model",
-                "owned_by": "openai",
-                "display_name": model.display_name,
-                "description": model.description,
-                "priority": model.priority,
-                "visibility": model.visibility,
-                "supported_in_api": model.supported_in_api,
-                "default_reasoning_level": model.default_reasoning_level,
-                "supported_reasoning_levels": model.supported_reasoning_levels,
-                "multi_agent_reasoning_effort": model.multi_agent_reasoning_effort,
-                "supports_reasoning_summary_parameter": model.supports_reasoning_summary_parameter,
-                "default_reasoning_summary": model.default_reasoning_summary,
-                "comp_hash": model.comp_hash,
-                "service_tiers": model.service_tiers,
-                "default_service_tier": model.default_service_tier,
-                "support_verbosity": model.support_verbosity,
-                "default_verbosity": model.default_verbosity,
-                "supports_image_detail_original": model.supports_image_detail_original,
-                "context_window": model.context_window,
-                "max_context_window": model.max_context_window,
-                "auto_compact_token_limit": model.auto_compact_token_limit,
-                "effective_context_window_percent": model.effective_context_window_percent,
-                "input_modalities": model.input_modalities,
-                "use_responses_lite": model.use_responses_lite,
-            })
-        })
+        .map(|model| openai_model_value(model, created))
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
+}
+
+async fn model_by_id(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> axum::response::Response {
+    let provider = state.provider.clone();
+    let snapshot = match task::spawn_blocking(move || provider.model_catalog_snapshot()).await {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(error)) => return provider_error_response(&error),
+        Err(error) => return join_error_response(error),
+    };
+    let Some(model) = snapshot.models.iter().find(|model| model.slug == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": {
+                    "message": format!("The model `{id}` does not exist"),
+                    "type": "invalid_request_error",
+                    "param": null,
+                    "code": "model_not_found",
+                }
+            })),
+        )
+            .into_response();
+    };
+    Json(openai_model_value(model, snapshot.fetched_at.timestamp())).into_response()
 }
 
 async fn health(State(state): State<AppState>) -> axum::response::Response {
@@ -5345,7 +5426,7 @@ mod live_catalog_tests {
         assert!(models_response.headers().get("etag").is_none());
         let models_body: Value = models_response.json().await.unwrap();
         assert_eq!(models_body["data"].as_array().unwrap().len(), 5);
-        assert!(models_body["data"][0].get("created").is_none());
+        assert!(models_body["data"][0]["created"].as_i64().is_some());
         assert!(models_body["data"][0].get("base_instructions").is_none());
         assert!(models_body["data"][0].get("model_messages").is_none());
         assert!(models_body["data"][0]
@@ -5360,6 +5441,28 @@ mod live_catalog_tests {
         assert!(models_body["data"][0]["supported_reasoning_levels"][0]
             .get("description")
             .is_some());
+        assert_eq!(models_body["data"][0]["supports_reasoning"], true);
+        assert_eq!(
+            models_body["data"][0]["reasoning"]["supported_efforts"],
+            json!(["low", "medium", "high"])
+        );
+        let single_model = client
+            .get(format!("{api}/v1/models/live-model"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(single_model.status(), reqwest::StatusCode::OK);
+        let single_model_body: Value = single_model.json().await.unwrap();
+        assert_eq!(single_model_body["id"], "live-model");
+        assert_eq!(single_model_body["object"], "model");
+        let missing_model = client
+            .get(format!("{api}/v1/models/missing-model"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_model.status(), reqwest::StatusCode::NOT_FOUND);
+        let missing_model_body: Value = missing_model.json().await.unwrap();
+        assert_eq!(missing_model_body["error"]["code"], "model_not_found");
         assert_eq!(models_body["data"][0]["service_tiers"][0]["id"], "priority");
         assert_eq!(
             models_body["data"][0]["service_tiers"][0]["name"],
@@ -5699,7 +5802,11 @@ mod live_catalog_tests {
         assert_eq!(unsupported.status(), reqwest::StatusCode::BAD_REQUEST);
         assert!(state.model_requests.lock().unwrap().is_empty());
 
-        for control in [json!({"temperature": 0.0}), json!({"max_tokens": 128})] {
+        for control in [
+            json!({"temperature": 0.0}),
+            json!({"max_tokens": 0}),
+            json!({"max_completion_tokens": -1}),
+        ] {
             let mut request = json!({
                 "model": "live-model",
                 "messages": [{"role": "user", "content": "x"}]
@@ -5717,6 +5824,38 @@ mod live_catalog_tests {
             assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
         }
         assert!(state.model_requests.lock().unwrap().is_empty());
+
+        for control in [
+            json!({"max_tokens": 128}),
+            json!({"max_completion_tokens": 128}),
+        ] {
+            let mut request = json!({
+                "model": "live-model",
+                "messages": [{"role": "user", "content": "x"}]
+            });
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(control.as_object().unwrap().clone());
+            let response = client
+                .post(format!("{api}/v1/chat/completions"))
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+        }
+        {
+            let mut requests = state.response_requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            for request in requests.iter() {
+                assert!(request.get("max_tokens").is_none());
+                assert!(request.get("max_output_tokens").is_none());
+                assert!(request.get("max_completion_tokens").is_none());
+            }
+            requests.clear();
+        }
+        state.model_requests.lock().unwrap().clear();
 
         let invalid_header = client
             .post(format!("{api}/v1/chat/completions"))

@@ -2973,6 +2973,7 @@ mod strict_adapter_tests {
                 total_tokens: 2,
                 cached_tokens: Some(0),
                 cache_write_tokens: None,
+                reasoning_tokens: None,
             }),
             reasoning_content: Some("real reasoning".to_string()),
             reasoning_items: None,
@@ -4338,6 +4339,7 @@ mod tests {
                 total_tokens: 2,
                 cached_tokens: Some(0),
                 cache_write_tokens: None,
+                reasoning_tokens: None,
             })),
             reasoning_content,
             reasoning_items: None,
@@ -4467,6 +4469,7 @@ mod tests {
                 total_tokens: 107,
                 cached_tokens: Some(read),
                 cache_write_tokens: Some(write),
+                reasoning_tokens: None,
             };
             let response = make_response("hi", vec![], "stop", Some(usage), None);
             let converted = internal_response_to_anthropic(&response, "m", "id");
@@ -4501,6 +4504,7 @@ mod tests {
             total_tokens: 150,
             cached_tokens: Some(20),
             cache_write_tokens: Some(9),
+            reasoning_tokens: None,
         };
         let resp = make_response("Hi", vec![], "stop", Some(usage), None);
         let out = internal_response_to_anthropic(&resp, "claude-3", "msg_u").unwrap();
@@ -5027,6 +5031,7 @@ mod tests {
                 total_tokens: 15,
                 cached_tokens: Some(0),
                 cache_write_tokens: None,
+                reasoning_tokens: None,
             }),
             reasoning_content: Some("Step 1".to_string()),
             reasoning_items: Some(vec![item_1.clone(), item_2.clone()]),

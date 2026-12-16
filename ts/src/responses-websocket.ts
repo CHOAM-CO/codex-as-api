@@ -48,7 +48,10 @@ export class MessageTooLargeError extends ChatGPTOAuthUnavailableError {}
 
 export function wsHeader(headers: unknown, name: string): string | undefined {
   for (const [key, value] of Object.entries(headers ?? {})) {
-    if (key.toLowerCase() === name && typeof value === "string") return value;
+    if (key.toLowerCase() !== name) continue;
+    if (name !== "retry-after") return typeof value === "string" ? value : undefined;
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return String(value);
+    if (typeof value === "string" && !/[\r\n]/.test(value)) return value.replace(/^[ \t]+|[ \t]+$/g, "") || undefined;
   }
 }
 
@@ -143,6 +146,7 @@ const OUTPUT = /^response\.(?:output_|reasoning_|content_part\.|\w+_call|audio\.
 
 interface Attempt {
   sent?: "full" | "delta";
+  closeCode?: number;
 }
 
 async function* exchange(
@@ -158,9 +162,7 @@ async function* exchange(
       ...(turnState ? { client_metadata: { ...attributes.client_metadata as Item, "x-codex-turn-state": turnState } } : {}),
     });
     if (maxMessageBytes && Buffer.byteLength(frame, "utf8") > maxMessageBytes) {
-      const message = `Responses WebSocket message exceeds the server limit of ${maxMessageBytes} bytes`;
-      if (attempt.sent) throw new ChatGPTOAuthUnavailableError(message);
-      throw new MessageTooLargeError(message);
+      throw new MessageTooLargeError(`Responses WebSocket message exceeds the server limit of ${maxMessageBytes} bytes`);
     }
     socket.send(frame);
     attempt.sent = delta ? "delta" : "full";
@@ -171,7 +173,8 @@ async function* exchange(
     timedOut = true;
     socket.terminate();
   }, timeout).unref();
-  const disconnect = () => {
+  const disconnect = (code?: number) => {
+    if (code !== undefined) attempt.closeCode = code;
     clearTimeout(timer);
     disconnected.abort();
   };
@@ -271,7 +274,7 @@ export class ResponsesWebSockets {
 
   async *stream(turn: ResponseTurn, options: StreamOptions): AsyncGenerator<Item> {
     const { headers, signal, timeout } = options;
-    const key = JSON.stringify([headers["ChatGPT-Account-Id"], headers["session-id"]]);
+    const key = JSON.stringify([headers["ChatGPT-Account-Id"], headers["session-id"], headers["thread-id"]]);
     signal?.throwIfAborted();
     const { input: items, ...attributes } = structuredClone(turn.payload);
     const input = items as Item[];
@@ -311,6 +314,9 @@ export class ResponsesWebSockets {
         return;
       } catch (err) {
         signal?.throwIfAborted();
+        if (!yielded && attempt.closeCode === 1009) {
+          throw new MessageTooLargeError("Responses WebSocket message too large (close 1009)");
+        }
         // A remote close can race borrowing an idle socket. Never replay output.
         if (!session || yielded || attempt.sent === "full" || socket.readyState !== WebSocket.CLOSED
           || err instanceof ChatGPTOAuthProtocolError || err instanceof ChatGPTOAuthUnavailableError) {

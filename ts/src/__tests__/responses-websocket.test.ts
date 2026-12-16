@@ -252,6 +252,15 @@ it("/v1/responses: explicit IDs expand locally but use deltas on the Lite socket
   assert.deepEqual(frames[1].input[0].content, [{ type: "input_text", text: "next 2" }]);
 });
 
+it("keeps the parent socket warm across a child thread in the same session", async t => {
+  const { provider, frames, handshakes } = await fixture(t);
+  await provider.createResponse(request);
+  await provider.createResponse({ ...request, clientMetadata: { thread_id: "child" } });
+  await provider.createResponse({ ...request, previousResponseId: "resp_1", input: "next" });
+  assert.deepEqual(handshakes.map(h => h["thread-id"]), [request.promptCacheKey, "child"]);
+  assert.equal(frames[2].previous_response_id, "resp_1");
+});
+
 it("requires exact input, assistant text, encrypted reasoning, tool arguments, and non-input properties", async t => {
   const { provider, frames } = await fixture(t, { reply: n => events(n, [reasoning, message("old"), call]) });
   const replay = [reasoning, message("old"), call];
@@ -538,13 +547,15 @@ for (const type of ["codex.response.metadata", "response.metadata"]) {
   });
 }
 
-for (const nested of [true, false]) {
-  it(`preserves a 429 and ${nested ? "nested" : "top-level"} Retry-After without replaying a delta`, async t => {
-    const headers = { "ReTrY-AfTeR": "17" };
+for (const [nested, expected] of [
+  [undefined, "12"], ["17", "17"], ["\n5\n", "12"], ["\t5\t", "5"], [17, "17"], [" \t", "12"], [-1, "12"],
+] as const) {
+  it(`preserves 429 Retry-After with nested ${JSON.stringify(nested)} without replaying a delta`, async t => {
     const { post, frames, server } = await fixture(t, {
       reply: n => n === 2 ? [{
-        type: "error", status: 429, ...(!nested && { headers }),
-        error: { code: "rate_limit_exceeded", message: "invalid previous_response_id due to rate limit", ...(nested && { headers }) },
+        type: "error", status: 429, headers: { "Retry-After": "12" },
+        error: { code: "rate_limit_exceeded", message: "invalid previous_response_id due to rate limit",
+          headers: { "ReTrY-AfTeR": nested } },
       }] : events(n),
     });
     const body = { model, prompt_cache_key: "limits", input: "hi" };
@@ -554,8 +565,8 @@ for (const nested of [true, false]) {
       body: JSON.stringify({ ...body, previous_response_id: id }),
     });
     assert.equal(response.status, 429);
-    assert.equal(response.headers.get("retry-after"), "17");
-    assert.equal((await response.json() as { error: Item }).error.retry_after, "17");
+    assert.equal(response.headers.get("retry-after"), expected);
+    assert.equal((await response.json() as { error: Item }).error.retry_after, expected);
     assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, id]);
   });
 }
@@ -611,6 +622,29 @@ it("strict WS maps a non-upgrade HTTP 200 to a downstream 502", async t => {
   assert.match(await response.text(), /handshake failed: HTTP 200/);
   assert.equal(posts.length, 0);
 });
+
+for (const scenario of ["initial 1009", "delta 1009", "oversized full retry"]) {
+  it(`auto falls back directly to SSE on ${scenario}`, async t => {
+    const initial = scenario === "initial 1009";
+    const retry = scenario === "oversized full retry";
+    const { provider, frames, posts, handshakes } = await fixture(t, {
+      maxBytes: retry ? 2048 : undefined,
+      reply(n, _, socket) {
+        if (!initial && n === 1) return events(n, [message("x".repeat(3000))]);
+        if (retry) return [{ type: "error", status: 400, error: { code: "previous_response_not_found" } }];
+        socket.close(1009);
+        return [];
+      },
+    });
+    if (!initial) await provider.createResponse({ ...request, input: "small" });
+    const result = await provider.createResponse(initial ? request : { ...request, previousResponseId: "resp_1", input: "next" });
+    assert.equal(result.output_text, "hello 1");
+    assert.equal(handshakes.length, 1);
+    assert.deepEqual(frames.map(f => f.previous_response_id), initial ? [undefined] : [undefined, "resp_1"]);
+    assert.equal(posts.length, 1);
+    assert.equal((posts[0].input as Item[]).length, initial ? 1 : 3);
+  });
+}
 
 it("auto falls back to SSE before sending an oversized UTF-8 delta on a reused socket", async t => {
   const { provider, frames, posts, handshakes } = await fixture(t, { maxBytes: 2048 });

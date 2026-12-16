@@ -232,6 +232,23 @@ Environment variables (Python, Rust, and TypeScript):
 | `CODEX_AS_API_CODEX_METADATA` | `off` | Add Codex-style per-turn `client_metadata` and related backend headers |
 | `CODEX_HOME` | `~/.codex` | Optional Codex model/config discovery only; never used to find credentials |
 
+### Proxy environment variables
+
+The Rust server uses the standard HTTP proxy variables for outbound requests
+to OpenAI and the npm registry. Set `HTTPS_PROXY` or `HTTP_PROXY` for a proxy
+URL, or `ALL_PROXY` as a fallback for any scheme without a specific setting.
+Lowercase names are accepted too. `NO_PROXY` is a comma-separated bypass list
+for hostnames, IP addresses and CIDR ranges. For example:
+
+```bash
+HTTPS_PROXY=http://127.0.0.1:8080 ALL_PROXY=http://127.0.0.1:8080 \
+NO_PROXY=localhost,127.0.0.1,::1 codex-as-api
+```
+
+The server's own listener is unaffected: it binds to `CODEX_AS_API_HOST` and
+`CODEX_AS_API_PORT` as usual. Loopback requests stay local when loopback
+addresses are present in `NO_PROXY`, which is the default in the example above.
+
 The server also reads root-level Codex CLI settings from `~/.codex/config.toml`:
 
 ```toml

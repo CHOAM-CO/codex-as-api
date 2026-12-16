@@ -7088,47 +7088,48 @@ mod live_catalog_tests {
             .unwrap()
             .unwrap();
         assert_eq!(transcript, "hello from transcribe");
-        let requests = state.transcribe_requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(
-            requests[0].headers.get("authorization").unwrap(),
-            &format!(
-                "Bearer {}",
-                test_access_token("account-id", "header.e30.signature")
-            )
-        );
-        assert_eq!(
-            requests[1].headers.get("authorization").unwrap(),
-            &format!(
-                "Bearer {}",
-                test_access_token("account-id", "refreshed-access-token")
-            )
-        );
-        assert_eq!(
-            requests[0].headers.get("chatgpt-account-id").unwrap(),
-            "account-id"
-        );
-        assert!(requests[0]
-            .headers
-            .get("user-agent")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("codex_cli_rs/"));
-        assert!(requests[0]
-            .headers
-            .get("content-type")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("multipart/form-data; boundary="));
-        let body_text = String::from_utf8_lossy(&requests[0].body);
-        assert!(body_text.contains("name=\"file\"; filename=\"audio.wav\""));
-        assert!(body_text.contains("Content-Type: audio/wav"));
-        assert!(!body_text.contains("name=\"model\""));
-        assert!(requests[0].body.windows(4).any(|window| window == b"RIFF"));
-        assert!(requests[0].body.windows(4).any(|window| window == b"WAVE"));
-        drop(requests);
+        {
+            let requests = state.transcribe_requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                requests[0].headers.get("authorization").unwrap(),
+                &format!(
+                    "Bearer {}",
+                    test_access_token("account-id", "header.e30.signature")
+                )
+            );
+            assert_eq!(
+                requests[1].headers.get("authorization").unwrap(),
+                &format!(
+                    "Bearer {}",
+                    test_access_token("account-id", "refreshed-access-token")
+                )
+            );
+            assert_eq!(
+                requests[0].headers.get("chatgpt-account-id").unwrap(),
+                "account-id"
+            );
+            assert!(requests[0]
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("codex_cli_rs/"));
+            assert!(requests[0]
+                .headers
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("multipart/form-data; boundary="));
+            let body_text = String::from_utf8_lossy(&requests[0].body);
+            assert!(body_text.contains("name=\"file\"; filename=\"audio.wav\""));
+            assert!(body_text.contains("Content-Type: audio/wav"));
+            assert!(!body_text.contains("name=\"model\""));
+            assert!(requests[0].body.windows(4).any(|window| window == b"RIFF"));
+            assert!(requests[0].body.windows(4).any(|window| window == b"WAVE"));
+        }
 
         if crate::transcribe::find_ffmpeg().is_some() {
             state.transcribe_requests.lock().unwrap().clear();
@@ -7149,26 +7150,27 @@ mod live_catalog_tests {
             assert_eq!(response.status(), reqwest::StatusCode::OK);
             let body: Value = response.json().await.unwrap();
             assert_eq!(body["text"], "hello from transcribe");
-            let requests = state.transcribe_requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            let body = &requests[0].body;
-            assert!(body.windows(4).any(|window| window == b"RIFF"));
-            let riff = body
-                .windows(4)
-                .position(|window| window == b"RIFF")
-                .unwrap();
-            assert_eq!(&body[riff + 8..riff + 12], b"WAVE");
-            assert_eq!(u16::from_le_bytes([body[riff + 22], body[riff + 23]]), 1);
-            assert_eq!(
-                u32::from_le_bytes([
-                    body[riff + 24],
-                    body[riff + 25],
-                    body[riff + 26],
-                    body[riff + 27]
-                ]),
-                24000
-            );
-            drop(requests);
+            {
+                let requests = state.transcribe_requests.lock().unwrap();
+                assert_eq!(requests.len(), 1);
+                let body = &requests[0].body;
+                assert!(body.windows(4).any(|window| window == b"RIFF"));
+                let riff = body
+                    .windows(4)
+                    .position(|window| window == b"RIFF")
+                    .unwrap();
+                assert_eq!(&body[riff + 8..riff + 12], b"WAVE");
+                assert_eq!(u16::from_le_bytes([body[riff + 22], body[riff + 23]]), 1);
+                assert_eq!(
+                    u32::from_le_bytes([
+                        body[riff + 24],
+                        body[riff + 25],
+                        body[riff + 26],
+                        body[riff + 27]
+                    ]),
+                    24000
+                );
+            }
 
             let response = post_transcription(
                 &api,

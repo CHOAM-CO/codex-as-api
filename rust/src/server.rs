@@ -3032,19 +3032,30 @@ async fn audio_transcriptions(
     let crate::transcribe::ParsedTranscription {
         audio,
         response_format,
+        stream,
+        language,
     } = parsed;
-    let wav = match crate::transcribe::convert_to_wav(audio).await {
-        Ok(wav) => wav,
+    let converted = match crate::transcribe::convert_to_wav(audio).await {
+        Ok(converted) => converted,
         Err(error) => return error.into_response(),
     };
+    let duration_seconds = converted.duration_seconds;
     let provider = state.provider.clone();
-    let text = match task::spawn_blocking(move || provider.transcribe_audio(&wav)).await {
+    let text = match task::spawn_blocking(move || provider.transcribe_audio(&converted.wav)).await {
         Ok(Ok(text)) => text,
         Ok(Err(error)) => {
             return crate::transcribe::TranscribeError::Upstream(error).into_response();
         }
         Err(error) => return join_error_response(error),
     };
+    if stream {
+        return (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            crate::transcribe::stream_sse_body(&text, duration_seconds),
+        )
+            .into_response();
+    }
     match response_format {
         crate::transcribe::ResponseFormat::Json => Json(json!({"text": text})).into_response(),
         crate::transcribe::ResponseFormat::Text => (
@@ -3053,6 +3064,22 @@ async fn audio_transcriptions(
             text,
         )
             .into_response(),
+        crate::transcribe::ResponseFormat::Srt => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/x-subrip; charset=utf-8")],
+            crate::transcribe::srt_body(&text, duration_seconds),
+        )
+            .into_response(),
+        crate::transcribe::ResponseFormat::Vtt => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+            crate::transcribe::vtt_body(&text, duration_seconds),
+        )
+            .into_response(),
+        crate::transcribe::ResponseFormat::VerboseJson => Json(
+            crate::transcribe::verbose_json_body(&text, duration_seconds, language.as_deref()),
+        )
+        .into_response(),
     }
 }
 
@@ -7004,14 +7031,22 @@ mod live_catalog_tests {
                 "model is not supported by Codex transcription",
             ),
             (
-                vec![("model", "cx/transcribe"), ("language", "en")],
+                vec![("model", "cx/transcribe"), ("response_format", "diarized_json")],
                 Some(b"audio".as_slice()),
-                "language is not supported by Codex transcription",
+                "diarized_json is not supported by Codex transcription",
             ),
             (
-                vec![("model", "cx/transcribe"), ("response_format", "verbose_json")],
+                vec![("model", "cx/transcribe"), ("response_format", "xml")],
                 Some(b"audio".as_slice()),
-                "Only json and text response formats are supported",
+                "Only json, text, srt, vtt, and verbose_json response formats are supported",
+            ),
+            (
+                vec![(
+                    "model",
+                    "cx/transcribe",
+                ), ("timestamp_granularities[]", "sentence")],
+                Some(b"audio".as_slice()),
+                "timestamp_granularities must contain only word or segment",
             ),
             (
                 vec![("model", "cx/transcribe"), ("unknown", "x")],
@@ -7087,7 +7122,14 @@ mod live_catalog_tests {
             let input_wav = crate::transcribe::wav_from_pcm(&vec![0u8; 4800]);
             let response = post_transcription(
                 &api,
-                &[("model", "cx/transcribe"), ("response_format", "json")],
+                &[
+                    ("model", "gpt-transcribe"),
+                    ("language", "en"),
+                    ("prompt", "Guide the style."),
+                    ("temperature", "0"),
+                    ("timestamp_granularities[]", "segment"),
+                    ("response_format", "json"),
+                ],
                 Some(&input_wav),
             )
             .await;
@@ -7123,6 +7165,59 @@ mod live_catalog_tests {
             .await;
             assert_eq!(response.status(), reqwest::StatusCode::OK);
             assert_eq!(response.text().await.unwrap(), "hello from transcribe");
+
+            let response = post_transcription(
+                &api,
+                &[
+                    ("model", "gpt-4o-mini-transcribe-2025-12-15"),
+                    ("response_format", "srt"),
+                ],
+                Some(&input_wav),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let srt = response.text().await.unwrap();
+            assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:00,100\nhello from transcribe\n"));
+
+            let response = post_transcription(
+                &api,
+                &[("model", "whisper-1"), ("response_format", "vtt")],
+                Some(&input_wav),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let vtt = response.text().await.unwrap();
+            assert!(vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:00.100\nhello from transcribe\n"));
+
+            let response = post_transcription(
+                &api,
+                &[
+                    ("model", "gpt-transcribe"),
+                    ("language", "en"),
+                    ("response_format", "verbose_json"),
+                ],
+                Some(&input_wav),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let verbose: Value = response.json().await.unwrap();
+            assert_eq!(verbose["task"], "transcribe");
+            assert_eq!(verbose["language"], "en");
+            assert_eq!(verbose["text"], "hello from transcribe");
+            assert_eq!(verbose["segments"][0]["text"], "hello from transcribe");
+
+            let response = post_transcription(
+                &api,
+                &[("model", "gpt-transcribe"), ("stream", "true")],
+                Some(&input_wav),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let sse = response.text().await.unwrap();
+            assert!(sse.contains("\"type\":\"transcript.text.delta\""));
+            assert!(sse.contains("\"delta\":\"hello from transcribe\""));
+            assert!(sse.contains("\"type\":\"transcript.text.done\""));
+            assert!(sse.contains("\"text\":\"hello from transcribe\""));
         }
 
         api_handle.abort();

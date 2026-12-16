@@ -392,16 +392,20 @@ it; continuation uses the complete provider Response items saved behind
 
 ### `POST /v1/audio/transcriptions`
 
-Transcribes an uploaded audio file through the ChatGPT Codex OAuth backend (`https://chatgpt.com/backend-api/transcribe`) using the same encrypted login as chat. The model is listed as `cx/transcribe` in `/v1/models`; `codex/transcribe`, `transcribe`, `gpt-transcribe`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, and `whisper-1` are accepted as aliases. The upstream endpoint accepts only the audio file; `model` is optional, and `language`, `prompt`, and `temperature` are rejected unless empty.
+Transcribes an uploaded audio file through the ChatGPT Codex OAuth backend (`https://chatgpt.com/backend-api/transcribe`) using the same encrypted login as chat. The model is listed as `cx/transcribe` in `/v1/models` (`type: "stt"`, `input_modalities: ["audio"]`). The OpenAI transcription model IDs `gpt-transcribe`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` (including `2025-03-20` and `2025-12-15`), `gpt-4o-transcribe-diarize`, and `whisper-1` are accepted, along with `codex/transcribe` and `transcribe`. `model` is optional.
 
 ```bash
 curl http://127.0.0.1:18082/v1/audio/transcriptions \
-  -F model=cx/transcribe \
+  -F model=gpt-transcribe \
   -F file=@speech.wav \
   -F response_format=json
 ```
 
-`response_format` defaults to `json` and also accepts `text`. JSON responses contain `{"text": "..."}`. Input audio is capped at 25 MiB and 120 seconds; submissions over 25 MiB return 413, and longer recordings return 400. Non-empty `language`, `prompt`, and `temperature` fields are rejected with 400. The server converts audio with `ffmpeg` to mono 24 kHz PCM16 WAV before uploading; if `ffmpeg` is not on `PATH`, set `CODEX_AS_API_FFMPEG` to its executable path or install it in `/opt/homebrew/bin` or `/usr/local/bin`. Missing `ffmpeg` returns 503. Conversion is limited to 15 seconds, each upstream attempt to 60 seconds, and two transcriptions can run at once; excess requests return 503. A 401 from upstream triggers one OAuth token refresh and retry.
+`response_format` defaults to `json` and accepts `json`, `text`, `srt`, `vtt`, and `verbose_json`. JSON returns `{"text": "..."}`; `text` returns plain text. `srt` and `vtt` return one cue covering the clip, and `verbose_json` returns `task`, `language`, `duration`, `text`, one `segments` entry, and duration `usage`. `stream=true` returns server-sent events with `transcript.text.delta` and `transcript.text.done`.
+
+OpenAI request fields `language`, `prompt`, `temperature`, `timestamp_granularities[]`, `keywords[]`, `languages[]`, `include[]`, `chunking_strategy`, and the known-speaker fields are accepted for client compatibility but are not forwarded, because the Codex transcription backend accepts only the audio file. `diarized_json` returns 400, and word-level timestamps and token logprobs are not produced. Supported input formats are `flac`, `mp3`, `mp4`, `mpeg`, `mpga`, `m4a`, `ogg`, `wav`, and `webm`.
+
+Input audio is capped at 25 MiB and 120 seconds; submissions over 25 MiB return 413, and longer recordings return 400. The server converts audio with `ffmpeg` to mono 24 kHz PCM16 WAV before uploading; if `ffmpeg` is not on `PATH`, set `CODEX_AS_API_FFMPEG` to its executable path or install it in `/opt/homebrew/bin` or `/usr/local/bin`. Missing `ffmpeg` returns 503. Conversion is limited to 15 seconds, each upstream attempt to 60 seconds, and two transcriptions can run at once; excess requests return 503. A 401 from upstream triggers one OAuth token refresh and retry.
 
 Audio understanding is separate: send audio content parts through `POST /v1/chat/completions` (or `/v1/responses`) to an audio-capable model such as `gpt-6.3-astra` using `input_audio` with `wav` or `mp3` data. The TypeScript realtime voice routes below are not implemented in the Rust server.
 

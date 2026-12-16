@@ -18,7 +18,11 @@ pub const TRANSCRIPTION_MODEL_ALIASES: &[&str] = &[
     "transcribe",
     "gpt-transcribe",
     "gpt-4o-transcribe",
+    "gpt-4o-transcribe-2025-03-20",
     "gpt-4o-mini-transcribe",
+    "gpt-4o-mini-transcribe-2025-03-20",
+    "gpt-4o-mini-transcribe-2025-12-15",
+    "gpt-4o-transcribe-diarize",
     "whisper-1",
 ];
 pub const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
@@ -108,12 +112,17 @@ pub fn wav_from_pcm(pcm: &[u8]) -> Vec<u8> {
 pub enum ResponseFormat {
     Json,
     Text,
+    Srt,
+    Vtt,
+    VerboseJson,
 }
 
 #[derive(Debug)]
 pub struct ParsedTranscription {
     pub audio: Vec<u8>,
     pub response_format: ResponseFormat,
+    pub stream: bool,
+    pub language: Option<String>,
 }
 
 #[derive(Debug)]
@@ -151,7 +160,9 @@ impl IntoResponse for TranscribeError {
             Self::GatewayTimeout(message) => {
                 (StatusCode::GATEWAY_TIMEOUT, message, "server_error", None)
             }
-            Self::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message, "server_error", None),
+            Self::Internal(message) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, message, "server_error", None)
+            }
             Self::Upstream(error) => match error {
                 ProviderError::Auth(_) => (
                     StatusCode::UNAUTHORIZED,
@@ -182,7 +193,10 @@ impl IntoResponse for TranscribeError {
                     } else if status == 401 {
                         (StatusCode::UNAUTHORIZED, "Codex transcription failed".to_string())
                     } else if status == 504 {
-                        (StatusCode::GATEWAY_TIMEOUT, "Codex transcription timed out".to_string())
+                        (
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "Codex transcription timed out".to_string(),
+                        )
                     } else {
                         (StatusCode::BAD_GATEWAY, "Codex transcription failed".to_string())
                     };
@@ -228,10 +242,56 @@ impl IntoResponse for TranscribeError {
     }
 }
 
+fn is_repeatable_field(name: &str) -> bool {
+    matches!(
+        name,
+        "timestamp_granularities[]"
+            | "timestamp_granularities"
+            | "include[]"
+            | "include"
+            | "keywords[]"
+            | "keywords"
+            | "languages[]"
+            | "languages"
+            | "known_speaker_names[]"
+            | "known_speaker_names"
+            | "known_speaker_references[]"
+            | "known_speaker_references"
+    )
+}
+
+fn is_supported_field(name: &str) -> bool {
+    matches!(
+        name,
+        "file"
+            | "model"
+            | "response_format"
+            | "language"
+            | "prompt"
+            | "temperature"
+            | "stream"
+            | "chunking_strategy"
+            | "timestamp_granularities[]"
+            | "timestamp_granularities"
+            | "include[]"
+            | "include"
+            | "keywords[]"
+            | "keywords"
+            | "languages[]"
+            | "languages"
+            | "known_speaker_names[]"
+            | "known_speaker_names"
+            | "known_speaker_references[]"
+            | "known_speaker_references"
+    )
+}
+
 pub async fn parse_form(mut multipart: Multipart) -> Result<ParsedTranscription, TranscribeError> {
     let mut seen = HashSet::new();
     let mut audio: Option<Vec<u8>> = None;
     let mut response_format: Option<String> = None;
+    let mut stream: Option<String> = None;
+    let mut language: Option<String> = None;
 
     while let Some(mut field) = multipart
         .next_field()
@@ -239,11 +299,7 @@ pub async fn parse_form(mut multipart: Multipart) -> Result<ParsedTranscription,
         .map_err(|_| TranscribeError::BadRequest("Unsupported or duplicate form field".to_string()))?
     {
         let name = field.name().unwrap_or("").to_string();
-        let allowed = matches!(
-            name.as_str(),
-            "file" | "model" | "response_format" | "language" | "prompt" | "temperature"
-        );
-        if !allowed || !seen.insert(name.clone()) {
+        if !is_supported_field(&name) || (!seen.insert(name.clone()) && !is_repeatable_field(&name)) {
             return Err(TranscribeError::BadRequest(
                 "Unsupported or duplicate form field".to_string(),
             ));
@@ -266,31 +322,52 @@ pub async fn parse_form(mut multipart: Multipart) -> Result<ParsedTranscription,
                 ));
             }
             audio = Some(data);
-        } else {
-            let text = field.text().await.map_err(|_| {
-                TranscribeError::BadRequest("Unsupported or duplicate form field".to_string())
-            })?;
-            match name.as_str() {
-                "model" => {
-                    if !text.is_empty() && !is_transcribe_model(&text) {
-                        return Err(TranscribeError::BadRequest(
-                            "model is not supported by Codex transcription".to_string(),
-                        ));
-                    }
-                }
-                "response_format" => response_format = Some(text),
-                "language" | "prompt" | "temperature" => {
-                    if !text.is_empty() {
-                        return Err(TranscribeError::BadRequest(format!(
-                            "{name} is not supported by Codex transcription"
-                        )));
-                    }
-                }
-                _ => {
+            continue;
+        }
+        let text = field.text().await.map_err(|_| {
+            TranscribeError::BadRequest("Unsupported or duplicate form field".to_string())
+        })?;
+        match name.as_str() {
+            "model" => {
+                if !text.is_empty() && !is_transcribe_model(&text) {
                     return Err(TranscribeError::BadRequest(
-                        "Unsupported or duplicate form field".to_string(),
+                        "model is not supported by Codex transcription".to_string(),
                     ));
                 }
+            }
+            "response_format" => response_format = Some(text),
+            "stream" => stream = Some(text),
+            "language" => {
+                if !text.is_empty() {
+                    language = Some(text);
+                }
+            }
+            "timestamp_granularities[]" | "timestamp_granularities" => {
+                if !text.is_empty() && text != "word" && text != "segment" {
+                    return Err(TranscribeError::BadRequest(
+                        "timestamp_granularities must contain only word or segment".to_string(),
+                    ));
+                }
+            }
+            // OpenAI clients send these hints, but the Codex transcription backend accepts
+            // only the audio file. They are accepted for compatibility and not forwarded.
+            "prompt"
+            | "temperature"
+            | "chunking_strategy"
+            | "include[]"
+            | "include"
+            | "keywords[]"
+            | "keywords"
+            | "languages[]"
+            | "languages"
+            | "known_speaker_names[]"
+            | "known_speaker_names"
+            | "known_speaker_references[]"
+            | "known_speaker_references" => {}
+            _ => {
+                return Err(TranscribeError::BadRequest(
+                    "Unsupported or duplicate form field".to_string(),
+                ));
             }
         }
     }
@@ -301,15 +378,35 @@ pub async fn parse_form(mut multipart: Multipart) -> Result<ParsedTranscription,
     let response_format = match response_format.as_deref() {
         None | Some("json") => ResponseFormat::Json,
         Some("text") => ResponseFormat::Text,
+        Some("srt") => ResponseFormat::Srt,
+        Some("vtt") => ResponseFormat::Vtt,
+        Some("verbose_json") => ResponseFormat::VerboseJson,
+        Some("diarized_json") => {
+            return Err(TranscribeError::BadRequest(
+                "diarized_json is not supported by Codex transcription".to_string(),
+            ));
+        }
         Some(_) => {
             return Err(TranscribeError::BadRequest(
-                "Only json and text response formats are supported".to_string(),
+                "Only json, text, srt, vtt, and verbose_json response formats are supported"
+                    .to_string(),
+            ));
+        }
+    };
+    let stream = match stream.as_deref() {
+        None | Some("") | Some("false") | Some("0") => false,
+        Some("true") | Some("1") => true,
+        Some(_) => {
+            return Err(TranscribeError::BadRequest(
+                "stream must be true or false".to_string(),
             ));
         }
     };
     Ok(ParsedTranscription {
         audio,
         response_format,
+        stream,
+        language,
     })
 }
 
@@ -405,7 +502,13 @@ impl Drop for TempAudio {
     }
 }
 
-pub async fn convert_to_wav(audio: Vec<u8>) -> Result<Vec<u8>, TranscribeError> {
+#[derive(Debug)]
+pub struct ConvertedAudio {
+    pub wav: Vec<u8>,
+    pub duration_seconds: f64,
+}
+
+pub async fn convert_to_wav(audio: Vec<u8>) -> Result<ConvertedAudio, TranscribeError> {
     let ffmpeg = find_ffmpeg().ok_or_else(|| {
         TranscribeError::ServiceUnavailable("ffmpeg is required for transcription".to_string())
     })?;
@@ -423,7 +526,7 @@ pub async fn convert_to_wav(audio: Vec<u8>) -> Result<Vec<u8>, TranscribeError> 
         .arg("-protocol_whitelist")
         .arg("file,pipe")
         .arg("-format_whitelist")
-        .arg("wav,mp3,mov,matroska,webm,ogg,flac,aac")
+        .arg("mp3,mov,mpeg,matroska,webm,ogg,flac,aac,wav")
         .arg("-i")
         .arg(&temp.input)
         .arg("-map")
@@ -475,5 +578,115 @@ pub async fn convert_to_wav(audio: Vec<u8>) -> Result<Vec<u8>, TranscribeError> 
             "Audio duration exceeds 120 seconds".to_string(),
         ));
     }
-    Ok(wav_from_pcm(&output.stdout))
+    let duration_seconds = output.stdout.len() as f64 / 48_000.0;
+    Ok(ConvertedAudio {
+        wav: wav_from_pcm(&output.stdout),
+        duration_seconds,
+    })
+}
+
+fn format_timestamp(seconds: f64, separator: char) -> String {
+    let total_ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    let hours = total_ms / 3_600_000;
+    let minutes = (total_ms / 60_000) % 60;
+    let secs = (total_ms / 1000) % 60;
+    let millis = total_ms % 1000;
+    format!("{hours:02}:{minutes:02}:{secs:02}{separator}{millis:03}")
+}
+
+pub fn srt_body(text: &str, duration_seconds: f64) -> String {
+    format!(
+        "1\n{} --> {}\n{}\n",
+        format_timestamp(0.0, ','),
+        format_timestamp(duration_seconds.max(0.001), ','),
+        text
+    )
+}
+
+pub fn vtt_body(text: &str, duration_seconds: f64) -> String {
+    format!(
+        "WEBVTT\n\n{} --> {}\n{}\n",
+        format_timestamp(0.0, '.'),
+        format_timestamp(duration_seconds.max(0.001), '.'),
+        text
+    )
+}
+
+pub fn verbose_json_body(text: &str, duration_seconds: f64, language: Option<&str>) -> Value {
+    json!({
+        "task": "transcribe",
+        "language": language.unwrap_or(""),
+        "duration": duration_seconds,
+        "text": text,
+        "segments": [{
+            "id": 0,
+            "seek": 0,
+            "start": 0.0,
+            "end": duration_seconds,
+            "text": text,
+            "tokens": [],
+            "temperature": 0.0,
+            "avg_logprob": 0.0,
+            "compression_ratio": 1.0,
+            "no_speech_prob": 0.0,
+        }],
+        "usage": {
+            "type": "duration",
+            "seconds": duration_seconds.ceil() as i64,
+        },
+    })
+}
+
+pub fn stream_sse_body(text: &str, duration_seconds: f64) -> String {
+    let mut body = String::new();
+    if !text.is_empty() {
+        let delta = json!({
+            "type": "transcript.text.delta",
+            "delta": text,
+        });
+        body.push_str(&format!("data: {delta}\n\n"));
+    }
+    let done = json!({
+        "type": "transcript.text.done",
+        "text": text,
+        "usage": {
+            "type": "duration",
+            "seconds": duration_seconds.ceil() as i64,
+        },
+    });
+    body.push_str(&format!("data: {done}\n\n"));
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_openai_transcription_responses() {
+        assert_eq!(
+            srt_body("Hello.", 1.25),
+            "1\n00:00:00,000 --> 00:00:01,250\nHello.\n"
+        );
+        assert_eq!(
+            vtt_body("Hello.", 1.25),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:01.250\nHello.\n"
+        );
+        let verbose = verbose_json_body("Hello.", 1.25, Some("en"));
+        assert_eq!(verbose["task"], "transcribe");
+        assert_eq!(verbose["language"], "en");
+        assert_eq!(verbose["duration"], 1.25);
+        assert_eq!(verbose["segments"][0]["end"], 1.25);
+        let sse = stream_sse_body("Hello.", 1.25);
+        assert!(sse.starts_with("data: "));
+        assert!(sse.contains("\"type\":\"transcript.text.delta\""));
+        assert!(sse.contains("\"delta\":\"Hello.\""));
+        assert!(sse.contains("\"type\":\"transcript.text.done\""));
+        assert!(sse.contains("\"text\":\"Hello.\""));
+        assert!(is_transcribe_model("gpt-transcribe"));
+        assert!(is_transcribe_model("gpt-4o-mini-transcribe-2025-12-15"));
+        assert!(is_transcribe_model("gpt-4o-transcribe-diarize"));
+        assert!(is_transcribe_model("cx/transcribe"));
+        assert!(!is_transcribe_model("gpt-6.3-astra"));
+    }
 }

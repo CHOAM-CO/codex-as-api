@@ -13,6 +13,7 @@ mod provider;
 mod reasoning_signature;
 mod server;
 mod strict_json;
+mod transcribe;
 
 use provider::ChatGPTOAuthProvider;
 use server::{create_router, AppState};

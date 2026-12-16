@@ -1,6 +1,6 @@
+use axum::extract::multipart::MultipartRejection;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::Request;
-use axum::extract::{DefaultBodyLimit, OriginalUri, State};
+use axum::extract::{DefaultBodyLimit, Multipart, OriginalUri, Request, State};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
@@ -1357,8 +1357,9 @@ pub fn create_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
-        .route("/v1/models/{id}", get(model_by_id))
+        .route("/v1/models/{*id}", get(model_by_id))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/audio/transcriptions", post(audio_transcriptions))
         .route("/v1/responses", post(openai_responses))
         .route("/v1/responses/compact", post(openai_responses_compact))
         .route("/v1/images/generations", post(images_generations))
@@ -2963,11 +2964,12 @@ async fn models(State(state): State<AppState>) -> axum::response::Response {
         Err(error) => return join_error_response(error),
     };
     let created = snapshot.fetched_at.timestamp();
-    let data: Vec<Value> = snapshot
+    let mut data: Vec<Value> = snapshot
         .models
         .iter()
         .map(|model| openai_model_value(model, created))
         .collect();
+    data.push(crate::transcribe::model_value(created));
     Json(json!({"object": "list", "data": data})).into_response()
 }
 
@@ -2975,6 +2977,14 @@ async fn model_by_id(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> axum::response::Response {
+    let id = id.trim_start_matches('/').to_string();
+    if crate::transcribe::is_transcribe_model(&id) {
+        return Json(crate::transcribe::model_value_for_id(
+            &id,
+            chrono::Utc::now().timestamp(),
+        ))
+        .into_response();
+    }
     let provider = state.provider.clone();
     let snapshot = match task::spawn_blocking(move || provider.model_catalog_snapshot()).await {
         Ok(Ok(snapshot)) => snapshot,
@@ -2996,6 +3006,54 @@ async fn model_by_id(
             .into_response();
     };
     Json(openai_model_value(model, snapshot.fetched_at.timestamp())).into_response()
+}
+
+async fn audio_transcriptions(
+    State(state): State<AppState>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> axum::response::Response {
+    let multipart = match multipart {
+        Ok(multipart) => multipart,
+        Err(_) => {
+            return crate::transcribe::TranscribeError::BadRequest(
+                "Invalid multipart form data".to_string(),
+            )
+            .into_response();
+        }
+    };
+    let parsed = match crate::transcribe::parse_form(multipart).await {
+        Ok(parsed) => parsed,
+        Err(error) => return error.into_response(),
+    };
+    let _slot = match crate::transcribe::acquire_slot() {
+        Ok(slot) => slot,
+        Err(error) => return error.into_response(),
+    };
+    let crate::transcribe::ParsedTranscription {
+        audio,
+        response_format,
+    } = parsed;
+    let wav = match crate::transcribe::convert_to_wav(audio).await {
+        Ok(wav) => wav,
+        Err(error) => return error.into_response(),
+    };
+    let provider = state.provider.clone();
+    let text = match task::spawn_blocking(move || provider.transcribe_audio(&wav)).await {
+        Ok(Ok(text)) => text,
+        Ok(Err(error)) => {
+            return crate::transcribe::TranscribeError::Upstream(error).into_response();
+        }
+        Err(error) => return join_error_response(error),
+    };
+    match response_format {
+        crate::transcribe::ResponseFormat::Json => Json(json!({"text": text})).into_response(),
+        crate::transcribe::ResponseFormat::Text => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response(),
+    }
 }
 
 async fn health(State(state): State<AppState>) -> axum::response::Response {
@@ -4902,6 +4960,11 @@ mod live_catalog_tests {
 
     type RecordedModelRequests = Vec<(HeaderMap, HashMap<String, String>)>;
 
+    struct RecordedTranscribeRequest {
+        headers: HeaderMap,
+        body: Vec<u8>,
+    }
+
     fn upstream_contract() -> Value {
         serde_json::from_str(include_str!("../../config/codex-upstream-contract.json"))
             .expect("Codex upstream contract fixture must be valid JSON")
@@ -5124,6 +5187,8 @@ mod live_catalog_tests {
         replacement_auth_path: Arc<Mutex<Option<PathBuf>>>,
         model_requests: Arc<Mutex<RecordedModelRequests>>,
         response_requests: Arc<Mutex<Vec<Value>>>,
+        transcribe_requests: Arc<Mutex<Vec<RecordedTranscribeRequest>>>,
+        transcribe_unauthorized_once: Arc<AtomicBool>,
     }
 
     impl MockState {
@@ -5140,6 +5205,8 @@ mod live_catalog_tests {
                 replacement_auth_path: Arc::new(Mutex::new(None)),
                 model_requests: Arc::new(Mutex::new(Vec::new())),
                 response_requests: Arc::new(Mutex::new(Vec::new())),
+                transcribe_requests: Arc::new(Mutex::new(Vec::new())),
+                transcribe_unauthorized_once: Arc::new(AtomicBool::new(false)),
             }
         }
     }
@@ -5287,6 +5354,36 @@ mod live_catalog_tests {
         response
     }
 
+    async fn mock_transcribe(
+        State(state): State<MockState>,
+        headers: HeaderMap,
+        body: axum::body::Bytes,
+    ) -> axum::response::Response {
+        state
+            .transcribe_requests
+            .lock()
+            .unwrap()
+            .push(RecordedTranscribeRequest {
+                headers,
+                body: body.to_vec(),
+            });
+        if state.transcribe_unauthorized_once.swap(false, Ordering::SeqCst) {
+            let path = state
+                .replacement_auth_path
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("refresh test must configure an auth path");
+            write_auth_at(&path, "account-id", "refreshed-access-token");
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        (
+            [(CONTENT_TYPE, "application/json")],
+            json!({"text": "hello from transcribe"}).to_string(),
+        )
+            .into_response()
+    }
+
     async fn start_mock_upstream(state: MockState) -> (String, JoinHandle<()>) {
         let contract = upstream_contract();
         let models_contract = &contract["models_request"];
@@ -5297,6 +5394,7 @@ mod live_catalog_tests {
         let app = Router::new()
             .route(models_path, get(mock_models))
             .route("/responses", post(mock_responses))
+            .route("/transcribe", post(mock_transcribe))
             .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -5425,7 +5523,12 @@ mod live_catalog_tests {
         assert_eq!(models_response.status(), reqwest::StatusCode::OK);
         assert!(models_response.headers().get("etag").is_none());
         let models_body: Value = models_response.json().await.unwrap();
-        assert_eq!(models_body["data"].as_array().unwrap().len(), 5);
+        assert_eq!(models_body["data"].as_array().unwrap().len(), 6);
+        assert!(models_body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "cx/transcribe"));
         assert!(models_body["data"][0]["created"].as_i64().is_some());
         assert!(models_body["data"][0].get("base_instructions").is_none());
         assert!(models_body["data"][0].get("model_messages").is_none());
@@ -5610,7 +5713,12 @@ mod live_catalog_tests {
             .collect();
         assert_eq!(
             model_ids,
-            vec!["gpt-6-chat-thinking", "gpt-reserve", "codex-auto-review"]
+            vec![
+                "gpt-6-chat-thinking",
+                "gpt-reserve",
+                "codex-auto-review",
+                "cx/transcribe"
+            ]
         );
         let health = client.get(format!("{api}/health")).send().await.unwrap();
         assert_eq!(health.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
@@ -6541,7 +6649,12 @@ mod live_catalog_tests {
             .collect();
         assert_eq!(
             model_ids,
-            vec!["gpt-6-chat-thinking", "gpt-reserve", "codex-auto-review"]
+            vec![
+                "gpt-6-chat-thinking",
+                "gpt-reserve",
+                "codex-auto-review",
+                "cx/transcribe"
+            ]
         );
         let health = client.get(format!("{api}/health")).send().await.unwrap();
         assert_eq!(health.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
@@ -6790,6 +6903,227 @@ mod live_catalog_tests {
             assert!(request.get("max_output_tokens").is_none());
         }
         drop(requests);
+
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    fn multipart_form(
+        boundary: &str,
+        fields: &[(&str, &str)],
+        audio: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        if let Some(audio) = audio {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(audio);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    async fn post_transcription(
+        api: &str,
+        fields: &[(&str, &str)],
+        audio: Option<&[u8]>,
+    ) -> reqwest::Response {
+        let boundary = "test-boundary";
+        let body = multipart_form(boundary, fields, audio);
+        reqwest::Client::new()
+            .post(format!("{api}/v1/audio/transcriptions"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn audio_transcription_exposes_codex_model_and_refreshes_oauth() {
+        let state = MockState::new(json!({"models": [live_model("live-model", 1, true)]}));
+        let (upstream, upstream_handle) = start_mock_upstream(state.clone()).await;
+        let (api, auth_path, api_handle) = start_api(&upstream, "").await;
+        *state.replacement_auth_path.lock().unwrap() = Some(auth_path.clone());
+        let client = reqwest::Client::new();
+
+        let models_body: Value = client
+            .get(format!("{api}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let transcribe_model = models_body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["id"] == "cx/transcribe")
+            .expect("transcription model must be listed");
+        assert_eq!(transcribe_model["object"], "model");
+        assert_eq!(transcribe_model["type"], "stt");
+        assert_eq!(transcribe_model["input_modalities"], json!(["audio"]));
+        for id in ["cx/transcribe", "codex/transcribe"] {
+            let response = client
+                .get(format!("{api}/v1/models/{id}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["id"], id);
+        }
+
+        let missing_file = post_transcription(&api, &[("model", "cx/transcribe")], None).await;
+        assert_eq!(missing_file.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: Value = missing_file.json().await.unwrap();
+        assert_eq!(body["error"]["message"], "A non-empty audio file is required");
+
+        for (fields, audio, expected) in [
+            (
+                vec![("model", "not-a-model")],
+                Some(b"audio".as_slice()),
+                "model is not supported by Codex transcription",
+            ),
+            (
+                vec![("model", "cx/transcribe"), ("language", "en")],
+                Some(b"audio".as_slice()),
+                "language is not supported by Codex transcription",
+            ),
+            (
+                vec![("model", "cx/transcribe"), ("response_format", "verbose_json")],
+                Some(b"audio".as_slice()),
+                "Only json and text response formats are supported",
+            ),
+            (
+                vec![("model", "cx/transcribe"), ("unknown", "x")],
+                Some(b"audio".as_slice()),
+                "Unsupported or duplicate form field",
+            ),
+        ] {
+            let response = post_transcription(&api, &fields, audio).await;
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["message"], expected);
+        }
+
+        let provider = ChatGPTOAuthProvider::new(
+            String::new(),
+            upstream.clone(),
+            Some(auth_path.to_string_lossy().to_string()),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap()
+        .with_version_resolver(test_codex_version_resolver());
+        let wav = crate::transcribe::wav_from_pcm(&vec![0u8; 480]);
+        state.transcribe_unauthorized_once.store(true, Ordering::SeqCst);
+        let transcript = tokio::task::spawn_blocking(move || provider.transcribe_audio(&wav))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transcript, "hello from transcribe");
+        let requests = state.transcribe_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].headers.get("authorization").unwrap(),
+            &format!(
+                "Bearer {}",
+                test_access_token("account-id", "header.e30.signature")
+            )
+        );
+        assert_eq!(
+            requests[1].headers.get("authorization").unwrap(),
+            &format!(
+                "Bearer {}",
+                test_access_token("account-id", "refreshed-access-token")
+            )
+        );
+        assert_eq!(
+            requests[0].headers.get("chatgpt-account-id").unwrap(),
+            "account-id"
+        );
+        assert!(requests[0]
+            .headers
+            .get("user-agent")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("codex_cli_rs/"));
+        assert!(requests[0]
+            .headers
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("multipart/form-data; boundary="));
+        let body_text = String::from_utf8_lossy(&requests[0].body);
+        assert!(body_text.contains("name=\"file\"; filename=\"audio.wav\""));
+        assert!(body_text.contains("Content-Type: audio/wav"));
+        assert!(!body_text.contains("name=\"model\""));
+        assert!(requests[0].body.windows(4).any(|window| window == b"RIFF"));
+        assert!(requests[0].body.windows(4).any(|window| window == b"WAVE"));
+        drop(requests);
+
+        if crate::transcribe::find_ffmpeg().is_some() {
+            state.transcribe_requests.lock().unwrap().clear();
+            let input_wav = crate::transcribe::wav_from_pcm(&vec![0u8; 4800]);
+            let response = post_transcription(
+                &api,
+                &[("model", "cx/transcribe"), ("response_format", "json")],
+                Some(&input_wav),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["text"], "hello from transcribe");
+            let requests = state.transcribe_requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let body = &requests[0].body;
+            assert!(body.windows(4).any(|window| window == b"RIFF"));
+            let riff = body
+                .windows(4)
+                .position(|window| window == b"RIFF")
+                .unwrap();
+            assert_eq!(&body[riff + 8..riff + 12], b"WAVE");
+            assert_eq!(u16::from_le_bytes([body[riff + 22], body[riff + 23]]), 1);
+            assert_eq!(
+                u32::from_le_bytes([
+                    body[riff + 24],
+                    body[riff + 25],
+                    body[riff + 26],
+                    body[riff + 27]
+                ]),
+                24000
+            );
+            drop(requests);
+
+            let response = post_transcription(
+                &api,
+                &[("model", "codex/transcribe"), ("response_format", "text")],
+                Some(&input_wav),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            assert_eq!(response.text().await.unwrap(), "hello from transcribe");
+        }
 
         api_handle.abort();
         upstream_handle.abort();
@@ -13092,4 +13426,5 @@ mod tests {
         upstream_handle.abort();
         std::fs::remove_file(auth_path).unwrap();
     }
+
 }

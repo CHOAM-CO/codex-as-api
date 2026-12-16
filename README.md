@@ -324,7 +324,7 @@ Returns the current account's authenticated Codex model catalog using an OpenAI-
 curl http://localhost:18080/v1/models
 ```
 
-OpenAI-compatible clients such as Nanobrowser can use `http://127.0.0.1:<port>/v1` as their base URL. List entries include `created`, `context_window`, `input_modalities`, `reasoning.supported_efforts`, and `supports_reasoning` so the client can read capabilities without probing. Browser extension origins (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`) receive CORS headers and preflight responses on the API routes; other web origins do not.
+OpenAI-compatible clients such as Nanobrowser can use `http://127.0.0.1:<port>/v1` as their base URL. List entries include `created`, `context_window`, `input_modalities`, `reasoning.supported_efforts`, and `supports_reasoning` so the client can read capabilities without probing. The list also includes the `cx/transcribe` entry (`type: "stt"`) for speech transcription. `gpt-6.3-astra` advertises `audio` in `input_modalities` when the live catalog reports audio understanding support. Browser extension origins (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`) receive CORS headers and preflight responses on the API routes; other web origins do not.
 
 ### `POST /v1/chat/completions`
 
@@ -389,6 +389,36 @@ curl http://localhost:18080/v1/chat/completions \
 cannot replay that field losslessly and reject it instead of silently dropping
 it; continuation uses the complete provider Response items saved behind
 `previous_response_id`.
+
+### `POST /v1/audio/transcriptions`
+
+Transcribes an uploaded audio file through the ChatGPT Codex OAuth backend (`https://chatgpt.com/backend-api/transcribe`) using the same encrypted login as chat. The model is listed as `cx/transcribe` in `/v1/models`; `codex/transcribe`, `transcribe`, `gpt-transcribe`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, and `whisper-1` are accepted as aliases. The upstream endpoint accepts only the audio file; `model` is optional, and `language`, `prompt`, and `temperature` are rejected unless empty.
+
+```bash
+curl http://127.0.0.1:18082/v1/audio/transcriptions \
+  -F model=cx/transcribe \
+  -F file=@speech.wav \
+  -F response_format=json
+```
+
+`response_format` defaults to `json` and also accepts `text`. JSON responses contain `{"text": "..."}`. Input audio is capped at 25 MiB and 120 seconds; submissions over 25 MiB return 413, and longer recordings return 400. Non-empty `language`, `prompt`, and `temperature` fields are rejected with 400. The server converts audio with `ffmpeg` to mono 24 kHz PCM16 WAV before uploading; if `ffmpeg` is not on `PATH`, set `CODEX_AS_API_FFMPEG` to its executable path or install it in `/opt/homebrew/bin` or `/usr/local/bin`. Missing `ffmpeg` returns 503. Conversion is limited to 15 seconds, each upstream attempt to 60 seconds, and two transcriptions can run at once; excess requests return 503. A 401 from upstream triggers one OAuth token refresh and retry.
+
+Audio understanding is separate: send audio content parts through `POST /v1/chat/completions` (or `/v1/responses`) to an audio-capable model such as `gpt-6.3-astra` using `input_audio` with `wav` or `mp3` data. The TypeScript realtime voice routes below are not implemented in the Rust server.
+
+```bash
+curl http://127.0.0.1:18082/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-6.3-astra",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "Transcribe this audio."},
+        {"type": "input_audio", "input_audio": {"data": "<base64 audio>", "format": "wav"}}
+      ]
+    }]
+  }'
+```
 
 ### `POST /v1/messages`
 

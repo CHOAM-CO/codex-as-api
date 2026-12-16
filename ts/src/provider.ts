@@ -13,6 +13,7 @@ import {
   refreshAfterUnauthorized,
   tokenForRequest,
 } from "./auth.js";
+import { ResponsesWebSockets, UpgradeError, type ResponseTurn } from "./responses-websocket.js";
 import {
   CODEX_CLI_ORIGINATOR,
   CodexVersionResolver,
@@ -401,6 +402,8 @@ export class ChatGPTOAuthProvider {
   private readonly modelCatalog: ModelCatalogCache;
   private readonly versionResolver: CodexVersionProvider;
   private readonly responseChains = new ResponseChainStore();
+  private readonly transport: "auto" | "ws" | "http";
+  private readonly sockets = new ResponsesWebSockets();
   private readonly semanticInputs = new WeakMap<
     Record<string, unknown>,
     Record<string, unknown>[]
@@ -410,6 +413,7 @@ export class ChatGPTOAuthProvider {
     opts: {
       model?: string;
       baseUrl?: string;
+      transport?: "auto" | "ws" | "http";
       authJsonPath?: string;
       timeout?: number;
       catalogTimeout?: number;
@@ -434,6 +438,11 @@ export class ChatGPTOAuthProvider {
       throw new ChatGPTOAuthInvalidRequestError("authJsonPath must not be blank");
     }
     this.model = opts.model;
+    const transport = opts.transport ?? process.env.CODEX_AS_API_TRANSPORT ?? "auto";
+    if (transport !== "auto" && transport !== "ws" && transport !== "http") {
+      throw new ChatGPTOAuthInvalidRequestError("CODEX_AS_API_TRANSPORT must be auto, ws, or http");
+    }
+    this.transport = transport;
     this.baseUrl = normalizeBaseUrl(
       opts.baseUrl ?? CHATGPT_OAUTH_DEFAULT_BASE_URL,
     );
@@ -453,6 +462,10 @@ export class ChatGPTOAuthProvider {
       opts.monotonicNow,
     );
     this.versionResolver = opts.versionResolver ?? defaultCodexVersionResolver;
+  }
+
+  close(): void {
+    this.sockets.close();
   }
 
   async resolveClientVersion(): Promise<string> {
@@ -710,14 +723,8 @@ export class ChatGPTOAuthProvider {
     let activeReasoningItemId: string | undefined;
     let sawToolCall = false;
 
-    for await (const event of this.postSSE(
-      "/responses",
-      payload,
-      extraHeaders,
-      prepared.accountId,
-      prepared.snapshot.key,
-      signal,
-    )) {
+    const turn: ResponseTurn = { payload };
+    for await (const event of this.streamEvents(turn, extraHeaders, prepared, signal)) {
       if (!validateResponseEvent(event)) {
         continue;
       }
@@ -988,6 +995,7 @@ export class ChatGPTOAuthProvider {
           completedOutput,
           prepared.capability.compHash,
         );
+        turn.completed = { id: response.id as string, output: completedOutput };
         for (const item of completedOutput) {
           const tool = toolCallFromResponseItem(item);
           if (tool && !yieldedToolCallIds.has(tool.id)) {
@@ -1478,14 +1486,8 @@ export class ChatGPTOAuthProvider {
     }
     const finalOutput: Record<string, unknown>[] = [];
 
-    for await (const event of this.postSSE(
-      "/responses",
-      payload,
-      extraHeaders,
-      prepared.accountId,
-      prepared.snapshot.key,
-      signal,
-    )) {
+    const turn: ResponseTurn = { payload };
+    for await (const event of this.streamEvents(turn, extraHeaders, prepared, signal)) {
       if (!validateResponseEvent(event)) {
         continue;
       }
@@ -1528,6 +1530,7 @@ export class ChatGPTOAuthProvider {
           chainOutput,
           prepared.capability.compHash,
         );
+        turn.completed = { id: response.id as string, output: chainOutput };
         yield {
           ...event,
           response: {
@@ -1978,6 +1981,61 @@ export class ChatGPTOAuthProvider {
       return data as Record<string, unknown>;
     }
     throw new Error("unreachable");
+  }
+
+  private async *streamEvents(
+    turn: ResponseTurn,
+    extraHeaders: Record<string, string>,
+    prepared: PreparedModel,
+    signal?: AbortSignal,
+  ): AsyncGenerator<Record<string, unknown>> {
+    const { payload } = turn;
+    const { accountId, snapshot: { key } } = prepared;
+    const sessionHeaders = codexSessionHeaders(payload);
+    if (this.transport !== "http" && sessionHeaders["session-id"]) {
+      const version = tryClientVersionFromCatalogKey(key) ?? await this.resolveClientVersion();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const token = await tokenForRequest(this.authJsonPath);
+        requireExpectedAccount(token, accountId);
+        const tokenValues = [token.access_token, token.refresh_token, token.id_token, token.account_id];
+        const headers = {
+          ...this.getHeaders(token, version), ...sessionHeaders, ...extraHeaders,
+          "OpenAI-Beta": "responses_websockets=2026-02-06",
+          "x-codex-exclude": "tools,usage.attribution",
+        };
+        try {
+          for await (const event of this.sockets.stream(turn, {
+            url: `${this.baseUrl}/responses`, headers, signal, timeout: this.timeout,
+            lite: isResponsesLitePayload(payload),
+            onEtag: etag => this.modelCatalog.invalidateOnEtagMismatch(key, etag),
+          })) {
+            const clean = redactSSEEvent(event, tokenValues);
+            if (clean.type === "error") {
+              const status = clean.status ?? clean.status_code;
+              if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599) {
+                throw new ChatGPTOAuthUpstreamError(status, responseFailureMessage(clean, "error"));
+              }
+            }
+            yield clean;
+          }
+          return;
+        } catch (err) {
+          if (err instanceof UpgradeError) {
+            if (err.status === 401 && attempt === 0) {
+              await refreshAfterUnauthorized(token);
+              continue;
+            }
+            if (this.transport === "auto" && err.status !== 401) break;
+            if (err.status) throw new ChatGPTOAuthUpstreamError(err.status, err.message);
+          }
+          if (err instanceof ChatGPTOAuthError) throw err;
+          throw new ChatGPTOAuthUnavailableError(
+            `ChatGPT OAuth WebSocket request failed: ${redactText(String(err), ...tokenValues)}`,
+          );
+        }
+      }
+    }
+    yield* this.postSSE("/responses", payload, extraHeaders, accountId, key, signal);
   }
 
   private async *postSSE(

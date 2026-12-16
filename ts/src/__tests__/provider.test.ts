@@ -39,6 +39,10 @@ import {
   ChatGPTOAuthUpstreamError,
 } from "../auth.js";
 
+import { useHttpFixture } from "./http-fixture.js";
+
+useHttpFixture();
+
 function providerMessages(): Message[] {
   return [
     { role: MessageRole.SYSTEM, content: "You are helpful." },

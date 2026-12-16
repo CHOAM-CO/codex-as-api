@@ -54,7 +54,7 @@ required. The last upstream synchronization check was 2026-07-14 against
 
 For configuration, supported endpoints, model behavior, and examples, see the [canonical GitHub documentation](https://github.com/CHOAM-CO/codex-as-api#readme).
 
-`/v1/messages`, `/v1/messages/count_tokens`, and `/v1/messages/compact` accept Anthropic-shaped requests from any client. No Claude Code header is required. `max_tokens` and validated ephemeral `cache_control` are compatibility hints; Codex OAuth does not expose the matching output cap or cache TTL/breakpoints. The optional Claude Code session header supplies cache affinity only.
+`/v1/messages`, `/v1/messages/count_tokens`, and `/v1/messages/compact` accept Anthropic-shaped requests from any client. No Claude Code header is required. `max_tokens` and validated ephemeral `cache_control` are compatibility hints; Codex OAuth does not expose the matching output cap or cache TTL/breakpoints.
 
 ## Identifier and cache behavior
 
@@ -63,17 +63,23 @@ For configuration, supported endpoints, model behavior, and examples, see the [c
 | `client_metadata.session_id` | Forwarded, used as default cache affinity, and required by Codex metadata mode | Not used |
 | `client_metadata.thread_id` | Codex metadata identity; root defaults to the session and an explicit child thread is preserved | Not used or synthesized |
 | `prompt_cache_key` | Explicit value, then non-empty session ID, then omission | Explicit proxy extension, then hashed Claude Code session header |
-| `previous_response_id` | 256-chain process-local, account-scoped full-history replay; never forwarded | Non-null values return HTTP 400 |
+| `previous_response_id` | 256-chain process-local, account-scoped replay; only matching WebSocket continuations send an ID upstream | Non-null values return HTTP 400 |
 | `cache_control` | Not a Chat control | Validated as an Anthropic hint and stripped before Codex |
 
 Claude Code's exact `x-claude-code-session-id` value is hashed as
 `SHA-256("codex-as-api:claude-code-session:" + sessionId)` for cache affinity
-only. It is not converted to Codex session or thread metadata. Accepted
+and connection reuse. It is not converted to Codex session or thread metadata. Accepted
 Anthropic cache hints use `type: "ephemeral"` with optional TTL `5m` or `1h`;
 the private Codex transport cannot apply Anthropic breakpoint or TTL semantics.
 This behavior was rechecked against Codex `0.153.3` at
 `b1a547b1f73ce86205d9222ac19cff334b3b7a2e`; Claude Code compatibility was
 last checked with `2.1.220`.
+
+## Upstream transport
+
+`CODEX_AS_API_TRANSPORT=auto` uses WebSockets for Chat, Messages and Responses with a session ID or cache key, falling back to HTTP SSE on upgrade failure. Use `ws` to disable fallback or `http` to force HTTP. Keyless requests always use HTTP. The `ChatGPTOAuthProvider` option `transport` overrides the environment.
+
+When settings and history match the last completed turn, only the new input and previous response ID are uploaded. Other requests send full input. Call `provider.close()` at shutdown when embedding the provider.
 
 ## Client identity and hidden experimental models
 

@@ -448,7 +448,7 @@ different jobs:
 | `client_metadata.thread_id` | Codex metadata thread identity; defaults to `session_id` for a root request and preserves an explicit child thread | Not used or synthesized |
 | `prompt_cache_key` | Explicit value wins; otherwise a non-empty `client_metadata.session_id` is used; otherwise omitted | Optional proxy extension; explicit value wins, otherwise the Claude Code session header is hashed |
 | `x-claude-code-session-id` | Not used | Optional cache-affinity header; its exact value supplies a hashed default key |
-| `previous_response_id` | Resolves a known entry from the 256-chain process-local history and replays full input/output over HTTP; never forwarded | Non-null values return Anthropic-style HTTP 400 because normal Messages is stateless |
+| `previous_response_id` | Resolves a known entry from the 256-chain process-local history; only a matching TypeScript WebSocket continuation sends an ID upstream | Non-null values return Anthropic-style HTTP 400 because normal Messages is stateless |
 | `cache_control` | Not an OpenAI Chat control | Accepted for every client, validated, then stripped before Codex transport |
 
 Anthropic `cache_control` is a cache-boundary annotation, not an identifier.
@@ -659,7 +659,7 @@ The mapping is intentionally transport-aware:
 | Non-null `prompt_cache_options` / breakpoint | HTTP 400; `null` is omitted and there is no private field |
 | Any supplied `safety_identifier` | HTTP 400; the optional field is non-nullable and OAuth account/thread IDs are not semantic aliases |
 | Non-empty `stop` / `stop_sequences` (or `stop_sequences: null`) | HTTP 400; empty `[]` (and OpenAI `stop: null`) are omitted |
-| `previous_response_id` | Resolve locally and replay complete Response history over HTTP |
+| `previous_response_id` | Resolve locally; use a matching TypeScript WebSocket continuation or replay full history without the ID |
 | `service_tier: "fast"` | Send `service_tier: "priority"` |
 | `service_tier: "default"` | Omit the field |
 | `service_tier: "ultrafast"` | Send `service_tier: "ultrafast"` only when the live model advertises it |
@@ -680,7 +680,13 @@ Official behavior reference: Codex [0.164.0 service-tier resolution](https://git
 and [stable, enabled-by-default ultrafast feature](https://github.com/openai/codex/blob/rust-v0.164.0/codex-rs/features/src/lib.rs).
 The bundled private-protocol reference records the reviewed Codex source revision. Outbound client identity is separate: the proxy resolves the stable `latest` version of npm [`@openai/codex`](https://www.npmjs.com/package/@openai/codex) and uses that same version for the model-catalog `client_version` query and Codex User-Agent. It is not hardcoded to the bundled reference or inferred from a locally installed CLI. Successful version lookups are cached for one hour; a refresh failure retains the last successfully resolved version and retries after a short backoff. A cold lookup failure returns an explicit availability error rather than advertising an invented version.
 
-Authenticated tests on July 10, 2026 verified both official continuation paths with `gpt-5.6-sol`: a direct private Responses WebSocket completed a second delta request using the exact prior `response.id`, and the private HTTP endpoint completed the same continuation when the full prior input/output history was replayed. The proxy implements the HTTP replay strategy. Direct HTTP forwarding of `previous_response_id`, Pro, public cache controls, and `safety_identifier` was rejected and is not used. See OpenAI's [reasoning mode documentation](https://developers.openai.com/api/docs/guides/reasoning#reasoning-mode) and the Codex 0.153.3 [HTTP/WebSocket request structures](https://github.com/openai/codex/blob/b1a547b1f73ce86205d9222ac19cff334b3b7a2e/codex-rs/codex-api/src/common.rs#L275-L350).
+Authenticated tests on July 10, 2026 verified both official continuation paths with `gpt-5.6-sol`: a direct private Responses WebSocket completed a second delta request using the exact prior `response.id`, and the private HTTP endpoint completed the same continuation when the full prior input/output history was replayed. Direct HTTP forwarding of `previous_response_id`, Pro, public cache controls, and `safety_identifier` was rejected and is not used. See OpenAI's [reasoning mode documentation](https://developers.openai.com/api/docs/guides/reasoning#reasoning-mode) and [Codex WebSocket request structure](https://github.com/openai/codex/blob/bd88bcfa05eedaa3adcfa3cf2ca6805218f5e7cb/codex-rs/codex-api/src/common.rs#L468-L505).
+
+### TypeScript upstream transport
+
+`CODEX_AS_API_TRANSPORT=auto` (default) uses a persistent Responses WebSocket for Chat, Messages and Responses requests with a `client_metadata.session_id` or `prompt_cache_key`, including the hashed Claude Code session key. Failed upgrades fall back to HTTP SSE; `ws` disables that fallback and `http` disables WebSockets. Keyless requests always use HTTP. The provider's `transport` option takes precedence over the environment.
+
+When request attributes, prior input, and replayed assistant output match, the socket sends only the new input and the last completed response ID. Edited history, changed settings, or a new connection require full input. A rejected continuation is retried once with full input before output starts. The provider retains up to 32 idle connections for five minutes; embedded callers should call `provider.close()` at shutdown.
 
 ### `responses_lite`
 
@@ -732,7 +738,7 @@ The installation ID and process window ID remain stable, while `turn_id` and `x-
 
 ### `previous_response_id`
 
-Non-streaming responses and the final streaming finish chunk expose the real upstream Responses ID as `response_id`. The provider keeps up to 256 completed chains in a process-local LRU store scoped to the authenticated account. Passing a known ID as `previous_response_id` under the same account prepends the saved semantic input and exact prior `response.output_item.done` items, including encrypted reasoning and tool items, then sends one full private HTTP request. When both the saved source model and current live model publish `comp_hash`, unequal values fail before sampling because automatic pre-turn compaction is not implemented; equal or unavailable hashes follow Codex's compatibility rule. The ID itself is never forwarded and is never converted to `thread_id`; another account cannot replay it.
+Non-streaming responses and the final streaming finish chunk expose the real upstream Responses ID as `response_id`. The provider keeps up to 256 completed chains in a process-local LRU store scoped to the authenticated account. Passing a known ID as `previous_response_id` under the same account prepends the saved semantic input and exact prior `response.output_item.done` items, including encrypted reasoning and tool items, before transport selection. When both the saved source model and current live model publish `comp_hash`, unequal values fail before sampling because automatic pre-turn compaction is not implemented; equal or unavailable hashes follow Codex's compatibility rule. The ID is never forwarded over HTTP or converted to `thread_id`; another account cannot replay it.
 
 That event source is intentional: the Codex 0.153.3 SSE parser [takes semantic items from `response.output_item.done`](https://github.com/openai/codex/blob/b1a547b1f73ce86205d9222ac19cff334b3b7a2e/codex-rs/codex-api/src/sse/responses.rs#L357-L372), while its [`response.completed` shape contains response metadata and usage](https://github.com/openai/codex/blob/b1a547b1f73ce86205d9222ac19cff334b3b7a2e/codex-rs/codex-api/src/sse/responses.rs#L118-L166), not replay history. The authenticated private HTTP rollout likewise returned an empty `response.completed.output`; the proxy therefore commits the completed output-item events instead of treating that extra field as conversation state.
 
@@ -951,7 +957,7 @@ The provider handles:
 - Real Codex reasoning extensions without fabricated Anthropic signatures
 - Tool call streaming
 - Codex-specific headers (`x-openai-subagent`, `x-openai-memgen-request`)
-- Bounded, account-scoped `previous_response_id` history replay over private HTTP
+- Bounded, account-scoped `previous_response_id` history replay and TypeScript WebSocket continuation
 - Multimodal Chat input, image generation/inspection, and capability-gated classic `original` detail
 - Remote conversation compaction
 - ChatGPT Live realtime call creation and a sideband event relay, in the TypeScript runtime only

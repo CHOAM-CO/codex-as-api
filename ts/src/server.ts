@@ -736,6 +736,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
     if (!loginManagerClosed) {
       loginManagerClosed = true;
       loginManager.close();
+      provider.close?.();
     }
   };
   const listen = app.listen;

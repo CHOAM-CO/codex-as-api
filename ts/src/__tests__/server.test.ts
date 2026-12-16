@@ -39,6 +39,10 @@ import {
 
 import { decodeReasoningSignature, encodeReasoningSignature } from "../reasoning-signature.js";
 
+import { useHttpFixture } from "./http-fixture.js";
+
+useHttpFixture();
+
 const TEST_CONFIG: CodexConfig = {
   codexHome: "/test/codex-home",
   configPath: "/test/codex-home/config.toml",

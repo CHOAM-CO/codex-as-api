@@ -13,7 +13,9 @@ import {
   refreshAfterUnauthorized,
   tokenForRequest,
 } from "./auth.js";
-import { ResponsesWebSockets, UpgradeError, type ResponseTurn } from "./responses-websocket.js";
+import {
+  MessageTooLargeError, ResponsesWebSockets, UpgradeError, wsHeader, type ResponseTurn,
+} from "./responses-websocket.js";
 import {
   CODEX_CLI_ORIGINATOR,
   CodexVersionResolver,
@@ -246,7 +248,7 @@ class ResponseChainStore {
     input: Record<string, unknown>[],
     output: Record<string, unknown>[],
     compHash?: string,
-  ): void {
+  ): ResponseTurn["completed"] {
     const key = JSON.stringify([accountId, responseId]);
     const chain = {
       input: cloneResponseItems(input),
@@ -260,6 +262,7 @@ class ResponseChainStore {
       if (oldest == null) break;
       this.chains.delete(oldest);
     }
+    return { id: responseId, output: chain.output };
   }
 }
 
@@ -767,7 +770,7 @@ export class ChatGPTOAuthProvider {
         }
         const itemDict = item as Record<string, unknown>;
         validateChatResponseItem(itemDict);
-        finalOutput.push(itemDict);
+        finalOutput.push(structuredClone(itemDict));
         if (itemDict.type === "reasoning") {
           const itemParts = reasoningPartsFromResponseItems([itemDict]);
           const doneId =
@@ -988,14 +991,13 @@ export class ChatGPTOAuthProvider {
             "response.completed reasoning content does not match streamed reasoning content",
           );
         }
-        this.responseChains.commit(
+        turn.completed = this.responseChains.commit(
           prepared.accountId,
           response.id as string,
           semanticInput,
           completedOutput,
           prepared.capability.compHash,
         );
-        turn.completed = { id: response.id as string, output: completedOutput };
         for (const item of completedOutput) {
           const tool = toolCallFromResponseItem(item);
           if (tool && !yieldedToolCallIds.has(tool.id)) {
@@ -1494,7 +1496,7 @@ export class ChatGPTOAuthProvider {
       const typ = event.type;
       if (typ === "response.output_item.done") {
         const item = event.item as Record<string, unknown>;
-        finalOutput.push(item);
+        finalOutput.push(structuredClone(item));
         yield event;
       } else if (typ === "error") {
         throw new ChatGPTOAuthUpstreamError(
@@ -1523,14 +1525,13 @@ export class ChatGPTOAuthProvider {
             ? response.output
             : finalOutput;
         const chainOutput = finalOutput.length > 0 ? finalOutput : completedOutput;
-        this.responseChains.commit(
+        turn.completed = this.responseChains.commit(
           prepared.accountId,
           response.id as string,
           semanticInput,
           chainOutput,
           prepared.capability.compHash,
         );
-        turn.completed = { id: response.id as string, output: chainOutput };
         yield {
           ...event,
           response: {
@@ -2013,20 +2014,27 @@ export class ChatGPTOAuthProvider {
             if (clean.type === "error") {
               const status = clean.status ?? clean.status_code;
               if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599) {
-                throw new ChatGPTOAuthUpstreamError(status, responseFailureMessage(clean, "error"));
+                const retryAfter = wsHeader((clean.error as Record<string, unknown>)?.headers, "retry-after")
+                  ?? wsHeader(clean.headers, "retry-after");
+                throw new ChatGPTOAuthUpstreamError(status, responseFailureMessage(clean, "error"), retryAfter);
               }
             }
             yield clean;
           }
           return;
         } catch (err) {
+          signal?.throwIfAborted();
+          if (err instanceof MessageTooLargeError && this.transport === "auto") break;
           if (err instanceof UpgradeError) {
             if (err.status === 401 && attempt === 0) {
               await refreshAfterUnauthorized(token);
               continue;
             }
             if (this.transport === "auto" && err.status !== 401) break;
-            if (err.status) throw new ChatGPTOAuthUpstreamError(err.status, err.message);
+            if (err.status) {
+              const status = err.status >= 400 && err.status <= 599 ? err.status : 502;
+              throw new ChatGPTOAuthUpstreamError(status, err.message);
+            }
           }
           if (err instanceof ChatGPTOAuthError) throw err;
           throw new ChatGPTOAuthUnavailableError(

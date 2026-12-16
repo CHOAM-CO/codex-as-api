@@ -1,10 +1,12 @@
 import * as assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { promisify } from "node:util";
 import WebSocket, { WebSocketServer } from "ws";
 import { ChatGPTOAuthProvider } from "../provider.js";
 import { createApp } from "../server.js";
@@ -65,6 +67,7 @@ async function fixture(t: TestContext, opts: {
   refuse?: (number | "timeout")[];
   reply?: (n: number, frame: Frame, socket: WebSocket) => Item[];
   etag?: string;
+  maxBytes?: number;
 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "caa-responses-ws-"));
   const authPath = join(directory, "auth.json");
@@ -89,7 +92,7 @@ async function fixture(t: TestContext, opts: {
         priority: 10, visibility: "list", supported_in_api: true, service_tiers: [],
         support_verbosity: true, default_verbosity: "low", supports_image_detail_original: true,
         context_window: 272000, max_context_window: 272000, input_modalities: ["text", "image"],
-        use_responses_lite: false,
+        use_responses_lite: false, comp_hash: `revision-${counts.catalog}`,
       })) }));
       return;
     }
@@ -108,6 +111,7 @@ async function fixture(t: TestContext, opts: {
   const wss = new WebSocketServer({ noServer: true });
   wss.on("headers", headers => {
     if (opts.etag) headers.push(`x-models-etag: ${opts.etag}`);
+    if (opts.maxBytes) headers.push(`X-Codex-WebSocket-Max-Message-Bytes: ${opts.maxBytes}`);
   });
   upstream.on("upgrade", (req, socket, head) => {
     assert.equal(req.url, "/codex/responses");
@@ -167,7 +171,8 @@ async function fixture(t: TestContext, opts: {
     assert.equal(response.status, 200, result);
     return JSON.parse(result);
   };
-  return { provider, post, frames, handshakes, sockets, posts, counts, access, refreshed, server };
+  return { provider, post, frames, handshakes, sockets, posts, counts, access, refreshed, server,
+    baseUrl: `${urlOf(upstream)}/codex`, authPath };
 }
 
 function assertThreeTurns(frames: Frame[], handshakes: IncomingHttpHeaders[]) {
@@ -371,7 +376,9 @@ it("does not replay after output or expose credentials from upstream stream erro
 it("hides a rejected response prelude and echoes turn routing only on the full-input retry", async t => {
   const { provider, frames } = await fixture(t, {
     reply: n => n === 2 ? [
-      { type: "response.metadata", headers: { "x-codex-turn-state": "retry-only" } },
+      { type: "codex.rate_limits" },
+      { type: "responsesapi.websocket_timing" },
+      { type: "response.metadata", metadata: { "X-Codex-Turn-State": "retry-only" } },
       { type: "response.created", response: { id: "rejected" } },
       { type: "response.failed", response: { error: { param: "previous_response_id", message: "expired" } } },
     ] : events(n),
@@ -437,5 +444,190 @@ it("tears down a malformed stream without retry and preserves wrapped error stat
   await assert.rejects(provider.createResponse(request), /response.id/);
   await assert.rejects(provider.createResponse(request), { status: 429 });
   assert.equal(sockets.length, 2);
+  assert.equal(posts.length, 0);
+});
+
+it("sends fresh codex_metadata every turn, ignoring only rotating turn keys for continuation", async t => {
+  const { post, frames, handshakes } = await fixture(t);
+  let previous_response_id;
+  for (const tag of ["same", "same", "edited"]) {
+    const result = await post("responses", {
+      model, input: "next", previous_response_id, codex_metadata: true,
+      client_metadata: { session_id: "codex", tag },
+    });
+    previous_response_id = result.id;
+  }
+  assert.equal(handshakes.length, 1);
+  assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, "resp_1", undefined]);
+  const [a, b] = frames.map(f => f.client_metadata as Record<string, string>);
+  assert.notEqual(a.turn_id, b.turn_id);
+  assert.notEqual(a["x-codex-turn-metadata"], b["x-codex-turn-metadata"]);
+  assert.equal(JSON.parse(b["x-codex-turn-metadata"]).turn_id, b.turn_id);
+});
+
+it("keeps a borrowed socket alive but lets Node exit with an idle socket without provider.close", async t => {
+  const { baseUrl, authPath, frames, handshakes } = await fixture(t);
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    "--import", "tsx", "--input-type=module", "-e", `
+      import { ChatGPTOAuthProvider } from ${JSON.stringify(new URL("../provider.ts", import.meta.url).href)};
+      const provider = new ChatGPTOAuthProvider({
+        baseUrl: process.argv[1], authJsonPath: process.argv[2], model: "gpt-5.5",
+        versionResolver: () => "0.164.0", transport: "ws",
+      });
+      const req = { model: "gpt-5.5", input: "hello", promptCacheKey: "child" };
+      const first = await provider.createResponse(req);
+      console.log((await provider.createResponse({ ...req, previousResponseId: first.id })).id);
+    `, baseUrl, authPath,
+  ], { timeout: 5000 });
+  assert.equal(stdout.trim(), "resp_2");
+  assert.equal(handshakes.length, 1);
+  assert.equal(frames[1].previous_response_id, "resp_1");
+});
+
+it("isolates stored input, tool schemas and output from SDK mutations", async t => {
+  const { provider, frames } = await fixture(t);
+  const input = [{ role: "user", content: "original" }];
+  const tools = [{ type: "function", name: "lookup", parameters: { type: "object", description: "old" } }];
+  const opts = { ...request, input, tools };
+  for await (const event of await provider.createResponsesStream(opts)) {
+    if (event.type === "response.output_item.done") {
+      (event.item as ReturnType<typeof message>).content[0].text = "edited";
+    }
+    if (event.type === "response.completed") {
+      (event.response as { output: ReturnType<typeof message>[] }).output[0].content[0].text = "edited";
+    }
+  }
+  input[0].content = "edited";
+  await provider.createResponse({ ...opts, input: [{ role: "user", content: "original" }, message("hello 1"), ...input] });
+  assert.equal(frames[1].previous_response_id, "resp_1");
+  tools[0].parameters.description = "new";
+  await provider.createResponse({ ...opts, previousResponseId: "resp_2", input: "again" });
+  assert.equal(frames[2].previous_response_id, undefined);
+  assert.deepEqual(frames[2].input[1].content, message("hello 1").content);
+  await provider.createResponse({ ...opts, previousResponseId: "resp_1", input: "branch" });
+  assert.deepEqual(frames[3].input[1], message("hello 1"));
+});
+
+it("does not equate distinct function arguments rounded to the same double", async t => {
+  const a = { ...call, arguments: '{"n":0.123456789123456789}' };
+  const b = { ...call, arguments: '{"n":0.123456789123456790}' };
+  const { provider, frames } = await fixture(t, { reply: n => events(n, [a]) });
+  await provider.createResponse(request);
+  await provider.createResponse({ ...request, input: [first, b, { role: "user", content: "next" }] });
+  assert.equal(frames[1].previous_response_id, undefined);
+  assert.equal(frames[1].input[1].arguments, b.arguments);
+});
+
+for (const type of ["codex.response.metadata", "response.metadata"]) {
+  it(`${type} updates the catalog and preserves mixed-case turn state across a rejected delta`, async t => {
+    const { provider, frames, handshakes, counts } = await fixture(t, {
+      reply: n => n === 2 ? [
+        { type: "codex.rate_limits" }, { type: "responsesapi.websocket_timing" },
+        { type, headers: { "X-Models-ETag": "catalog-two", "X-Codex-Turn-State": "route" } },
+        { type: "error", status: 404, error: { code: "previous_response_not_found" } },
+      ] : events(n),
+    });
+    await provider.createResponse(request);
+    await provider.createResponse({ ...request, previousResponseId: "resp_1", input: "next" });
+    assert.equal(handshakes.length, 1);
+    assert.equal(frames[1].previous_response_id, "resp_1");
+    assert.equal(frames[2].previous_response_id, undefined);
+    assert.equal((frames[2].client_metadata as Item)["x-codex-turn-state"], "route");
+    await assert.rejects(provider.createResponse({ ...request, previousResponseId: "resp_3" }), /compatibility hash changed/);
+    assert.equal(counts.catalog, 2);
+  });
+}
+
+for (const nested of [true, false]) {
+  it(`preserves a 429 and ${nested ? "nested" : "top-level"} Retry-After without replaying a delta`, async t => {
+    const headers = { "ReTrY-AfTeR": "17" };
+    const { post, frames, server } = await fixture(t, {
+      reply: n => n === 2 ? [{
+        type: "error", status: 429, ...(!nested && { headers }),
+        error: { code: "rate_limit_exceeded", message: "invalid previous_response_id due to rate limit", ...(nested && { headers }) },
+      }] : events(n),
+    });
+    const body = { model, prompt_cache_key: "limits", input: "hi" };
+    const { id } = await post("responses", body);
+    const response = await fetch(`${urlOf(server)}/v1/responses`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, previous_response_id: id }),
+    });
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("retry-after"), "17");
+    assert.equal((await response.json() as { error: Item }).error.retry_after, "17");
+    assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, id]);
+  });
+}
+
+it("does not replay a 5xx merely mentioning previous_response_id", async t => {
+  const { provider, frames } = await fixture(t, {
+    reply: n => n === 2 ? [{ type: "error", status: 503, error: { message: "invalid previous_response_id" } }] : events(n),
+  });
+  await provider.createResponse(request);
+  await assert.rejects(provider.createResponse({ ...request, previousResponseId: "resp_1" }), { status: 503 });
+  assert.equal(frames.length, 2);
+});
+
+it("never resends full input on a new socket if the full retry disconnected before output", async t => {
+  const { provider, frames, handshakes, posts } = await fixture(t, {
+    reply(n, _, socket) {
+      if (n === 2) return [{ type: "error", status: 400, error: { message: "Invalid previous_response_id" } }];
+      if (n === 3) {
+        socket.terminate();
+        return [];
+      }
+      return events(n);
+    },
+  });
+  await provider.createResponse(request);
+  await assert.rejects(provider.createResponse({ ...request, previousResponseId: "resp_1", input: "next" }));
+  assert.deepEqual(frames.map(f => f.input.length), [1, 1, 3]);
+  assert.equal(handshakes.length, 1);
+  assert.equal(posts.length, 0);
+});
+
+it("stops at abort during a buffered prelude, before the next event or commit", async t => {
+  const { provider, frames } = await fixture(t, {
+    reply: n => n === 2 ? [events(n)[0], { type: "response.in_progress" }, events(n).at(-1)!] : events(n),
+  });
+  await provider.createResponse(request);
+  const controller = new AbortController();
+  const stream = await provider.createResponsesStream({ ...request, previousResponseId: "resp_1", signal: controller.signal });
+  assert.equal((await stream.next()).value.type, "response.created");
+  controller.abort();
+  await assert.rejects(stream.next(), { name: "AbortError" });
+  await assert.rejects(provider.createResponse({ ...request, previousResponseId: "resp_2" }), /unknown or has been evicted/);
+  assert.equal(frames[1].previous_response_id, "resp_1");
+});
+
+it("strict WS maps a non-upgrade HTTP 200 to a downstream 502", async t => {
+  const { server, posts } = await fixture(t, { refuse: [200], transport: "ws" });
+  const response = await fetch(`${urlOf(server)}/v1/responses`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model, prompt_cache_key: "upgrade", input: "hi" }),
+  });
+  assert.equal(response.status, 502);
+  assert.match(await response.text(), /handshake failed: HTTP 200/);
+  assert.equal(posts.length, 0);
+});
+
+it("auto falls back to SSE before sending an oversized UTF-8 delta on a reused socket", async t => {
+  const { provider, frames, posts, handshakes } = await fixture(t, { maxBytes: 2048 });
+  await provider.createResponse({ ...request, input: "small" });
+  const input = "雪".repeat(800);
+  const result = await provider.createResponse({ ...request, previousResponseId: "resp_1", input });
+  assert.equal(result.output_text, "hello 1");
+  assert.equal(handshakes.length, 1);
+  assert.equal(frames.length, 1);
+  assert.equal(posts.length, 1);
+  assert.ok(JSON.stringify(posts[0]).includes(input));
+  assert.equal((posts[0].input as Item[]).length, 3);
+});
+
+it("strict WS rejects an oversized first frame before transmission", async t => {
+  const { provider, frames, posts } = await fixture(t, { transport: "ws", maxBytes: 1024 });
+  await assert.rejects(provider.createResponse(request), /server limit of 1024 bytes/);
+  assert.equal(frames.length, 0);
   assert.equal(posts.length, 0);
 });

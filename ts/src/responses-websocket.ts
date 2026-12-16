@@ -1,4 +1,5 @@
 import { on, once } from "node:events";
+import type { Socket } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import WebSocket from "ws";
 import { ChatGPTOAuthProtocolError, ChatGPTOAuthUnavailableError } from "./auth.js";
@@ -22,8 +23,13 @@ interface StreamOptions {
   onEtag: (etag: string | null) => void;
 }
 
-interface IdleSession {
+interface Connection {
   socket: WebSocket;
+  tcpSocket?: Socket;
+  maxMessageBytes?: number;
+}
+
+interface IdleSession extends Connection {
   headers: Headers;
   attributes: Item;
   input: Item[];
@@ -35,6 +41,14 @@ interface IdleSession {
 export class UpgradeError extends Error {
   constructor(readonly status?: number) {
     super(`Responses WebSocket handshake failed${status ? `: HTTP ${status}` : ""}`);
+  }
+}
+
+export class MessageTooLargeError extends ChatGPTOAuthUnavailableError {}
+
+export function wsHeader(headers: unknown, name: string): string | undefined {
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    if (key.toLowerCase() === name && typeof value === "string") return value;
   }
 }
 
@@ -55,6 +69,15 @@ function replayItem(item: Item): Item {
   return rest;
 }
 
+function replayArguments(text: string): unknown {
+  const parsed = parseJsonStrict(text);
+  // Skip quoted strings. Only normalize JSON whose numeric tokens round-trip exactly.
+  for (const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    if (token[0] !== '"' && String(Number(token)) !== token) throw new SyntaxError("Inexact argument number");
+  }
+  return parsed;
+}
+
 function sameOutput(a: Item, b: Item): boolean {
   if (isDeepStrictEqual(a, b)) return true;
   if (a.type !== b.type) return false;
@@ -63,8 +86,8 @@ function sameOutput(a: Item, b: Item): boolean {
   if (a.type === "function_call" && a.arguments !== b.arguments) {
     // Anthropic tool_use.input is an object, not the original JSON string.
     try {
-      previous.arguments = parseJsonStrict(a.arguments as string);
-      replay.arguments = parseJsonStrict(b.arguments as string);
+      previous.arguments = replayArguments(a.arguments as string);
+      replay.arguments = replayArguments(b.arguments as string);
     } catch {
       return false;
     }
@@ -72,10 +95,15 @@ function sameOutput(a: Item, b: Item): boolean {
   return isDeepStrictEqual(previous, replay);
 }
 
+function stableAttributes({ client_metadata, ...attributes }: Item): Item {
+  const { turn_id, "x-codex-turn-metadata": turnMetadata, ...stable } = (client_metadata ?? {}) as Item;
+  return { ...attributes, client_metadata: stable };
+}
+
 function continuation(session: IdleSession, attributes: Item, input: Item[]) {
   const offset = session.input.length;
   const end = offset + session.output.length;
-  if (input.length < end || !isDeepStrictEqual(attributes, session.attributes)
+  if (input.length < end || !isDeepStrictEqual(stableAttributes(attributes), stableAttributes(session.attributes))
     || !isDeepStrictEqual(input.slice(0, offset), session.input)
     || !session.output.every((item, i) => sameOutput(item, input[offset + i]))) return;
   return { previous_response_id: session.id, input: input.slice(end) };
@@ -85,9 +113,13 @@ function rejectsContinuation(event: Item): boolean {
   const error = event.type === "error" ? event.error : event.type === "response.failed"
     ? (event.response as Item)?.error : undefined;
   const detail = error as Item | undefined;
-  return detail?.code === "previous_response_not_found"
-    || detail?.param === "previous_response_id"
-    || /previous_response_id/i.test(String(detail?.code ?? "") + " " + String(detail?.message ?? ""));
+  if (!detail) return false;
+  const status = event.status ?? event.status_code ?? detail.status ?? detail.status_code;
+  if (status === 429 || /rate_limit|auth|quota|invalid_api_key/i.test(String(detail.code))) return false;
+  if (detail.code === "previous_response_not_found" || detail.param === "previous_response_id") return true;
+  return (status == null || status === 400 || status === 404)
+    && /\bprevious_response_id\b/i.test(String(detail.message))
+    && /invalid|unknown|not found|expired|unsupported|not supported|rejected|does not exist/i.test(String(detail.message));
 }
 
 function decodeFrame(data: Buffer, binary: boolean): Item {
@@ -106,19 +138,33 @@ function decodeFrame(data: Buffer, binary: boolean): Item {
 
 // A continuation may be rejected after routing metadata, before output starts.
 // Keep that prelude private until we know which response the caller will see.
-const PRELUDE = new Set([
-  "response.created", "response.queued", "response.in_progress", "response.metadata", "codex.response.metadata",
-]);
+const TERMINAL = new Set(["error", "response.completed", "response.failed", "response.incomplete"]);
+const OUTPUT = /^response\.(?:output_|reasoning_|content_part\.|\w+_call|audio\.|refusal\.|mcp_|shell_|code_interpreter_)/;
+
+interface Attempt {
+  sent?: "full" | "delta";
+}
 
 async function* exchange(
-  socket: WebSocket, attributes: Item, input: Item[], session: IdleSession | undefined,
-  { timeout, signal }: StreamOptions,
+  connection: Connection, attributes: Item, input: Item[], session: IdleSession | undefined,
+  { timeout, signal, onEtag }: StreamOptions, attempt: Attempt,
 ): AsyncGenerator<Item> {
+  const { socket, maxMessageBytes } = connection;
+  let turnState: string | undefined;
   let delta = session && continuation(session, attributes, input);
-  const send = (turnState?: string) => socket.send(JSON.stringify({
-    type: "response.create", ...attributes, ...(delta ?? { input }),
-    ...(turnState ? { client_metadata: { ...attributes.client_metadata as Item, "x-codex-turn-state": turnState } } : {}),
-  }));
+  const send = () => {
+    const frame = JSON.stringify({
+      type: "response.create", ...attributes, ...(delta ?? { input }),
+      ...(turnState ? { client_metadata: { ...attributes.client_metadata as Item, "x-codex-turn-state": turnState } } : {}),
+    });
+    if (maxMessageBytes && Buffer.byteLength(frame, "utf8") > maxMessageBytes) {
+      const message = `Responses WebSocket message exceeds the server limit of ${maxMessageBytes} bytes`;
+      if (attempt.sent) throw new ChatGPTOAuthUnavailableError(message);
+      throw new MessageTooLargeError(message);
+    }
+    socket.send(frame);
+    attempt.sent = delta ? "delta" : "full";
+  };
   const disconnected = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -138,21 +184,27 @@ async function* exchange(
       timer.refresh();
       signal?.throwIfAborted();
       const event = decodeFrame(data, binary);
-      if (delta && PRELUDE.has(event.type as string)) {
+      if (event.type === "response.metadata" || event.type === "codex.response.metadata") {
+        const etag = wsHeader(event.headers, "x-models-etag");
+        if (etag) onEtag(etag);
+        turnState = wsHeader(event.headers, "x-codex-turn-state") ?? wsHeader(event.metadata, "x-codex-turn-state") ?? turnState;
+      }
+      if (delta && typeof event.type === "string" && !TERMINAL.has(event.type) && !OUTPUT.test(event.type)) {
         prelude.push(event);
         continue;
       }
       if (delta && rejectsContinuation(event)) {
-        const metadata = prelude.find(e => e.type === "response.metadata");
-        const turnState = (metadata?.headers as Headers)?.["x-codex-turn-state"];
         prelude.length = 0;
         delta = undefined;
-        send(turnState);
+        send();
         continue;
       }
       if (delta) {
         delta = undefined;
-        yield* prelude;
+        for (const buffered of prelude) {
+          yield buffered;
+          signal?.throwIfAborted();
+        }
         prelude.length = 0;
       }
       yield event;
@@ -188,7 +240,8 @@ export class ResponsesWebSockets {
     session.socket.terminate();
   }
 
-  private async handshake(key: string, socket: WebSocket, options: StreamOptions): Promise<void> {
+  private async handshake(key: string, connection: Connection, options: StreamOptions): Promise<void> {
+    const { socket } = connection;
     let status: number | undefined;
     socket.once("unexpected-response", (_, response) => {
       status = response.statusCode;
@@ -196,6 +249,11 @@ export class ResponsesWebSockets {
       socket.terminate();
     });
     socket.once("upgrade", response => {
+      connection.tcpSocket = response.socket;
+      const bytes = response.headers["x-codex-websocket-max-message-bytes"];
+      if (typeof bytes === "string" && /^\d+$/.test(bytes) && Number(bytes) > 0) {
+        connection.maxMessageBytes = Number(bytes);
+      }
       options.onEtag(response.headers["x-models-etag"] as string ?? null);
     });
     socket.on("error", () => socket.terminate());
@@ -215,8 +273,7 @@ export class ResponsesWebSockets {
     const { headers, signal, timeout } = options;
     const key = JSON.stringify([headers["ChatGPT-Account-Id"], headers["session-id"]]);
     signal?.throwIfAborted();
-    const { input: items, ...properties } = turn.payload;
-    const attributes = structuredClone(properties);
+    const { input: items, ...attributes } = structuredClone(turn.payload);
     const input = items as Item[];
     if (options.lite) {
       attributes.client_metadata = {
@@ -232,19 +289,22 @@ export class ResponsesWebSockets {
     if (session) {
       clearTimeout(session.timer);
       this.idle.delete(key);
+      session.tcpSocket?.ref();
     }
     while (!this.closed) {
       signal?.throwIfAborted();
       const socket = session?.socket ?? new WebSocket(options.url.replace(/^http/i, "ws"), {
         headers, handshakeTimeout: timeout,
       });
+      const connection: Connection = session ?? { socket };
+      const attempt: Attempt = {};
       this.active.add(socket);
       const terminate = () => socket.terminate();
       signal?.addEventListener("abort", terminate, { once: true });
       let yielded = false;
       try {
-        if (!session) await this.handshake(key, socket, options);
-        for await (const event of exchange(socket, attributes, input, session, options)) {
+        if (!session) await this.handshake(key, connection, options);
+        for await (const event of exchange(connection, attributes, input, session, options, attempt)) {
           yielded = true;
           yield event;
         }
@@ -252,7 +312,7 @@ export class ResponsesWebSockets {
       } catch (err) {
         signal?.throwIfAborted();
         // A remote close can race borrowing an idle socket. Never replay output.
-        if (!session || yielded || socket.readyState !== WebSocket.CLOSED
+        if (!session || yielded || attempt.sent === "full" || socket.readyState !== WebSocket.CLOSED
           || err instanceof ChatGPTOAuthProtocolError || err instanceof ChatGPTOAuthUnavailableError) {
           throw err;
         }
@@ -262,9 +322,10 @@ export class ResponsesWebSockets {
         this.active.delete(socket);
         if (!this.closed && turn.completed && socket.readyState === WebSocket.OPEN) {
           this.evict(key);
+          connection.tcpSocket?.unref();
           this.idle.set(key, {
-            socket, headers, attributes, input,
-            id: turn.completed.id, output: structuredClone(turn.completed.output),
+            ...connection, headers, attributes, input,
+            id: turn.completed.id, output: turn.completed.output,
             timer: setTimeout(() => this.evict(key), 300_000).unref(),
           });
           if (this.idle.size > 32) this.evict(this.idle.keys().next().value!);

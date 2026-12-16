@@ -3541,8 +3541,10 @@ impl ChatGPTOAuthProvider {
                         continue;
                     }
                     if !status.is_success() {
-                        let retry_after =
-                            response.headers().get(reqwest::header::RETRY_AFTER).cloned();
+                        let retry_after = response
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .cloned();
                         let message = if status == reqwest::StatusCode::GATEWAY_TIMEOUT {
                             "Codex transcription timed out".to_string()
                         } else {
@@ -3591,14 +3593,11 @@ impl ChatGPTOAuthProvider {
                             "Invalid transcription response".to_string(),
                         )
                     })?;
-                    let text = payload
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            ProviderError::UpstreamProtocol(
-                                "Invalid transcription response".to_string(),
-                            )
-                        })?;
+                    let text = payload.get("text").and_then(Value::as_str).ok_or_else(|| {
+                        ProviderError::UpstreamProtocol(
+                            "Invalid transcription response".to_string(),
+                        )
+                    })?;
                     if text.chars().count() > crate::transcribe::MAX_TRANSCRIPTION_TEXT_CHARS {
                         return Err(ProviderError::UpstreamProtocol(
                             "Invalid transcription response".to_string(),

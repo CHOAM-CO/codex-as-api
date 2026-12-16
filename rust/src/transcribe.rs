@@ -136,26 +136,38 @@ fn retry_after_is_valid(value: &str) -> bool {
 impl IntoResponse for TranscribeError {
     fn into_response(self) -> Response {
         let (status, message, error_type, retry_after) = match self {
-            Self::BadRequest(message) => {
-                (StatusCode::BAD_REQUEST, message, "invalid_request_error", None)
-            }
+            Self::BadRequest(message) => (
+                StatusCode::BAD_REQUEST,
+                message,
+                "invalid_request_error",
+                None,
+            ),
             Self::PayloadTooLarge(message) => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 message,
                 "invalid_request_error",
                 None,
             ),
-            Self::ServiceUnavailable(message) => {
-                (StatusCode::SERVICE_UNAVAILABLE, message, "server_error", None)
-            }
+            Self::ServiceUnavailable(message) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                message,
+                "server_error",
+                None,
+            ),
             Self::GatewayTimeout(message) => {
                 (StatusCode::GATEWAY_TIMEOUT, message, "server_error", None)
             }
-            Self::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message, "server_error", None),
+            Self::Internal(message) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                message,
+                "server_error",
+                None,
+            ),
             Self::Upstream(error) => match error {
                 ProviderError::Auth(_) => (
                     StatusCode::UNAUTHORIZED,
-                    "ChatGPT OAuth credentials are unavailable; use the native login API".to_string(),
+                    "ChatGPT OAuth credentials are unavailable; use the native login API"
+                        .to_string(),
                     "authentication_error",
                     None,
                 ),
@@ -180,11 +192,20 @@ impl IntoResponse for TranscribeError {
                             "Codex transcription failed".to_string(),
                         )
                     } else if status == 401 {
-                        (StatusCode::UNAUTHORIZED, "Codex transcription failed".to_string())
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            "Codex transcription failed".to_string(),
+                        )
                     } else if status == 504 {
-                        (StatusCode::GATEWAY_TIMEOUT, "Codex transcription timed out".to_string())
+                        (
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "Codex transcription timed out".to_string(),
+                        )
                     } else {
-                        (StatusCode::BAD_GATEWAY, "Codex transcription failed".to_string())
+                        (
+                            StatusCode::BAD_GATEWAY,
+                            "Codex transcription failed".to_string(),
+                        )
                     };
                     (status, message, "upstream_error", retry_after)
                 }
@@ -233,11 +254,9 @@ pub async fn parse_form(mut multipart: Multipart) -> Result<ParsedTranscription,
     let mut audio: Option<Vec<u8>> = None;
     let mut response_format: Option<String> = None;
 
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|_| TranscribeError::BadRequest("Unsupported or duplicate form field".to_string()))?
-    {
+    while let Some(mut field) = multipart.next_field().await.map_err(|_| {
+        TranscribeError::BadRequest("Unsupported or duplicate form field".to_string())
+    })? {
         let name = field.name().unwrap_or("").to_string();
         let allowed = matches!(
             name.as_str(),
@@ -344,7 +363,11 @@ pub(crate) fn find_ffmpeg() -> Option<PathBuf> {
     }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            let candidate = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+            let candidate = dir.join(if cfg!(windows) {
+                "ffmpeg.exe"
+            } else {
+                "ffmpeg"
+            });
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -371,10 +394,8 @@ struct TempAudio {
 
 impl TempAudio {
     fn new(audio: &[u8]) -> Result<Self, TranscribeError> {
-        let dir = std::env::temp_dir().join(format!(
-            "codex-as-api-transcribe-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("codex-as-api-transcribe-{}", uuid::Uuid::new_v4()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

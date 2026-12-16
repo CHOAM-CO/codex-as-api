@@ -3060,13 +3060,19 @@ async fn audio_transcriptions(
         crate::transcribe::ResponseFormat::Json => Json(json!({"text": text})).into_response(),
         crate::transcribe::ResponseFormat::Text => (
             StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
             text,
         )
             .into_response(),
         crate::transcribe::ResponseFormat::Srt => (
             StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "application/x-subrip; charset=utf-8")],
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "application/x-subrip; charset=utf-8",
+            )],
             crate::transcribe::srt_body(&text, duration_seconds),
         )
             .into_response(),
@@ -5394,7 +5400,10 @@ mod live_catalog_tests {
                 headers,
                 body: body.to_vec(),
             });
-        if state.transcribe_unauthorized_once.swap(false, Ordering::SeqCst) {
+        if state
+            .transcribe_unauthorized_once
+            .swap(false, Ordering::SeqCst)
+        {
             let path = state
                 .replacement_auth_path
                 .lock()
@@ -6936,11 +6945,7 @@ mod live_catalog_tests {
         std::fs::remove_file(auth_path).unwrap();
     }
 
-    fn multipart_form(
-        boundary: &str,
-        fields: &[(&str, &str)],
-        audio: Option<&[u8]>,
-    ) -> Vec<u8> {
+    fn multipart_form(boundary: &str, fields: &[(&str, &str)], audio: Option<&[u8]>) -> Vec<u8> {
         let mut body = Vec::new();
         for (name, value) in fields {
             body.extend_from_slice(
@@ -7022,7 +7027,10 @@ mod live_catalog_tests {
         let missing_file = post_transcription(&api, &[("model", "cx/transcribe")], None).await;
         assert_eq!(missing_file.status(), reqwest::StatusCode::BAD_REQUEST);
         let body: Value = missing_file.json().await.unwrap();
-        assert_eq!(body["error"]["message"], "A non-empty audio file is required");
+        assert_eq!(
+            body["error"]["message"],
+            "A non-empty audio file is required"
+        );
 
         for (fields, audio, expected) in [
             (
@@ -7031,7 +7039,10 @@ mod live_catalog_tests {
                 "model is not supported by Codex transcription",
             ),
             (
-                vec![("model", "cx/transcribe"), ("response_format", "diarized_json")],
+                vec![
+                    ("model", "cx/transcribe"),
+                    ("response_format", "diarized_json"),
+                ],
                 Some(b"audio".as_slice()),
                 "diarized_json is not supported by Codex transcription",
             ),
@@ -7041,10 +7052,10 @@ mod live_catalog_tests {
                 "Only json, text, srt, vtt, and verbose_json response formats are supported",
             ),
             (
-                vec![(
-                    "model",
-                    "cx/transcribe",
-                ), ("timestamp_granularities[]", "sentence")],
+                vec![
+                    ("model", "cx/transcribe"),
+                    ("timestamp_granularities[]", "sentence"),
+                ],
                 Some(b"audio".as_slice()),
                 "timestamp_granularities must contain only word or segment",
             ),
@@ -7069,7 +7080,9 @@ mod live_catalog_tests {
         .unwrap()
         .with_version_resolver(test_codex_version_resolver());
         let wav = crate::transcribe::wav_from_pcm(&vec![0u8; 480]);
-        state.transcribe_unauthorized_once.store(true, Ordering::SeqCst);
+        state
+            .transcribe_unauthorized_once
+            .store(true, Ordering::SeqCst);
         let transcript = tokio::task::spawn_blocking(move || provider.transcribe_audio(&wav))
             .await
             .unwrap()
@@ -7187,7 +7200,9 @@ mod live_catalog_tests {
             .await;
             assert_eq!(response.status(), reqwest::StatusCode::OK);
             let vtt = response.text().await.unwrap();
-            assert!(vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:00.100\nhello from transcribe\n"));
+            assert!(
+                vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:00.100\nhello from transcribe\n")
+            );
 
             let response = post_transcription(
                 &api,
@@ -13521,5 +13536,4 @@ mod tests {
         upstream_handle.abort();
         std::fs::remove_file(auth_path).unwrap();
     }
-
 }

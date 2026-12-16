@@ -1,5 +1,13 @@
 # Release Notes
 
+## v1.0.6
+
+### Persistent upstream Responses WebSocket incremental continuation (TypeScript)
+
+- Reuse persistent upstream Responses WebSockets (`wss://.../responses`, `OpenAI-Beta: responses_websockets=2026-02-06`) across consecutive session turns on `/v1/messages`, `/v1/chat/completions`, and `/v1/responses` in the TypeScript runtime (`CODEX_AS_API_TRANSPORT=auto|ws|http`, default `auto`).
+- Send `previous_response_id` plus only the new incremental input tail when stable request attributes and prior history match, avoiding repeated multi-megabyte image uploads while preserving prompt-cache affinity; automatically fall back to full input or HTTP SSE on mismatch, rejection, oversized frames (`x-codex-websocket-max-message-bytes` / close `1009`), or upgrade failure.
+- Preserve event-loop exit hygiene via `.unref()` on idle WebSocket sockets/timers, per-`(account, session-id, thread-id)` socket pooling, live `x-models-etag` / `x-codex-turn-state` metadata handling, and `provider.close()` teardown.
+
 ## v1.0.5
 
 - Keep request IDs, model names and long diagnostic codes intact while redacting active OAuth credentials, authentication headers, JWTs and `sk-` keys before truncation.

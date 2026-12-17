@@ -1,5 +1,13 @@
 # Release Notes
 
+## v1.0.7
+
+### Automatic Responses WebSocket reconnect on 60-minute connection limit (TypeScript)
+
+- Reconnect automatically once on a fresh upstream Responses WebSocket with full input (dropping stale `previous_response_id` and `x-codex-turn-state`) when a reused socket receives `websocket_connection_limit_reached` before any model output is streamed, matching official Codex CLI reactive recovery without proactive lifetime timers.
+- Normalize non-reconnectable `websocket_connection_limit_reached` errors (on a fresh socket or after model output has started) through the existing HTTP 503 upstream error path so credential redaction and `Retry-After` forwarding stay intact instead of surfacing as HTTP 400 invalid requests.
+- Retire the socket immediately on explicit `previous_response_not_found` continuation rejection and resend full input once on a fresh connection (echoing `x-codex-turn-state` only for that retry), eliminating socket teardown races and duplicate full-input retries.
+
 ## v1.0.6
 
 ### Persistent upstream Responses WebSocket incremental continuation (TypeScript)

@@ -290,9 +290,11 @@ it("requires exact input, assistant text, encrypted reasoning, tool arguments, a
   }
 });
 
+const notFound = { type: "error", status: 400, error: { code: "previous_response_not_found" } };
+
 it("reconnects after idle disconnect, then retries a rejected continuation only once with full input", async t => {
   const { provider, frames, sockets, handshakes, posts } = await fixture(t, {
-    reply: n => n === 3 ? [{ type: "error", status: 400, error: { code: "previous_response_not_found" } }] : events(n),
+    reply: n => n === 3 ? [notFound] : events(n),
   });
   await provider.createResponse(request);
   sockets[0].close();
@@ -300,10 +302,119 @@ it("reconnects after idle disconnect, then retries a rejected continuation only 
   await provider.createResponse({ ...request, previousResponseId: "resp_1", input: "next" });
   const result = await provider.createResponse({ ...request, previousResponseId: "resp_2", input: "again" });
   assert.equal(result.id, "resp_4");
-  assert.equal(handshakes.length, 2);
+  assert.equal(handshakes.length, 3);
   assert.deepEqual(frames.map(frame => frame.previous_response_id), [undefined, undefined, "resp_2", undefined]);
   assert.deepEqual(frames.map(frame => frame.input.length), [1, 3, 1, 5]);
   assert.ok(JSON.stringify(frames[3]).includes(image));
+  assert.equal(posts.length, 0);
+});
+
+const connectionLimit = {
+  type: "error", status: 400, error: {
+    type: "invalid_request_error", code: "websocket_connection_limit_reached",
+    message: "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.",
+  },
+};
+
+it("reconnects an expired delta socket with full input and continues on the replacement", async t => {
+  const { provider, frames, handshakes, sockets, posts } = await fixture(t, {
+    reply: n => n === 2 ? [connectionLimit] : events(n),
+  });
+  await provider.createResponse(request);
+  const closed = once(sockets[0], "close");
+  const result = await provider.createResponse({ ...request, previousResponseId: "resp_1", input: "next" });
+  assert.equal(result.id, "resp_3");
+  await closed;
+  await provider.createResponse({ ...request, previousResponseId: result.id, input: "again" });
+  assert.equal(handshakes.length, 2);
+  const headers = handshakes.map(({ "sec-websocket-key": _, ...rest }) => rest);
+  assert.deepEqual(headers[1], headers[0]);
+  assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, "resp_1", undefined, "resp_3"]);
+  assert.deepEqual(frames[2].input, [...frames[0].input, message("hello 1"), ...frames[1].input]);
+  assert.equal(frames[2].prompt_cache_key, request.promptCacheKey);
+  assert.equal(posts.length, 0);
+});
+
+it("hides the expired full-input socket's metadata and created prelude before reconnecting", async t => {
+  const { provider, frames, handshakes } = await fixture(t, {
+    reply: n => n === 2 ? [
+      { type: "response.metadata", headers: { "x-codex-turn-state": "expired" } },
+      events(n)[0],
+      { type: "response.failed", response: { error: connectionLimit.error } },
+    ] : events(n),
+  });
+  await provider.createResponse(request);
+  const stream = await provider.createResponsesStream({ ...request, input: "compacted" });
+  const observed = [];
+  for await (const event of stream) observed.push(event);
+  assert.deepEqual(observed.map(e => e.type), events(3).map(e => e.type));
+  assert.equal(handshakes.length, 2);
+  assert.equal(frames[1].previous_response_id, undefined);
+  assert.deepEqual(frames[2], frames[1]);
+});
+
+it("returns 503 and Retry-After on a fresh socket's connection limit without replay", async t => {
+  const { server, frames, handshakes, sockets, posts } = await fixture(t, {
+    reply: n => n === 1 ? [{ ...connectionLimit, headers: { "Retry-After": "7" } }] : events(n),
+  });
+  const response = await fetch(`${urlOf(server)}/v1/responses`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model, prompt_cache_key: "limit", input: "hi" }),
+  });
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("retry-after"), "7");
+  const { error } = await response.json() as { error: Item };
+  assert.equal(error.type, "upstream_error");
+  assert.equal(error.retry_after, "7");
+  assert.equal(handshakes.length, 1);
+  assert.equal(frames.length, 1);
+  assert.equal(posts.length, 0);
+  if (sockets[0].readyState !== WebSocket.CLOSED) await once(sockets[0], "close");
+});
+
+it("does not reconnect or replay a connection limit after visible output", async t => {
+  const { provider, frames, handshakes, posts } = await fixture(t, {
+    reply: n => n === 2 ? [...events(n).slice(0, 3), connectionLimit] : events(n),
+  });
+  await provider.createResponse(request);
+  const stream = await provider.createResponsesStream({ ...request, previousResponseId: "resp_1", input: "next" });
+  for (const event of events(2).slice(0, 3)) assert.deepEqual((await stream.next()).value, event);
+  await assert.rejects(stream.next(), { status: 503 });
+  assert.equal(frames.length, 2);
+  assert.equal(handshakes.length, 1);
+  assert.equal(posts.length, 0);
+});
+
+for (const retire of ["close", "terminate"] as const) {
+  it(`reopens for full input if the server ${retire}s with previous_response_not_found`, async t => {
+    const { provider, frames, handshakes } = await fixture(t, {
+      reply(n, _, socket) {
+        if (n !== 2) return events(n);
+        // Flush the rejection, then retire the socket before the retry can reuse it.
+        socket.send(JSON.stringify(notFound), () => socket[retire]());
+        return [];
+      },
+    });
+    await provider.createResponse(request);
+    const result = await provider.createResponse({ ...request, previousResponseId: "resp_1", input: "next" });
+    assert.equal(result.id, "resp_3");
+    assert.equal(handshakes.length, 2);
+    assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, "resp_1", undefined]);
+    assert.equal(frames[2].input.length, 3);
+  });
+}
+
+it("returns 503 instead of resending full input when the replacement socket hits the connection limit", async t => {
+  const { provider, frames, handshakes, posts } = await fixture(t, {
+    reply: n => n === 1 ? events(n) : n === 2 ? [notFound] : [connectionLimit],
+  });
+  await provider.createResponse(request);
+  await assert.rejects(
+    provider.createResponse({ ...request, previousResponseId: "resp_1", input: "next" }),
+    { status: 503 },
+  );
+  assert.deepEqual(frames.map(frame => frame.input.length), [1, 1, 3]);
+  assert.equal(handshakes.length, 2);
   assert.equal(posts.length, 0);
 });
 
@@ -538,7 +649,7 @@ for (const type of ["codex.response.metadata", "response.metadata"]) {
     });
     await provider.createResponse(request);
     await provider.createResponse({ ...request, previousResponseId: "resp_1", input: "next" });
-    assert.equal(handshakes.length, 1);
+    assert.equal(handshakes.length, 2);
     assert.equal(frames[1].previous_response_id, "resp_1");
     assert.equal(frames[2].previous_response_id, undefined);
     assert.equal((frames[2].client_metadata as Item)["x-codex-turn-state"], "route");
@@ -594,7 +705,7 @@ it("never resends full input on a new socket if the full retry disconnected befo
   await provider.createResponse(request);
   await assert.rejects(provider.createResponse({ ...request, previousResponseId: "resp_1", input: "next" }));
   assert.deepEqual(frames.map(f => f.input.length), [1, 1, 3]);
-  assert.equal(handshakes.length, 1);
+  assert.equal(handshakes.length, 2);
   assert.equal(posts.length, 0);
 });
 
@@ -631,7 +742,7 @@ for (const scenario of ["initial 1009", "delta 1009", "oversized full retry"]) {
       maxBytes: retry ? 2048 : undefined,
       reply(n, _, socket) {
         if (!initial && n === 1) return events(n, [message("x".repeat(3000))]);
-        if (retry) return [{ type: "error", status: 400, error: { code: "previous_response_not_found" } }];
+        if (retry) return [notFound];
         socket.close(1009);
         return [];
       },
@@ -639,7 +750,7 @@ for (const scenario of ["initial 1009", "delta 1009", "oversized full retry"]) {
     if (!initial) await provider.createResponse({ ...request, input: "small" });
     const result = await provider.createResponse(initial ? request : { ...request, previousResponseId: "resp_1", input: "next" });
     assert.equal(result.output_text, "hello 1");
-    assert.equal(handshakes.length, 1);
+    assert.equal(handshakes.length, retry ? 2 : 1);
     assert.deepEqual(frames.map(f => f.previous_response_id), initial ? [undefined] : [undefined, "resp_1"]);
     assert.equal(posts.length, 1);
     assert.equal((posts[0].input as Item[]).length, initial ? 1 : 3);

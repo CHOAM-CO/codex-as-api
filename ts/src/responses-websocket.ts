@@ -112,11 +112,13 @@ function continuation(session: IdleSession, attributes: Item, input: Item[]) {
   return { previous_response_id: session.id, input: input.slice(end) };
 }
 
-function rejectsContinuation(event: Item): boolean {
+function frameError(event: Item): Item | undefined {
   const error = event.type === "error" ? event.error : event.type === "response.failed"
     ? (event.response as Item)?.error : undefined;
-  const detail = error as Item | undefined;
-  if (!detail) return false;
+  return error as Item | undefined;
+}
+
+function rejectsContinuation(event: Item, detail: Item): boolean {
   const status = event.status ?? event.status_code ?? detail.status ?? detail.status_code;
   if (status === 429 || /rate_limit|auth|quota|invalid_api_key/i.test(String(detail.code))) return false;
   if (detail.code === "previous_response_not_found" || detail.param === "previous_response_id") return true;
@@ -139,22 +141,23 @@ function decodeFrame(data: Buffer, binary: boolean): Item {
   return event as Item;
 }
 
-// A continuation may be rejected after routing metadata, before output starts.
+// A reused socket can expire after routing metadata, even on a full-input send.
 // Keep that prelude private until we know which response the caller will see.
 const TERMINAL = new Set(["error", "response.completed", "response.failed", "response.incomplete"]);
 const OUTPUT = /^response\.(?:output_|reasoning_|content_part\.|\w+_call|audio\.|refusal\.|mcp_|shell_|code_interpreter_)/;
 
 interface Attempt {
   sent?: "full" | "delta";
+  yielded: boolean;
   closeCode?: number;
 }
 
 async function* exchange(
   connection: Connection, attributes: Item, input: Item[], session: IdleSession | undefined,
-  { timeout, signal, onEtag }: StreamOptions, attempt: Attempt,
-): AsyncGenerator<Item> {
+  { timeout, signal, onEtag }: StreamOptions, attempt: Attempt, retryTurnState?: string,
+): AsyncGenerator<Item, { turnState?: string } | void> {
   const { socket, maxMessageBytes } = connection;
-  let turnState: string | undefined;
+  let turnState = retryTurnState;
   let delta = session && continuation(session, attributes, input);
   const send = () => {
     const frame = JSON.stringify({
@@ -192,17 +195,25 @@ async function* exchange(
         if (etag) onEtag(etag);
         turnState = wsHeader(event.headers, "x-codex-turn-state") ?? wsHeader(event.metadata, "x-codex-turn-state") ?? turnState;
       }
-      if (delta && typeof event.type === "string" && !TERMINAL.has(event.type) && !OUTPUT.test(event.type)) {
+      const canReconnect = session && !attempt.yielded;
+      const detail = frameError(event);
+      if (detail?.code === "websocket_connection_limit_reached") {
+        if (canReconnect) return {};
+        // Use the provider's wrapped error path for redaction and Retry-After.
+        yield { type: "error", status: 503, error: detail, headers: event.headers };
+        return;
+      }
+      if (canReconnect && typeof event.type === "string" && !TERMINAL.has(event.type) && !OUTPUT.test(event.type)) {
         prelude.push(event);
         continue;
       }
-      if (delta && rejectsContinuation(event)) {
-        prelude.length = 0;
-        delta = undefined;
-        send();
-        continue;
+      if (delta && detail && rejectsContinuation(event, detail)) {
+        // The provider rejected the continuation, so retire this socket and resend the full input
+        // on a fresh one, echoing the turn state only for that retry.
+        return { turnState };
       }
-      if (delta) {
+      if (!attempt.yielded) {
+        attempt.yielded = true;
         delta = undefined;
         for (const buffered of prelude) {
           yield buffered;
@@ -294,35 +305,32 @@ export class ResponsesWebSockets {
       this.idle.delete(key);
       session.tcpSocket?.ref();
     }
+    let retryTurnState: string | undefined;
     while (!this.closed) {
       signal?.throwIfAborted();
       const socket = session?.socket ?? new WebSocket(options.url.replace(/^http/i, "ws"), {
         headers, handshakeTimeout: timeout,
       });
       const connection: Connection = session ?? { socket };
-      const attempt: Attempt = {};
+      const attempt: Attempt = { yielded: false };
       this.active.add(socket);
       const terminate = () => socket.terminate();
       signal?.addEventListener("abort", terminate, { once: true });
-      let yielded = false;
       try {
         if (!session) await this.handshake(key, connection, options);
-        for await (const event of exchange(connection, attributes, input, session, options, attempt)) {
-          yielded = true;
-          yield event;
-        }
-        return;
+        const result = yield* exchange(connection, attributes, input, session, options, attempt, retryTurnState);
+        if (!result) return;
+        retryTurnState = result.turnState;
       } catch (err) {
         signal?.throwIfAborted();
-        if (!yielded && attempt.closeCode === 1009) {
+        if (!attempt.yielded && attempt.closeCode === 1009) {
           throw new MessageTooLargeError("Responses WebSocket message too large (close 1009)");
         }
         // A remote close can race borrowing an idle socket. Never replay output.
-        if (!session || yielded || attempt.sent === "full" || socket.readyState !== WebSocket.CLOSED
+        if (!session || attempt.yielded || attempt.sent === "full" || socket.readyState !== WebSocket.CLOSED
           || err instanceof ChatGPTOAuthProtocolError || err instanceof ChatGPTOAuthUnavailableError) {
           throw err;
         }
-        session = undefined;
       } finally {
         signal?.removeEventListener("abort", terminate);
         this.active.delete(socket);
@@ -339,6 +347,7 @@ export class ResponsesWebSockets {
           socket.terminate();
         }
       }
+      session = undefined;
     }
     throw new ChatGPTOAuthUnavailableError("Responses WebSocket provider closed");
   }

@@ -1442,8 +1442,9 @@ pub fn create_router(state: AppState) -> Router {
         .route("/v1/images/generations", post(images_generations))
         .route(
             "/v1/audio/transcriptions",
-            post(audio_transcriptions)
-                .layer(DefaultBodyLimit::max(TRANSCRIPTION_REQUEST_BODY_LIMIT_BYTES)),
+            post(audio_transcriptions).layer(DefaultBodyLimit::max(
+                TRANSCRIPTION_REQUEST_BODY_LIMIT_BYTES,
+            )),
         )
         .route("/v1/inspect", post(inspect))
         .route("/v1/compact", post(compact))
@@ -13298,7 +13299,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_extension_cors_preflight_and_inference_enforce_strict_origin_and_isolate_auth() {
+    async fn browser_extension_cors_preflight_and_inference_enforce_strict_origin_and_isolate_auth()
+    {
         for valid in [
             "chrome-extension://abcdefghijklmnop",
             "moz-extension://12345678-1234-1234-1234-123456789abc",
@@ -13325,38 +13327,36 @@ mod tests {
             assert!(!is_valid_extension_origin(invalid), "{invalid}");
         }
 
-        let upstream_app = Router::new()
-            .route("/models", get(test_models))
-            .route(
-                "/responses",
-                post(|| async {
-                    let output = json!({
-                        "type": "response.output_item.done",
-                        "item": {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": "ok"}]
+        let upstream_app = Router::new().route("/models", get(test_models)).route(
+            "/responses",
+            post(|| async {
+                let output = json!({
+                    "type": "response.output_item.done",
+                    "item": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}]
+                    }
+                });
+                let completed = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-cors",
+                        "end_turn": true,
+                        "usage": {
+                            "input_tokens": 3,
+                            "output_tokens": 2,
+                            "total_tokens": 5,
+                            "input_tokens_details": {"cached_tokens": 0}
                         }
-                    });
-                    let completed = json!({
-                        "type": "response.completed",
-                        "response": {
-                            "id": "resp-cors",
-                            "end_turn": true,
-                            "usage": {
-                                "input_tokens": 3,
-                                "output_tokens": 2,
-                                "total_tokens": 5,
-                                "input_tokens_details": {"cached_tokens": 0}
-                            }
-                        }
-                    });
-                    (
-                        [(CONTENT_TYPE, "text/event-stream")],
-                        format!("data: {output}\n\ndata: {completed}\n\n"),
-                    )
-                }),
-            );
+                    }
+                });
+                (
+                    [(CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {output}\n\ndata: {completed}\n\n"),
+                )
+            }),
+        );
         let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
         let upstream_handle = tokio::spawn(async move {
@@ -13373,40 +13373,64 @@ mod tests {
         // 1. Valid extension preflight mirrors Access-Control-Request-Headers (never '*').
         let ext_origin = "chrome-extension://abcdefghijklmnop";
         let preflight = client
-            .request(reqwest::Method::OPTIONS, format!("{api_url}/v1/chat/completions"))
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{api_url}/v1/chat/completions"),
+            )
             .header("Origin", ext_origin)
             .header("Access-Control-Request-Method", "POST")
-            .header("Access-Control-Request-Headers", "authorization, content-type")
+            .header(
+                "Access-Control-Request-Headers",
+                "authorization, content-type",
+            )
             .send()
             .await
             .unwrap();
         assert_eq!(preflight.status(), reqwest::StatusCode::NO_CONTENT);
         assert_eq!(preflight.headers().get("vary").unwrap(), "Origin");
         assert_eq!(
-            preflight.headers().get("access-control-allow-origin").unwrap(),
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .unwrap(),
             ext_origin
         );
         assert_eq!(
-            preflight.headers().get("access-control-allow-methods").unwrap(),
+            preflight
+                .headers()
+                .get("access-control-allow-methods")
+                .unwrap(),
             "GET, POST, OPTIONS"
         );
         assert_eq!(
-            preflight.headers().get("access-control-allow-headers").unwrap(),
+            preflight
+                .headers()
+                .get("access-control-allow-headers")
+                .unwrap(),
             "authorization, content-type"
         );
-        assert_eq!(preflight.headers().get("access-control-max-age").unwrap(), "600");
+        assert_eq!(
+            preflight.headers().get("access-control-max-age").unwrap(),
+            "600"
+        );
 
         // Fallback allow-headers when Access-Control-Request-Headers is absent or invalid.
         let preflight_default = client
             .request(reqwest::Method::OPTIONS, format!("{api_url}/v1/models"))
-            .header("Origin", "moz-extension://12345678-1234-1234-1234-123456789abc")
+            .header(
+                "Origin",
+                "moz-extension://12345678-1234-1234-1234-123456789abc",
+            )
             .header("Access-Control-Request-Headers", "invalid header name")
             .send()
             .await
             .unwrap();
         assert_eq!(preflight_default.status(), reqwest::StatusCode::NO_CONTENT);
         assert_eq!(
-            preflight_default.headers().get("access-control-allow-headers").unwrap(),
+            preflight_default
+                .headers()
+                .get("access-control-allow-headers")
+                .unwrap(),
             "authorization, content-type"
         );
 
@@ -13436,14 +13460,20 @@ mod tests {
             2
         );
         let preflight_split = client
-            .request(reqwest::Method::OPTIONS, format!("{api_url}/v1/chat/completions"))
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{api_url}/v1/chat/completions"),
+            )
             .headers(split_req_headers)
             .send()
             .await
             .unwrap();
         assert_eq!(preflight_split.status(), reqwest::StatusCode::NO_CONTENT);
         assert_eq!(
-            preflight_split.headers().get("access-control-allow-headers").unwrap(),
+            preflight_split
+                .headers()
+                .get("access-control-allow-headers")
+                .unwrap(),
             "authorization, x-custom-sdk-header"
         );
 
@@ -13466,7 +13496,10 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(preflight_split_invalid.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight_split_invalid.status(),
+            reqwest::StatusCode::NO_CONTENT
+        );
         assert_eq!(
             preflight_split_invalid
                 .headers()
@@ -13486,11 +13519,17 @@ mod tests {
         assert_eq!(get_models.status(), reqwest::StatusCode::OK);
         assert_eq!(get_models.headers().get("vary").unwrap(), "Origin");
         assert_eq!(
-            get_models.headers().get("access-control-allow-origin").unwrap(),
+            get_models
+                .headers()
+                .get("access-control-allow-origin")
+                .unwrap(),
             safari_origin
         );
         assert_eq!(
-            get_models.headers().get("access-control-expose-headers").unwrap(),
+            get_models
+                .headers()
+                .get("access-control-expose-headers")
+                .unwrap(),
             "Retry-After, retry-after-ms"
         );
 
@@ -13507,16 +13546,26 @@ mod tests {
         assert_eq!(post_chat.status(), reqwest::StatusCode::OK);
         assert_eq!(post_chat.headers().get("vary").unwrap(), "Origin");
         assert_eq!(
-            post_chat.headers().get("access-control-allow-origin").unwrap(),
+            post_chat
+                .headers()
+                .get("access-control-allow-origin")
+                .unwrap(),
             ext_origin
         );
         assert_eq!(
-            post_chat.headers().get("access-control-expose-headers").unwrap(),
+            post_chat
+                .headers()
+                .get("access-control-expose-headers")
+                .unwrap(),
             "Retry-After, retry-after-ms"
         );
 
         // 3. Non-extension / malformed / absent Origin emits ZERO CORS headers.
-        let no_origin = client.get(format!("{api_url}/v1/models")).send().await.unwrap();
+        let no_origin = client
+            .get(format!("{api_url}/v1/models"))
+            .send()
+            .await
+            .unwrap();
         assert_zero_cors_headers(no_origin.headers());
         for rejected_origin in [
             "https://evil.example",
@@ -13526,7 +13575,10 @@ mod tests {
             "chrome-extension://abc:8080",
         ] {
             let opt_resp = client
-                .request(reqwest::Method::OPTIONS, format!("{api_url}/v1/chat/completions"))
+                .request(
+                    reqwest::Method::OPTIONS,
+                    format!("{api_url}/v1/chat/completions"),
+                )
                 .header("Origin", rejected_origin)
                 .send()
                 .await
@@ -13555,11 +13607,18 @@ mod tests {
             let auth_resp = client
                 .request(method.clone(), format!("{api_url}{path}"))
                 .header("Origin", ext_origin)
-                .header("Access-Control-Request-Headers", "authorization, content-type")
+                .header(
+                    "Access-Control-Request-Headers",
+                    "authorization, content-type",
+                )
                 .send()
                 .await
                 .unwrap();
-            assert_ne!(auth_resp.status(), reqwest::StatusCode::NO_CONTENT, "{method} {path}");
+            assert_ne!(
+                auth_resp.status(),
+                reqwest::StatusCode::NO_CONTENT,
+                "{method} {path}"
+            );
             assert_zero_cors_headers(auth_resp.headers());
         }
 
@@ -13570,43 +13629,41 @@ mod tests {
 
     #[tokio::test]
     async fn chat_completions_exposes_reasoning_tokens_in_streaming_and_non_streaming_usage() {
-        let upstream_app = Router::new()
-            .route("/models", get(test_models))
-            .route(
-                "/responses",
-                post(|| async {
-                    let delta = json!({
-                        "type": "response.output_text.delta",
-                        "delta": "42"
-                    });
-                    let output = json!({
-                        "type": "response.output_item.done",
-                        "item": {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": "42"}]
+        let upstream_app = Router::new().route("/models", get(test_models)).route(
+            "/responses",
+            post(|| async {
+                let delta = json!({
+                    "type": "response.output_text.delta",
+                    "delta": "42"
+                });
+                let output = json!({
+                    "type": "response.output_item.done",
+                    "item": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "42"}]
+                    }
+                });
+                let completed = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-reasoning-usage",
+                        "end_turn": true,
+                        "usage": {
+                            "input_tokens": 12,
+                            "output_tokens": 30,
+                            "total_tokens": 42,
+                            "input_tokens_details": {"cached_tokens": 4},
+                            "output_tokens_details": {"reasoning_tokens": 19}
                         }
-                    });
-                    let completed = json!({
-                        "type": "response.completed",
-                        "response": {
-                            "id": "resp-reasoning-usage",
-                            "end_turn": true,
-                            "usage": {
-                                "input_tokens": 12,
-                                "output_tokens": 30,
-                                "total_tokens": 42,
-                                "input_tokens_details": {"cached_tokens": 4},
-                                "output_tokens_details": {"reasoning_tokens": 19}
-                            }
-                        }
-                    });
-                    (
-                        [(CONTENT_TYPE, "text/event-stream")],
-                        format!("data: {delta}\n\ndata: {output}\n\ndata: {completed}\n\n"),
-                    )
-                }),
-            );
+                    }
+                });
+                (
+                    [(CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {delta}\n\ndata: {output}\n\ndata: {completed}\n\n"),
+                )
+            }),
+        );
         let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
         let upstream_handle = tokio::spawn(async move {
@@ -13634,7 +13691,10 @@ mod tests {
         assert_eq!(non_stream_json["usage"]["prompt_tokens"], 12);
         assert_eq!(non_stream_json["usage"]["completion_tokens"], 30);
         assert_eq!(non_stream_json["usage"]["total_tokens"], 42);
-        assert_eq!(non_stream_json["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        assert_eq!(
+            non_stream_json["usage"]["prompt_tokens_details"]["cached_tokens"],
+            4
+        );
         assert_eq!(
             non_stream_json["usage"]["completion_tokens_details"]["reasoning_tokens"],
             19
@@ -13660,7 +13720,10 @@ mod tests {
         assert_eq!(usage_chunk["usage"]["prompt_tokens"], 12);
         assert_eq!(usage_chunk["usage"]["completion_tokens"], 30);
         assert_eq!(usage_chunk["usage"]["total_tokens"], 42);
-        assert_eq!(usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        assert_eq!(
+            usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"],
+            4
+        );
         assert_eq!(
             usage_chunk["usage"]["completion_tokens_details"]["reasoning_tokens"],
             19
@@ -13672,7 +13735,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audio_transcriptions_supports_all_five_formats_url_derivation_and_leaves_models_unchanged() {
+    async fn audio_transcriptions_supports_all_five_formats_url_derivation_and_leaves_models_unchanged(
+    ) {
         struct CapturedCall {
             mime: String,
             ext: String,
@@ -13695,12 +13759,21 @@ mod tests {
                         assert_eq!(headers.get("originator").unwrap(), "codex_cli_rs");
                         assert_eq!(headers.get("accept").unwrap(), "application/json");
                         assert_eq!(headers.get("chatgpt-account-id").unwrap(), "account-id");
-                        assert!(headers.get("authorization").unwrap().to_str().unwrap().starts_with("Bearer "));
+                        assert!(headers
+                            .get("authorization")
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with("Bearer "));
                         let has_session_headers = headers.contains_key("session-id")
                             || headers.contains_key("thread-id")
                             || headers.contains_key("x-client-request-id");
-                        let boundary = transcribe::validate_multipart_content_type(&headers).unwrap();
-                        let parsed = transcribe::parse_transcription_multipart_with_boundary(&boundary, &body).unwrap();
+                        let boundary =
+                            transcribe::validate_multipart_content_type(&headers).unwrap();
+                        let parsed = transcribe::parse_transcription_multipart_with_boundary(
+                            &boundary, &body,
+                        )
+                        .unwrap();
                         assert_eq!(parsed.model, None);
                         let body_str = String::from_utf8_lossy(&body);
                         let expected_filename = format!("filename=\"audio.{}\"", parsed.extension);
@@ -13734,21 +13807,52 @@ mod tests {
 
         // Verify all 5 official formats, canonical forwarding, model allowlist, json & text formats, and CORS.
         let format_cases = [
-            ("sample.wav", Some("audio/x-wav"), "audio/wav", "wav", Some("gpt-4o-transcribe"), None),
-            ("sample.mp3", Some("audio/mp3"), "audio/mpeg", "mp3", Some("gpt-4o-mini-transcribe"), Some("json")),
-            ("sample.m4a", Some("audio/x-m4a"), "audio/mp4", "m4a", Some("whisper-1"), Some("text")),
-            ("sample.webm", Some("video/webm"), "audio/webm", "webm", None, Some("json")),
-            ("sample.ogg", Some("application/ogg"), "audio/ogg", "ogg", None, Some("text")),
+            (
+                "sample.wav",
+                Some("audio/x-wav"),
+                "audio/wav",
+                "wav",
+                Some("gpt-4o-transcribe"),
+                None,
+            ),
+            (
+                "sample.mp3",
+                Some("audio/mp3"),
+                "audio/mpeg",
+                "mp3",
+                Some("gpt-4o-mini-transcribe"),
+                Some("json"),
+            ),
+            (
+                "sample.m4a",
+                Some("audio/x-m4a"),
+                "audio/mp4",
+                "m4a",
+                Some("whisper-1"),
+                Some("text"),
+            ),
+            (
+                "sample.webm",
+                Some("video/webm"),
+                "audio/webm",
+                "webm",
+                None,
+                Some("json"),
+            ),
+            (
+                "sample.ogg",
+                Some("application/ogg"),
+                "audio/ogg",
+                "ogg",
+                None,
+                Some("text"),
+            ),
         ];
         let binary_sample = b"RIFF\x00\x01\xfe\xff\r\naudio-bytes";
         let ext_origin = "chrome-extension://abcdefghijklmnop";
         for (fname, part_ct, expected_mime, expected_ext, model_opt, resp_fmt_opt) in format_cases {
-            let mut parts: Vec<TestMultipartPart<'_>> = vec![(
-                "file",
-                Some(fname),
-                part_ct,
-                binary_sample,
-            )];
+            let mut parts: Vec<TestMultipartPart<'_>> =
+                vec![("file", Some(fname), part_ct, binary_sample)];
             if let Some(m) = model_opt {
                 parts.push(("model", None, None, m.as_bytes()));
             }
@@ -13759,13 +13863,19 @@ mod tests {
             let resp = client
                 .post(format!("{api_url}/v1/audio/transcriptions"))
                 .header("Origin", ext_origin)
-                .header("Content-Type", "multipart/form-data; boundary=codexTestBoundary")
+                .header(
+                    "Content-Type",
+                    "multipart/form-data; boundary=codexTestBoundary",
+                )
                 .body(body)
                 .send()
                 .await
                 .unwrap();
             assert_eq!(resp.status(), reqwest::StatusCode::OK, "{fname}");
-            assert_eq!(resp.headers().get("access-control-allow-origin").unwrap(), ext_origin);
+            assert_eq!(
+                resp.headers().get("access-control-allow-origin").unwrap(),
+                ext_origin
+            );
             if resp_fmt_opt == Some("text") {
                 assert_eq!(
                     resp.headers().get("content-type").unwrap(),
@@ -13773,7 +13883,13 @@ mod tests {
                 );
                 assert_eq!(resp.text().await.unwrap(), "official codex transcript");
             } else {
-                assert!(resp.headers().get("content-type").unwrap().to_str().unwrap().starts_with("application/json"));
+                assert!(resp
+                    .headers()
+                    .get("content-type")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("application/json"));
                 let payload: Value = resp.json().await.unwrap();
                 assert_eq!(payload, json!({"text": "official codex transcript"}));
             }
@@ -13781,11 +13897,18 @@ mod tests {
             assert_eq!(last.mime, expected_mime);
             assert_eq!(last.ext, expected_ext);
             assert_eq!(last.bytes, binary_sample);
-            assert!(!last.has_session_headers, "transcription request must not send session headers");
+            assert!(
+                !last.has_session_headers,
+                "transcription request must not send session headers"
+            );
         }
 
         // Verify GET /v1/models NEVER injects audio transcription models.
-        let models_resp = client.get(format!("{api_url}/v1/models")).send().await.unwrap();
+        let models_resp = client
+            .get(format!("{api_url}/v1/models"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(models_resp.status(), reqwest::StatusCode::OK);
         let models_json: Value = models_resp.json().await.unwrap();
         let ids: Vec<&str> = models_json["data"]
@@ -13800,7 +13923,10 @@ mod tests {
             "whisper-1",
             "gpt-4o-transcribe-diarize",
         ] {
-            assert!(!ids.contains(&forbidden), "GET /v1/models must not inject {forbidden}");
+            assert!(
+                !ids.contains(&forbidden),
+                "GET /v1/models must not inject {forbidden}"
+            );
         }
 
         api_handle.abort();
@@ -13810,13 +13936,11 @@ mod tests {
 
     #[tokio::test]
     async fn audio_transcriptions_rejects_invalid_inputs_and_enforces_route_specific_body_limits() {
-        let upstream_app = Router::new()
-            .route("/models", get(test_models))
-            .route(
-                "/transcribe",
-                post(|_body: Bytes| async { Json(json!({"text": "ok"})) })
-                    .layer(DefaultBodyLimit::max(60 * 1024 * 1024)),
-            );
+        let upstream_app = Router::new().route("/models", get(test_models)).route(
+            "/transcribe",
+            post(|_body: Bytes| async { Json(json!({"text": "ok"})) })
+                .layer(DefaultBodyLimit::max(60 * 1024 * 1024)),
+        );
         let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
         let upstream_handle = tokio::spawn(async move {
@@ -13841,7 +13965,10 @@ mod tests {
             .unwrap();
         assert_eq!(non_mp.status(), reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE);
         let non_mp_err: Value = non_mp.json().await.unwrap();
-        assert_eq!(non_mp_err["error"]["message"], "request Content-Type must be multipart/form-data");
+        assert_eq!(
+            non_mp_err["error"]["message"],
+            "request Content-Type must be multipart/form-data"
+        );
 
         // 400 on empty file, MIME/ext mismatch, unsupported formats (flac/aac), bad model, bad response_format, unsupported fields.
         let invalid_cases: Vec<Vec<TestMultipartPart<'_>>> = vec![
@@ -13849,17 +13976,50 @@ mod tests {
             vec![("file", Some("a.wav"), Some("audio/mpeg"), b"123")],
             vec![("file", Some("a.flac"), Some("audio/flac"), b"123")],
             vec![("file", Some("a.aac"), Some("audio/aac"), b"123")],
-            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("model", None, None, b"gpt-4o-transcribe-diarize")],
-            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("model", None, None, b"unknown-audio-model")],
-            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("response_format", None, None, b"srt")],
-            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("response_format", None, None, b"vtt")],
-            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("response_format", None, None, b"verbose_json")],
-            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("response_format", None, None, b"diarized_json")],
-            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("language", None, None, b"en")],
-            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("prompt", None, None, b"hint")],
-            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("stream", None, None, b"true")],
-            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("temperature", None, None, b"0")],
-            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("timestamp_granularities[]", None, None, b"word")],
+            vec![
+                ("file", Some("a.wav"), Some("audio/wav"), b"123"),
+                ("model", None, None, b"gpt-4o-transcribe-diarize"),
+            ],
+            vec![
+                ("file", Some("a.wav"), Some("audio/wav"), b"123"),
+                ("model", None, None, b"unknown-audio-model"),
+            ],
+            vec![
+                ("file", Some("a.wav"), Some("audio/wav"), b"123"),
+                ("response_format", None, None, b"srt"),
+            ],
+            vec![
+                ("file", Some("a.wav"), Some("audio/wav"), b"123"),
+                ("response_format", None, None, b"vtt"),
+            ],
+            vec![
+                ("file", Some("a.wav"), Some("audio/wav"), b"123"),
+                ("response_format", None, None, b"verbose_json"),
+            ],
+            vec![
+                ("file", Some("a.wav"), Some("audio/wav"), b"123"),
+                ("response_format", None, None, b"diarized_json"),
+            ],
+            vec![
+                ("file", Some("a.wav"), Some("audio/wav"), b"123"),
+                ("language", None, None, b"en"),
+            ],
+            vec![
+                ("file", Some("a.wav"), Some("audio/wav"), b"123"),
+                ("prompt", None, None, b"hint"),
+            ],
+            vec![
+                ("file", Some("a.wav"), Some("audio/wav"), b"123"),
+                ("stream", None, None, b"true"),
+            ],
+            vec![
+                ("file", Some("a.wav"), Some("audio/wav"), b"123"),
+                ("temperature", None, None, b"0"),
+            ],
+            vec![
+                ("file", Some("a.wav"), Some("audio/wav"), b"123"),
+                ("timestamp_granularities[]", None, None, b"word"),
+            ],
         ];
         for (idx, parts) in invalid_cases.iter().enumerate() {
             let body = build_test_multipart("bnd", parts);
@@ -13870,7 +14030,11 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "case {idx}");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "case {idx}"
+            );
             let payload: Value = resp.json().await.unwrap();
             assert_eq!(payload["error"]["type"], "invalid_request_error");
         }
@@ -13905,9 +14069,15 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp_413_file.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            resp_413_file.status(),
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE
+        );
         let err_413_file: Value = resp_413_file.json().await.unwrap();
-        assert_eq!(err_413_file["error"]["message"], "audio file exceeds 50 MiB");
+        assert_eq!(
+            err_413_file["error"]["message"],
+            "audio file exceeds 50 MiB"
+        );
 
         // Outer HTTP body > 50 MiB + 64 KiB -> 413 "request body exceeds 50 MiB".
         let over_outer = vec![b'a'; TRANSCRIPTION_REQUEST_BODY_LIMIT_BYTES + 1];
@@ -13918,9 +14088,15 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp_413_outer.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            resp_413_outer.status(),
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE
+        );
         let err_413_outer: Value = resp_413_outer.json().await.unwrap();
-        assert_eq!(err_413_outer["error"]["message"], "request body exceeds 50 MiB");
+        assert_eq!(
+            err_413_outer["error"]["message"],
+            "request body exceeds 50 MiB"
+        );
 
         // JSON routes remain capped at 50 MiB (50 MiB + 1 KiB rejected with 413).
         let json_over_50 = vec![b' '; REQUEST_BODY_LIMIT_BYTES + 1024];
@@ -13991,7 +14167,9 @@ mod tests {
                                 *state.mode.lock().unwrap() = "ok".to_string();
                                 (StatusCode::UNAUTHORIZED, "expired token").into_response()
                             }
-                            "ok" => Json(json!({"text": "recovered after refresh"})).into_response(),
+                            "ok" => {
+                                Json(json!({"text": "recovered after refresh"})).into_response()
+                            }
                             "rate_limit" => (
                                 StatusCode::TOO_MANY_REQUESTS,
                                 [(reqwest::header::RETRY_AFTER, "9")],
@@ -14000,11 +14178,15 @@ mod tests {
                                 .into_response(),
                             "oversized" => {
                                 let secret_transcript = "S".repeat(65 * 1024);
-                                (StatusCode::OK, format!("{{\"text\":\"{secret_transcript}\"}}"))
+                                (
+                                    StatusCode::OK,
+                                    format!("{{\"text\":\"{secret_transcript}\"}}"),
+                                )
                                     .into_response()
                             }
                             "malformed_json" => {
-                                (StatusCode::OK, "not-valid-json-private-transcript").into_response()
+                                (StatusCode::OK, "not-valid-json-private-transcript")
+                                    .into_response()
                             }
                             "missing_text" => {
                                 (StatusCode::OK, r#"{"unexpected":"private-transcript"}"#)
@@ -14061,17 +14243,35 @@ mod tests {
         // 2. 429 preserves Retry-After header.
         *state.mode.lock().unwrap() = "rate_limit".to_string();
         let rate_limited = send_wav().await.unwrap();
-        assert_eq!(rate_limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            rate_limited.status(),
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        );
         assert_eq!(rate_limited.headers().get("retry-after").unwrap(), "9");
 
         // 3. >64 KiB upstream response and malformed/invalid JSON -> 502 without leaking transcript.
-        for bad_mode in ["oversized", "malformed_json", "missing_text", "non_string_text"] {
+        for bad_mode in [
+            "oversized",
+            "malformed_json",
+            "missing_text",
+            "non_string_text",
+        ] {
             *state.mode.lock().unwrap() = bad_mode.to_string();
             let bad_resp = send_wav().await.unwrap();
-            assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_GATEWAY, "{bad_mode}");
+            assert_eq!(
+                bad_resp.status(),
+                reqwest::StatusCode::BAD_GATEWAY,
+                "{bad_mode}"
+            );
             let err_text = bad_resp.text().await.unwrap();
-            assert!(!err_text.contains("private-transcript"), "{bad_mode}: {err_text}");
-            assert!(!err_text.contains(&"S".repeat(32)), "{bad_mode}: {err_text}");
+            assert!(
+                !err_text.contains("private-transcript"),
+                "{bad_mode}: {err_text}"
+            );
+            assert!(
+                !err_text.contains(&"S".repeat(32)),
+                "{bad_mode}: {err_text}"
+            );
             let err_json: Value = serde_json::from_str(&err_text).unwrap();
             assert_eq!(err_json["error"]["type"], "upstream_protocol_error");
         }
@@ -14083,18 +14283,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn audio_transcriptions_maps_upstream_302_redirect_to_502_bad_gateway() {
-        let upstream_app = Router::new()
-            .route("/models", get(test_models))
-            .route(
-                "/transcribe",
-                post(|| async {
-                    (
-                        StatusCode::FOUND,
-                        [(axum::http::header::LOCATION, "https://login.example/sso")],
-                        "redirecting",
-                    )
-                }),
-            );
+        let upstream_app = Router::new().route("/models", get(test_models)).route(
+            "/transcribe",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "https://login.example/sso")],
+                    "redirecting",
+                )
+            }),
+        );
         let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
         let upstream_handle = tokio::spawn(async move {

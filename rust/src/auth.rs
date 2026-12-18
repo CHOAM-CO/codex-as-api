@@ -1509,7 +1509,6 @@ mod tests {
             );
             std::env::set_var(ENCRYPTION_KEY_ENV, key_hex);
         }
-
     }
 
     #[test]
@@ -1630,7 +1629,10 @@ mod tests {
 
         // Plaintext store + malformed key -> reauthentication_required, disk stays plaintext.
         std::env::set_var(ENCRYPTION_KEY_ENV, malformed_secret);
-        assert_eq!(local_auth_status(path.to_str()), "reauthentication_required");
+        assert_eq!(
+            local_auth_status(path.to_str()),
+            "reauthentication_required"
+        );
         assert_eq!(fs::read(&path).unwrap(), plaintext);
 
         // Plaintext store + valid key -> authenticated, disk STILL stays plaintext (read-only!).
@@ -1650,11 +1652,20 @@ mod tests {
         assert_eq!(local_auth_status(path.to_str()), "authenticated");
 
         std::env::remove_var(ENCRYPTION_KEY_ENV);
-        assert_eq!(local_auth_status(path.to_str()), "reauthentication_required");
+        assert_eq!(
+            local_auth_status(path.to_str()),
+            "reauthentication_required"
+        );
         std::env::set_var(ENCRYPTION_KEY_ENV, &key_b);
-        assert_eq!(local_auth_status(path.to_str()), "reauthentication_required");
+        assert_eq!(
+            local_auth_status(path.to_str()),
+            "reauthentication_required"
+        );
         std::env::set_var(ENCRYPTION_KEY_ENV, malformed_secret);
-        assert_eq!(local_auth_status(path.to_str()), "reauthentication_required");
+        assert_eq!(
+            local_auth_status(path.to_str()),
+            "reauthentication_required"
+        );
         assert_eq!(fs::read(&path).unwrap(), encrypted_disk);
 
         restore_env(REFRESH_URL_OVERRIDE_ENV, prev_refresh);
@@ -1666,7 +1677,8 @@ mod tests {
         let _guard = EncryptionKeyEnvGuard::lock();
         std::env::set_var(ENCRYPTION_KEY_ENV, "33".repeat(32));
 
-        let dir = std::env::temp_dir().join(format!("auth-commit-refresh-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("auth-commit-refresh-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("auth.json");
         let make_jwt = |tag: &str| {
@@ -1709,7 +1721,10 @@ mod tests {
         assert!(!refreshed_raw.contains(&refreshed_jwt));
         let (decrypted_doc, is_enc) = read_auth_document(&path).unwrap();
         assert!(is_enc);
-        assert!(decrypted_doc.get("last_refresh").and_then(Value::as_str).is_some());
+        assert!(decrypted_doc
+            .get("last_refresh")
+            .and_then(Value::as_str)
+            .is_some());
 
         fs::remove_dir_all(dir).unwrap();
     }

@@ -99,10 +99,7 @@ fn parse_multipart_boundary(content_type: &str) -> Result<String, TranscriptionI
 }
 
 fn is_valid_boundary(boundary: &str) -> bool {
-    (1..=70).contains(&boundary.len())
-        && boundary
-            .bytes()
-            .all(|byte| (0x21..=0x7e).contains(&byte))
+    (1..=70).contains(&boundary.len()) && boundary.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
 }
 
 fn is_http_token(value: &str) -> bool {
@@ -159,9 +156,9 @@ fn parse_header_params(mut input: &str) -> Result<Vec<(String, String)>, ()> {
             };
             let value = raw_val.trim_end_matches([' ', '\t']);
             if value.is_empty()
-                || value.bytes().any(|b| {
-                    b <= 0x20 || b == 0x7f || matches!(b, b'"' | b';')
-                })
+                || value
+                    .bytes()
+                    .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'"' | b';'))
             {
                 return Err(());
             }
@@ -382,10 +379,7 @@ fn parse_part_headers(
             )
         })?;
         let value = raw_value.trim_matches([' ', '\t']);
-        if value
-            .bytes()
-            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
-        {
+        if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
             return Err(TranscriptionInputError::InvalidRequest(
                 "multipart/form-data part header contains control characters".to_string(),
             ));
@@ -492,7 +486,11 @@ fn validate_non_file_part(
         )));
     }
     if let Some(raw_ct) = content_type {
-        let base = raw_ct.split(';').next().unwrap_or("").trim_matches([' ', '\t']);
+        let base = raw_ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim_matches([' ', '\t']);
         if !base.eq_ignore_ascii_case("text/plain") {
             return Err(TranscriptionInputError::InvalidRequest(format!(
                 "{field_name} part Content-Type must be text/plain when specified"
@@ -609,11 +607,7 @@ fn find_part_boundary<'a>(
         if body[pos..].starts_with(delimiter) {
             let after = &body[pos + delimiter.len()..];
             if after.starts_with(b"\r\n") {
-                return Ok((
-                    &body[part_start..pos],
-                    pos + delimiter.len() + 2,
-                    true,
-                ));
+                return Ok((&body[part_start..pos], pos + delimiter.len() + 2, true));
             }
             if let Some(tail) = after.strip_prefix(b"--") {
                 if tail.is_empty() || tail == b"\r\n" {
@@ -718,7 +712,11 @@ mod tests {
         let cases = [
             (Some("clip.WAV"), Some("audio/x-wav"), ("audio/wav", "wav")),
             (Some("clip.wav"), Some("audio/wave"), ("audio/wav", "wav")),
-            (Some("clip.wav"), Some("audio/vnd.wave"), ("audio/wav", "wav")),
+            (
+                Some("clip.wav"),
+                Some("audio/vnd.wave"),
+                ("audio/wav", "wav"),
+            ),
             (Some("clip.MP3"), Some("audio/mp3"), ("audio/mpeg", "mp3")),
             (Some("clip.mp3"), None, ("audio/mpeg", "mp3")),
             (Some("clip.m4a"), Some("audio/x-m4a"), ("audio/mp4", "m4a")),
@@ -728,7 +726,11 @@ mod tests {
                 Some("audio/webm; codecs=opus"),
                 ("audio/webm", "webm"),
             ),
-            (Some("clip.webm"), Some("video/webm"), ("audio/webm", "webm")),
+            (
+                Some("clip.webm"),
+                Some("video/webm"),
+                ("audio/webm", "webm"),
+            ),
             (
                 None,
                 Some("application/ogg; codecs=opus"),
@@ -786,10 +788,8 @@ mod tests {
             );
         }
 
-        let empty_file = build_multipart(
-            "bnd",
-            &[("file", Some("clip.wav"), Some("audio/wav"), b"")],
-        );
+        let empty_file =
+            build_multipart("bnd", &[("file", Some("clip.wav"), Some("audio/wav"), b"")]);
         assert_eq!(
             parse_transcription_multipart(&hdrs, &empty_file),
             Err(TranscriptionInputError::InvalidRequest(

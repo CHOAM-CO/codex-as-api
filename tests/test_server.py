@@ -7238,37 +7238,37 @@ def test_model_by_id_endpoint_percent_encoded_slash_and_catalog_errors(
         }
     }
 
-    # Single-segment percent-encoded %2F matches decoded slug, while unencoded /v1/models/a/b and /v1/models/ do not!
-    slash_row = dict(model_catalog_document["models"][0], slug="org/custom-model", display_name="org/custom-model")
+    # Single-segment percent-encoded slug matches decoded slug, while /v1/models/a/b and /v1/models/ do not!
+    colon_row = dict(model_catalog_document["models"][0], slug="custom:model", display_name="custom:model")
     now = time.time()
-    slash_snapshot = parse_model_catalog(
-        {"models": [slash_row]},
+    colon_snapshot = parse_model_catalog(
+        {"models": [colon_row]},
         key=("account", "https://example.test/codex", "0.164.0"),
-        etag='"slash"',
+        etag='"colon"',
         fetched_at=now,
         expires_at=now + 300,
     )
     catalog_calls = 0
 
-    class SlashCatalogProvider:
+    class CustomCatalogProvider:
         def get_model_catalog(self):
             nonlocal catalog_calls
             catalog_calls += 1
-            return slash_snapshot
+            return colon_snapshot
 
-    monkeypatch.setattr(server_mod, "_provider", SlashCatalogProvider())
+    monkeypatch.setattr(server_mod, "_provider", CustomCatalogProvider())
     tc = TestClient(server_mod.app, raise_server_exceptions=False)
-    enc_hit = tc.get("/v1/models/org%2Fcustom-model")
+    enc_hit = tc.get("/v1/models/custom%3Amodel")
     assert enc_hit.status_code == 200
-    assert enc_hit.json()["id"] == "org/custom-model"
+    assert enc_hit.json()["id"] == "custom:model"
     assert catalog_calls == 1
 
-    enc_miss = tc.get("/v1/models/org%2Fother")
+    enc_miss = tc.get("/v1/models/custom%3Aother")
     assert enc_miss.status_code == 404
-    assert enc_miss.json()["error"]["message"] == "The model `org/other` does not exist"
+    assert enc_miss.json()["error"]["message"] == "The model `custom:other` does not exist"
     assert catalog_calls == 2
 
-    for unrouted in ("/v1/models/org/custom-model", "/v1/models/"):
+    for unrouted in ("/v1/models/a/b", "/v1/models/"):
         unrouted_resp = tc.get(unrouted)
         assert unrouted_resp.status_code == 404
         assert "error" not in unrouted_resp.json()

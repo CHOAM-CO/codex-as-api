@@ -208,10 +208,9 @@ def _extract_extension(filename: str | None) -> tuple[str, str | None]:
     base = filename.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
     if "." not in base:
         return "none", None
-    stem, ext = base.rsplit(".", 1)
-    if not stem:
+    lowered = base.rsplit(".", 1)[1].lower()
+    if not lowered:
         return "none", None
-    lowered = ext.lower()
     if lowered in CANONICAL_MIME_BY_EXTENSION:
         return "supported", lowered
     return "unsupported", None
@@ -220,17 +219,13 @@ def _extract_extension(filename: str | None) -> tuple[str, str | None]:
 def _extract_mime(content_type: str | None) -> tuple[str, str | None]:
     if content_type is None:
         return "fallback", None
-    media_type, has_semi, params_raw = content_type.partition(";")
+    media_type, _, _ = content_type.partition(";")
     base_mime = media_type.strip(" \t").lower()
     if not base_mime or "/" not in base_mime:
         raise ChatGPTOAuthInvalidRequestError(UNSUPPORTED_AUDIO_FORMAT_MESSAGE)
     type_part, subtype_part = base_mime.split("/", 1)
     if _HTTP_TOKEN_RE.fullmatch(type_part) is None or _HTTP_TOKEN_RE.fullmatch(subtype_part) is None:
         raise ChatGPTOAuthInvalidRequestError(UNSUPPORTED_AUDIO_FORMAT_MESSAGE)
-    if has_semi:
-        if params_raw.strip(" \t") == "":
-            raise ChatGPTOAuthInvalidRequestError(UNSUPPORTED_AUDIO_FORMAT_MESSAGE)
-        _parse_header_parameters(params_raw)
     if base_mime == "application/octet-stream":
         return "fallback", None
     mapped = EXTENSION_BY_MIME.get(base_mime)
@@ -259,13 +254,9 @@ def _decode_text_field(field_name: str, filename: str | None, content_type: str 
     if filename is not None:
         raise ChatGPTOAuthInvalidRequestError(f"{field_name} must not be a file upload")
     if content_type is not None:
-        media_type, has_semi, params_raw = content_type.partition(";")
+        media_type, _, _ = content_type.partition(";")
         if media_type.strip(" \t").lower() != "text/plain":
             raise ChatGPTOAuthInvalidRequestError(f"{field_name} must be a plain text form field")
-        if has_semi:
-            if params_raw.strip(" \t") == "":
-                raise ChatGPTOAuthInvalidRequestError(f"{field_name} has invalid Content-Type")
-            _parse_header_parameters(params_raw)
     if len(raw) > 1024:
         raise ChatGPTOAuthInvalidRequestError(f"{field_name} value is invalid")
     try:

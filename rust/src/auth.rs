@@ -281,60 +281,77 @@ pub fn redact_text(text: &str, values: &[&str]) -> String {
 
 pub fn load_token_data(auth_json_path: Option<&str>) -> Result<ChatGPTTokenData, AuthError> {
     let path = resolve_auth_path(auth_json_path)?;
-    let (data, encrypted) = read_auth_document(&path)?;
+    let raw = read_raw_auth_file(&path)?;
+    let configured_key = encryption_key_from_env()?;
+    let (data, encrypted) = parse_auth_document_with_key(&raw, configured_key)?;
     let token = token_data_from_document(&data, path.clone())?;
-    if !encrypted && encryption_key_from_env()?.is_some() {
+    if !encrypted && configured_key.is_some() {
         let lock = refresh_lock(&path)?;
         let _guard = lock
             .lock()
             .map_err(|_| AuthError::Internal("OAuth store lock is poisoned".to_string()))?;
-        return load_token_data_locked(&path);
+        return load_token_data_locked(&path, configured_key);
     }
     Ok(token)
 }
 
-fn load_token_data_locked(path: &Path) -> Result<ChatGPTTokenData, AuthError> {
-    let (latest_data, now_encrypted) = read_auth_document(path)?;
+fn load_token_data_locked(
+    path: &Path,
+    configured_key: Option<[u8; 32]>,
+) -> Result<ChatGPTTokenData, AuthError> {
+    let (latest_data, now_encrypted) = read_auth_document_with_key(path, configured_key)?;
     let latest_token = token_data_from_document(&latest_data, path.to_path_buf())?;
-    if !now_encrypted && encryption_key_from_env()?.is_some() {
-        write_auth_json(path, &latest_data)?;
+    if !now_encrypted && configured_key.is_some() {
+        write_auth_json_with_key(path, &latest_data, configured_key)?;
     }
     Ok(latest_token)
 }
 
-fn read_auth_document(path: &Path) -> Result<(Value, bool), AuthError> {
-    let raw = fs::read_to_string(path).map_err(|e| {
+fn read_raw_auth_file(path: &Path) -> Result<String, AuthError> {
+    fs::read_to_string(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AuthError::Missing("ChatGPT OAuth auth file not found".to_string())
         } else {
             AuthError::Missing("ChatGPT OAuth auth file is unavailable".to_string())
         }
-    })?;
-    parse_auth_document(&raw)
+    })
+}
+
+#[cfg(test)]
+fn read_auth_document(path: &Path) -> Result<(Value, bool), AuthError> {
+    let raw = read_raw_auth_file(path)?;
+    let configured_key = encryption_key_from_env()?;
+    parse_auth_document_with_key(&raw, configured_key)
+}
+
+fn read_auth_document_with_key(
+    path: &Path,
+    configured_key: Option<[u8; 32]>,
+) -> Result<(Value, bool), AuthError> {
+    let raw = read_raw_auth_file(path)?;
+    parse_auth_document_with_key(&raw, configured_key)
 }
 
 fn parse_auth_document(raw: &str) -> Result<(Value, bool), AuthError> {
     let configured_key = encryption_key_from_env()?;
+    parse_auth_document_with_key(raw, configured_key)
+}
+
+fn parse_auth_document_with_key(
+    raw: &str,
+    configured_key: Option<[u8; 32]>,
+) -> Result<(Value, bool), AuthError> {
     let parsed = strict_json::parse_str(raw)
         .map_err(|_| AuthError::OAuth("ChatGPT OAuth auth file is invalid JSON".to_string()))?;
-    let encrypted = parsed
+    if let Some(object) = parsed
         .as_object()
-        .is_some_and(|object| object.contains_key("format"));
-    if encrypted {
-        if parsed
-            .as_object()
-            .and_then(|object| object.get("format"))
-            .and_then(Value::as_str)
-            != Some(AUTH_ENCRYPTION_FORMAT)
-        {
-            return Err(AuthError::OAuth(
-                "encrypted auth file has an unsupported format".to_string(),
-            ));
-        }
+        .filter(|object| object.contains_key("format"))
+    {
+        let envelope = parse_encrypted_envelope(object)?;
         let key = configured_key.ok_or_else(|| {
             AuthError::OAuth(format!("encrypted auth file requires {ENCRYPTION_KEY_ENV}"))
         })?;
-        let data = decrypt_auth_document(&key, &parsed)?;
+        let data = decrypt_auth_document(&key, &envelope)?;
         Ok((data, true))
     } else {
         Ok((parsed, false))
@@ -428,10 +445,14 @@ fn encrypt_auth_document(key: &[u8; 32], data: &Value) -> Result<Value, AuthErro
     }))
 }
 
-fn decrypt_auth_document(key: &[u8; 32], envelope: &Value) -> Result<Value, AuthError> {
-    let object = envelope
-        .as_object()
-        .ok_or_else(|| AuthError::OAuth("encrypted auth file must be an object".to_string()))?;
+struct EncryptedAuthEnvelope<'a> {
+    nonce_text: &'a str,
+    ciphertext_text: &'a str,
+}
+
+fn parse_encrypted_envelope(
+    object: &serde_json::Map<String, Value>,
+) -> Result<EncryptedAuthEnvelope<'_>, AuthError> {
     if object.get("format").and_then(Value::as_str) != Some(AUTH_ENCRYPTION_FORMAT)
         || object.get("alg").and_then(Value::as_str) != Some(AUTH_ENCRYPTION_ALG)
     {
@@ -452,9 +473,19 @@ fn decrypt_auth_document(key: &[u8; 32], envelope: &Value) -> Result<Value, Auth
             "encrypted auth file contains unexpected fields".to_string(),
         ));
     }
+    Ok(EncryptedAuthEnvelope {
+        nonce_text,
+        ciphertext_text,
+    })
+}
+
+fn decrypt_auth_document(
+    key: &[u8; 32],
+    envelope: &EncryptedAuthEnvelope<'_>,
+) -> Result<Value, AuthError> {
     let nonce_bytes = STANDARD_NO_PAD
-        .decode(nonce_text)
-        .or_else(|_| STANDARD.decode(nonce_text))
+        .decode(envelope.nonce_text)
+        .or_else(|_| STANDARD.decode(envelope.nonce_text))
         .map_err(|_| AuthError::OAuth("encrypted auth file nonce is invalid".to_string()))?;
     if nonce_bytes.len() != 12 {
         return Err(AuthError::OAuth(
@@ -462,8 +493,8 @@ fn decrypt_auth_document(key: &[u8; 32], envelope: &Value) -> Result<Value, Auth
         ));
     }
     let ciphertext = STANDARD_NO_PAD
-        .decode(ciphertext_text)
-        .or_else(|_| STANDARD.decode(ciphertext_text))
+        .decode(envelope.ciphertext_text)
+        .or_else(|_| STANDARD.decode(envelope.ciphertext_text))
         .map_err(|_| AuthError::OAuth("encrypted auth file ciphertext is invalid".to_string()))?;
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|_| AuthError::OAuth("failed to initialize auth decryption".to_string()))?;
@@ -794,8 +825,24 @@ fn refresh_lock(path: &Path) -> Result<std::sync::Arc<Mutex<()>>, AuthError> {
         .clone())
 }
 
+#[cfg(test)]
 fn write_auth_json(path: &Path, data: &Value) -> Result<(), AuthError> {
-    write_auth_json_guarded(path, data, || Ok(()))
+    write_auth_json_with_key(path, data, encryption_key_from_env()?)
+}
+
+fn write_auth_json_with_key(
+    path: &Path,
+    data: &Value,
+    configured_key: Option<[u8; 32]>,
+) -> Result<(), AuthError> {
+    write_auth_json_with_sync_and_key(
+        path,
+        data,
+        configured_key,
+        || Ok(()),
+        |file| file.sync_all(),
+        sync_auth_directory,
+    )
 }
 
 fn write_auth_json_guarded(
@@ -819,6 +866,25 @@ fn write_auth_json_with_sync(
     sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
     sync_directory: impl FnOnce(&Path) -> Result<(), AuthError>,
 ) -> Result<(), AuthError> {
+    let configured_key = encryption_key_from_env()?;
+    write_auth_json_with_sync_and_key(
+        path,
+        data,
+        configured_key,
+        before_replace,
+        sync_file,
+        sync_directory,
+    )
+}
+
+fn write_auth_json_with_sync_and_key(
+    path: &Path,
+    data: &Value,
+    configured_key: Option<[u8; 32]>,
+    before_replace: impl FnOnce() -> Result<(), AuthError>,
+    sync_file: impl FnOnce(&fs::File) -> std::io::Result<()>,
+    sync_directory: impl FnOnce(&Path) -> Result<(), AuthError>,
+) -> Result<(), AuthError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
@@ -837,7 +903,7 @@ fn write_auth_json_with_sync(
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    let document = match encryption_key_from_env()? {
+    let document = match configured_key {
         Some(key) => encrypt_auth_document(&key, data)?,
         None => data.clone(),
     };
@@ -1078,7 +1144,8 @@ fn refresh_from_observed(
         .lock()
         .map_err(|_| AuthError::Refresh("OAuth refresh lock is poisoned".to_string()))?;
 
-    let latest = load_token_data_locked(&current.auth_path)?;
+    let configured_key = encryption_key_from_env()?;
+    let latest = load_token_data_locked(&current.auth_path, configured_key)?;
     fail_if_account_changed(&current, &latest)?;
     if current.login_generation != latest.login_generation
         || access_token_changed(&current, &latest)
@@ -1201,13 +1268,25 @@ fn refresh_from_observed(
             )));
         }
     }
-    persist_refresh_payload(&current, &payload, access_token)
+    persist_refresh_payload_with_key(&current, &payload, access_token, configured_key)
 }
 
+#[cfg(test)]
 fn persist_refresh_payload(
     current: &ChatGPTTokenData,
     payload: &Value,
     access_token: &str,
+) -> Result<ChatGPTTokenData, AuthError> {
+    let configured_key = encryption_key_from_env()
+        .map_err(|_| AuthError::Internal("failed to parse auth file".to_string()))?;
+    persist_refresh_payload_with_key(current, payload, access_token, configured_key)
+}
+
+fn persist_refresh_payload_with_key(
+    current: &ChatGPTTokenData,
+    payload: &Value,
+    access_token: &str,
+    configured_key: Option<[u8; 32]>,
 ) -> Result<ChatGPTTokenData, AuthError> {
     if !is_ascii_visible_token(access_token) {
         return Err(AuthError::Refresh(
@@ -1216,9 +1295,8 @@ fn persist_refresh_payload(
     }
     validate_refreshed_token_accounts(payload, &current.account_id)?;
 
-    let (mut data, _) = read_auth_document(&current.auth_path)
+    let (mut data, _) = read_auth_document_with_key(&current.auth_path, configured_key)
         .map_err(|_| AuthError::Internal("failed to parse auth file".to_string()))?;
-
     let exact = token_data_from_document(&data, current.auth_path.clone()).map_err(|_| {
         AuthError::Internal("ChatGPT OAuth auth file changed to an invalid schema".to_string())
     })?;
@@ -1247,9 +1325,9 @@ fn persist_refresh_payload(
         obj.insert("last_refresh".to_string(), Value::String(now));
     }
 
-    write_auth_json(&current.auth_path, &data)
+    write_auth_json_with_key(&current.auth_path, &data, configured_key)
         .map_err(|error| AuthError::Internal(error.to_string()))?;
-    load_token_data_locked(&current.auth_path)
+    load_token_data_locked(&current.auth_path, configured_key)
         .map_err(|error| AuthError::Internal(error.to_string()))
 }
 
@@ -1320,9 +1398,11 @@ mod tests {
         let serialized = first.to_string();
         assert!(!serialized.contains("refresh-secret"));
         assert!(!serialized.contains("access-secret"));
-        assert_eq!(decrypt_auth_document(&key, &first).unwrap(), data);
-        assert_eq!(decrypt_auth_document(&key, &second).unwrap(), data);
-        assert!(decrypt_auth_document(&[8u8; 32], &first).is_err());
+        let first_envelope = parse_encrypted_envelope(first.as_object().unwrap()).unwrap();
+        let second_envelope = parse_encrypted_envelope(second.as_object().unwrap()).unwrap();
+        assert_eq!(decrypt_auth_document(&key, &first_envelope).unwrap(), data);
+        assert_eq!(decrypt_auth_document(&key, &second_envelope).unwrap(), data);
+        assert!(decrypt_auth_document(&[8u8; 32], &first_envelope).is_err());
     }
     struct EncryptionKeyEnvGuard {
         prev_key: Option<std::ffi::OsString>,
@@ -1377,7 +1457,11 @@ mod tests {
                 "refresh_token": "rt-1"
             }
         });
-        assert_eq!(decrypt_auth_document(&key, &vector).unwrap(), expected_plaintext);
+        let vector_envelope = parse_encrypted_envelope(vector.as_object().unwrap()).unwrap();
+        assert_eq!(
+            decrypt_auth_document(&key, &vector_envelope).unwrap(),
+            expected_plaintext
+        );
 
         std::env::set_var(ENCRYPTION_KEY_ENV, key_hex);
         let (parsed_doc, was_encrypted) = parse_auth_document(&vector.to_string()).unwrap();

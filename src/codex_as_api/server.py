@@ -7,9 +7,8 @@ import json
 import os
 import re
 import time
-import urllib.parse
 import uuid
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
@@ -17,11 +16,9 @@ from typing import Any, cast
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
-from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
-from starlette.routing import Match
 
 from .anthropic_adapter import (
     anthropic_parallel_tool_calls,
@@ -1803,7 +1800,7 @@ def _reject_unmapped_openai_controls(request: ChatCompletionRequest) -> None:
         ("max_tokens", request.max_tokens),
         ("max_completion_tokens", request.max_completion_tokens),
     ):
-        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+        if limit is not None and limit <= 0:
             raise ChatGPTOAuthInvalidRequestError(f"{name} must be a positive integer when provided")
     controls = {
         "audio": request.audio,
@@ -2136,38 +2133,6 @@ async def health() -> JSONResponse:
     )
 
 
-class _SingleRawSegmentRoute(APIRoute):
-    def matches(self, scope: MutableMapping[str, Any]) -> tuple[Match, MutableMapping[str, Any]]:
-        if scope["type"] == "http":
-            raw_path = scope.get("raw_path")
-            if isinstance(raw_path, (bytes, bytearray)):
-                raw_bytes = bytes(raw_path)
-            elif isinstance(raw_path, str):
-                raw_bytes = raw_path.encode("utf-8")
-            else:
-                raw_bytes = None
-            if raw_bytes is not None:
-                prefix = b"/v1/models/"
-                if not raw_bytes.startswith(prefix):
-                    return Match.NONE, {}
-                segment = raw_bytes[len(prefix) :]
-                if not segment or b"/" in segment:
-                    return Match.NONE, {}
-                try:
-                    decoded = urllib.parse.unquote_to_bytes(segment).decode("utf-8", errors="strict")
-                except UnicodeDecodeError:
-                    return Match.NONE, {}
-                if not decoded:
-                    return Match.NONE, {}
-                child_scope = dict(scope, path="/v1/models/_segment_")
-                match, child = super().matches(child_scope)
-                if match != Match.NONE:
-                    child = dict(child)
-                    child["path_params"] = {"model_id": decoded}
-                return match, child
-        return super().matches(scope)
-
-
 def _openai_model_object(model: ModelCapability, *, created: int) -> dict[str, Any]:
     supported_efforts = [level.effort for level in model.supported_reasoning_levels]
     return {
@@ -2230,6 +2195,7 @@ async def list_models() -> JSONResponse:
     )
 
 
+@app.get("/v1/models/{model_id}")
 async def get_model(model_id: str) -> JSONResponse:
     snapshot = await run_in_threadpool(_get_provider().get_model_catalog)
     created = int(snapshot.fetched_at)
@@ -2248,10 +2214,6 @@ async def get_model(model_id: str) -> JSONResponse:
         },
     )
 
-
-app.router.routes.append(
-    _SingleRawSegmentRoute("/v1/models/{model_id}", get_model, methods=["GET"], response_model=None)
-)
 
 @app.post("/v1/chat/completions", response_model=None)
 async def chat_completions(request: ChatCompletionRequest, http_request: Request) -> JSONResponse | StreamingResponse:

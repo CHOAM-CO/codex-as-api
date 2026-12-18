@@ -26,7 +26,6 @@ export const UNSUPPORTED_AUDIO_FORMAT_MESSAGE =
 
 const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const VISIBLE_BOUNDARY_RE = /^[\x21-\x7E]{1,70}$/;
-const MAX_PART_HEADER_BYTES = 16 * 1024;
 
 const CRLF = Buffer.from("\r\n", "ascii");
 const DOUBLE_CRLF = Buffer.from("\r\n\r\n", "ascii");
@@ -83,11 +82,8 @@ export function isMultipartFormDataContentType(contentType: string | undefined):
   return mediaType === "multipart/form-data";
 }
 
-function parseHeaderParameters(
-  rawParams: string,
-  opts: { allowBackslashEscapesInBoundary: boolean },
-): Array<{ name: string; value: string; quoted: boolean }> {
-  const params: Array<{ name: string; value: string; quoted: boolean }> = [];
+function parseHeaderParameters(rawParams: string): Array<{ name: string; value: string }> {
+  const params: Array<{ name: string; value: string }> = [];
   let i = 0;
   const n = rawParams.length;
 
@@ -111,11 +107,8 @@ function parseHeaderParameters(
     }
 
     let value = "";
-    let quoted = false;
     if (rawParams[i] === '"') {
-      quoted = true;
       i++;
-      const allowEscapes = name !== "boundary" || opts.allowBackslashEscapesInBoundary;
       let closed = false;
       while (i < n) {
         const ch = rawParams[i]!;
@@ -126,7 +119,7 @@ function parseHeaderParameters(
           break;
         }
         if (ch === "\\") {
-          if (!allowEscapes || i + 1 >= n) {
+          if (i + 1 >= n) {
             throw new ChatGPTOAuthInvalidRequestError(`invalid quoted value in multipart parameter ${name}`);
           }
           const escaped = rawParams[i + 1]!;
@@ -182,7 +175,7 @@ function parseHeaderParameters(
       }
     }
 
-    params.push({ name, value, quoted });
+    params.push({ name, value });
   }
 
   return params;
@@ -205,7 +198,7 @@ export function parseMultipartBoundary(contentType: string | undefined): string 
     throw new ChatGPTOAuthInvalidRequestError("multipart/form-data Content-Type is missing boundary parameter");
   }
 
-  const params = parseHeaderParameters(rest, { allowBackslashEscapesInBoundary: false });
+  const params = parseHeaderParameters(rest);
   let boundary: string | undefined;
   for (const param of params) {
     if (param.name === "boundary") {
@@ -243,25 +236,24 @@ function parseContentDisposition(headerValue: string): { name: string; filename?
     throw new ChatGPTOAuthInvalidRequestError("multipart part Content-Disposition is missing name parameter");
   }
 
-  const params = parseHeaderParameters(rest, { allowBackslashEscapesInBoundary: true });
-  const seen = new Set<string>();
+  const params = parseHeaderParameters(rest);
   let name: string | undefined;
   let filename: string | undefined;
 
   for (const param of params) {
-    if (seen.has(param.name)) {
-      throw new ChatGPTOAuthInvalidRequestError(`duplicate Content-Disposition parameter: ${param.name}`);
-    }
-    seen.add(param.name);
     if (param.name === "name") {
+      if (name !== undefined) {
+        throw new ChatGPTOAuthInvalidRequestError("duplicate Content-Disposition parameter: name");
+      }
       if (param.value.length === 0) {
         throw new ChatGPTOAuthInvalidRequestError("multipart part name must not be empty");
       }
       name = param.value;
     } else if (param.name === "filename") {
+      if (filename !== undefined) {
+        throw new ChatGPTOAuthInvalidRequestError("duplicate Content-Disposition parameter: filename");
+      }
       filename = param.value;
-    } else if (param.name === "filename*") {
-      throw new ChatGPTOAuthInvalidRequestError("RFC 5987 filename* is not supported in multipart/form-data");
     }
   }
 
@@ -273,7 +265,7 @@ function parseContentDisposition(headerValue: string): { name: string; filename?
 }
 
 function parsePartHeaders(headerBytes: Buffer): ParsedPartHeaders {
-  if (headerBytes.length === 0 || headerBytes.length > MAX_PART_HEADER_BYTES) {
+  if (headerBytes.length === 0) {
     throw new ChatGPTOAuthInvalidRequestError("invalid multipart part headers");
   }
   let headerText: string;
@@ -284,7 +276,6 @@ function parsePartHeaders(headerBytes: Buffer): ParsedPartHeaders {
   }
 
   const lines = headerText.split("\r\n");
-  const seenHeaders = new Set<string>();
   let disposition: { name: string; filename?: string } | undefined;
   let contentType: string | undefined;
 
@@ -307,20 +298,24 @@ function parsePartHeaders(headerBytes: Buffer): ParsedPartHeaders {
       throw new ChatGPTOAuthInvalidRequestError("invalid multipart part header name");
     }
     const headerName = rawName.toLowerCase();
-    if (seenHeaders.has(headerName)) {
-      throw new ChatGPTOAuthInvalidRequestError(`duplicate multipart part header: ${headerName}`);
-    }
-    seenHeaders.add(headerName);
-
     const headerValue = line.slice(colonIdx + 1).trim();
     if (headerName === "content-disposition") {
+      if (disposition !== undefined) {
+        throw new ChatGPTOAuthInvalidRequestError("duplicate multipart part header: content-disposition");
+      }
       disposition = parseContentDisposition(headerValue);
     } else if (headerName === "content-type") {
+      if (contentType !== undefined) {
+        throw new ChatGPTOAuthInvalidRequestError("duplicate multipart part header: content-type");
+      }
       if (headerValue.length === 0) {
         throw new ChatGPTOAuthInvalidRequestError("multipart part Content-Type must not be empty");
       }
       contentType = headerValue;
-    } else if (headerName === "content-transfer-encoding") {
+    } else if (
+      headerName === "content-transfer-encoding"
+      && !["binary", "8bit", "7bit"].includes(headerValue.toLowerCase())
+    ) {
       throw new ChatGPTOAuthInvalidRequestError("Content-Transfer-Encoding is not supported in multipart/form-data");
     }
   }
@@ -337,10 +332,9 @@ function parsePartHeaders(headerBytes: Buffer): ParsedPartHeaders {
 }
 
 function extractFilenameExtension(filename: string | undefined): string | null {
-  if (filename === undefined) return null;
-  const trimmed = filename.trim();
-  const slashIdx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-  const basename = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
+  if (filename === undefined || filename.length === 0) return null;
+  const slashIdx = Math.max(filename.lastIndexOf("/"), filename.lastIndexOf("\\"));
+  const basename = slashIdx >= 0 ? filename.slice(slashIdx + 1) : filename;
   const dotIdx = basename.lastIndexOf(".");
   if (dotIdx < 0) return null;
   return basename.slice(dotIdx + 1).toLowerCase();
@@ -356,13 +350,6 @@ export function resolveAudioFormat(
     mime = (semiIdx === -1 ? rawContentType : rawContentType.slice(0, semiIdx)).trim().toLowerCase();
     if (mime.length === 0 || !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mime)) {
       throw new ChatGPTOAuthInvalidRequestError(UNSUPPORTED_AUDIO_FORMAT_MESSAGE);
-    }
-    if (semiIdx !== -1) {
-      const rest = rawContentType.slice(semiIdx + 1);
-      if (rest.trim().length === 0) {
-        throw new ChatGPTOAuthInvalidRequestError("malformed part Content-Type parameter");
-      }
-      parseHeaderParameters(rest, { allowBackslashEscapesInBoundary: true });
     }
   }
 
@@ -392,6 +379,20 @@ export function resolveAudioFormat(
     throw new ChatGPTOAuthInvalidRequestError(UNSUPPORTED_AUDIO_FORMAT_MESSAGE);
   }
   return resolved;
+}
+
+function validateTextFieldHeaders(fieldName: string, headers: ParsedPartHeaders): void {
+  if (headers.filename !== undefined) {
+    throw new ChatGPTOAuthInvalidRequestError(`${fieldName} must not be a file upload`);
+  }
+  if (headers.contentType !== undefined) {
+    const baseMediaType = headers.contentType.split(";", 1)[0]!.trim().toLowerCase();
+    if (baseMediaType !== "text/plain") {
+      throw new ChatGPTOAuthInvalidRequestError(
+        `${fieldName} part Content-Type must be text/plain when specified`,
+      );
+    }
+  }
 }
 
 export function parseTranscriptionMultipart(
@@ -479,9 +480,7 @@ export function parseTranscriptionMultipart(
         ...(headers.contentType === undefined ? {} : { contentType: headers.contentType }),
       };
     } else if (headers.name === "model") {
-      if (headers.filename !== undefined) {
-        throw new ChatGPTOAuthInvalidRequestError("model must not be a file upload");
-      }
+      validateTextFieldHeaders("model", headers);
       let modelValue: string;
       try {
         modelValue = decodeUtf8Strict(partBody);
@@ -500,9 +499,7 @@ export function parseTranscriptionMultipart(
       }
       model = modelValue;
     } else if (headers.name === "response_format") {
-      if (headers.filename !== undefined) {
-        throw new ChatGPTOAuthInvalidRequestError("response_format must not be a file upload");
-      }
+      validateTextFieldHeaders("response_format", headers);
       let formatValue: string;
       try {
         formatValue = decodeUtf8Strict(partBody);

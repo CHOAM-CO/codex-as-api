@@ -4785,8 +4785,10 @@ export function resolveTranscribeUrl(baseUrl: string): string {
     (
       base === "https://chatgpt.com"
       || base.startsWith("https://chatgpt.com/")
+      || base.startsWith("https://chatgpt.com:")
       || base === "https://chat.openai.com"
       || base.startsWith("https://chat.openai.com/")
+      || base.startsWith("https://chat.openai.com:")
     )
     && !base.includes("/backend-api")
   ) {

@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -97,6 +97,22 @@ describe("resolveTranscribeUrl", () => {
       "https://chat.openai.com/backend-api/transcribe",
     );
     assert.equal(
+      resolveTranscribeUrl("https://chatgpt.com:8443"),
+      "https://chatgpt.com:8443/backend-api/transcribe",
+    );
+    assert.equal(
+      resolveTranscribeUrl("https://chatgpt.com:8443/"),
+      "https://chatgpt.com:8443/backend-api/transcribe",
+    );
+    assert.equal(
+      resolveTranscribeUrl("https://chat.openai.com:8443"),
+      "https://chat.openai.com:8443/backend-api/transcribe",
+    );
+    assert.equal(
+      resolveTranscribeUrl("https://chat.openai.com:8443/backend-api/codex"),
+      "https://chat.openai.com:8443/backend-api/transcribe",
+    );
+    assert.equal(
       resolveTranscribeUrl("https://chatgpt.com/backend-api"),
       "https://chatgpt.com/backend-api/transcribe",
     );
@@ -186,6 +202,14 @@ describe("RFC 7578 multipart parser and audio format validation", () => {
       extension: "webm",
       canonicalMime: "audio/webm",
     });
+    assert.deepEqual(resolveAudioFormat("blob", "audio/webm; codecs=vp8, opus"), {
+      extension: "webm",
+      canonicalMime: "audio/webm",
+    });
+    assert.deepEqual(resolveAudioFormat("blob", "audio/ogg; codecs=opus;"), {
+      extension: "ogg",
+      canonicalMime: "audio/ogg",
+    });
 
     for (const [filename, mime] of [
       ["clip.flac", "audio/flac"],
@@ -196,6 +220,8 @@ describe("RFC 7578 multipart parser and audio format validation", () => {
       ["blob", "application/octet-stream"],
       [undefined, undefined],
       ["exploit.toString", undefined],
+      ["clip.wav ", "audio/wav"],
+      ["clip.wav ", undefined],
     ] as const) {
       assert.throws(
         () => resolveAudioFormat(filename, mime),
@@ -317,16 +343,96 @@ describe("RFC 7578 multipart parser and audio format validation", () => {
     ]);
     assert.throws(() => parseTranscriptionMultipart(fileModel.body, fileModel.contentType), ChatGPTOAuthInvalidRequestError);
 
-    const transferEncoded = buildMultipart(boundary, [
+    for (const badTransferEncoding of ["base64", "quoted-printable"]) {
+      const transferEncoded = buildMultipart(boundary, [
+        {
+          name: "file",
+          filename: "a.wav",
+          contentType: "audio/wav",
+          extraHeaders: [`Content-Transfer-Encoding: ${badTransferEncoding}`],
+          body: "MTIz",
+        },
+      ]);
+      assert.throws(() => parseTranscriptionMultipart(transferEncoded.body, transferEncoded.contentType), ChatGPTOAuthInvalidRequestError);
+    }
+
+    // Identity Content-Transfer-Encoding (binary, 8bit, 7bit), RFC 5987 filename*, repeated custom X-* headers,
+    // extra disposition params, media-type params ("codecs=vp8, opus", trailing ";"), and text/plain on text fields succeed
+    for (const identityEncoding of ["binary", "8bit", "7bit", "BINARY", "8Bit", "7BIT"]) {
+      const okIdentity = buildMultipart(boundary, [
+        {
+          rawDisposition: `Content-Disposition: form-data; name="file"; filename="clip.webm"; filename*=UTF-8''clip.webm; extra="1"; extra="2"`,
+          contentType: "audio/webm; codecs=vp8, opus",
+          extraHeaders: [
+            `Content-Transfer-Encoding: ${identityEncoding}`,
+            "X-Custom-Trace: first",
+            "X-Custom-Trace: second",
+          ],
+          body: binaryAudio,
+        },
+        { name: "model", contentType: "text/plain; charset=utf-8;", body: "whisper-1" },
+        { name: "response_format", contentType: "TEXT/PLAIN; charset=utf-8", body: "json" },
+      ]);
+      const parsedIdentity = parseTranscriptionMultipart(okIdentity.body, okIdentity.contentType);
+      assert.deepEqual(parsedIdentity.audioBytes, binaryAudio);
+      assert.equal(parsedIdentity.canonicalMime, "audio/webm");
+      assert.equal(parsedIdentity.extension, "webm");
+      assert.equal(parsedIdentity.model, "whisper-1");
+      assert.equal(parsedIdentity.responseFormat, "json");
+    }
+
+    // Duplicate Content-Disposition / Content-Type part headers and duplicate name / filename disposition params still reject
+    const dupPartCt = buildMultipart(boundary, [
       {
         name: "file",
         filename: "a.wav",
         contentType: "audio/wav",
-        extraHeaders: ["Content-Transfer-Encoding: base64"],
-        body: "MTIz",
+        extraHeaders: ["content-type: audio/wav"],
+        body: "123",
       },
     ]);
-    assert.throws(() => parseTranscriptionMultipart(transferEncoded.body, transferEncoded.contentType), ChatGPTOAuthInvalidRequestError);
+    assert.throws(() => parseTranscriptionMultipart(dupPartCt.body, dupPartCt.contentType), ChatGPTOAuthInvalidRequestError);
+
+    const dupPartCd = buildMultipart(boundary, [
+      {
+        name: "file",
+        filename: "a.wav",
+        contentType: "audio/wav",
+        extraHeaders: ['Content-Disposition: form-data; name="file"; filename="a.wav"'],
+        body: "123",
+      },
+    ]);
+    assert.throws(() => parseTranscriptionMultipart(dupPartCd.body, dupPartCd.contentType), ChatGPTOAuthInvalidRequestError);
+
+    for (const badDisp of [
+      'Content-Disposition: form-data; name="file"; name="file"; filename="a.wav"',
+      'Content-Disposition: form-data; name="file"; filename="a.wav"; filename="b.wav"',
+    ]) {
+      const dupDispParam = buildMultipart(boundary, [
+        { rawDisposition: badDisp, contentType: "audio/wav", body: "123" },
+      ]);
+      assert.throws(() => parseTranscriptionMultipart(dupDispParam.body, dupDispParam.contentType), ChatGPTOAuthInvalidRequestError);
+    }
+
+    // Non-text/plain Content-Type on model or response_format rejects
+    for (const field of ["model", "response_format"] as const) {
+      for (const badTextCt of ["application/json", "audio/wav", "application/octet-stream"]) {
+        const badTextPart = buildMultipart(boundary, [
+          { name: "file", filename: "a.wav", contentType: "audio/wav", body: "123" },
+          { name: field, contentType: badTextCt, body: field === "model" ? "whisper-1" : "json" },
+        ]);
+        assert.throws(() => parseTranscriptionMultipart(badTextPart.body, badTextPart.contentType), ChatGPTOAuthInvalidRequestError);
+      }
+    }
+
+    // Trailing whitespace in filename ("clip.wav ") rejects
+    const trailingSpaceFilename = buildMultipart(boundary, [
+      { name: "file", filename: "clip.wav ", contentType: "audio/wav", body: "123" },
+    ]);
+    assert.throws(
+      () => parseTranscriptionMultipart(trailingSpaceFilename.body, trailingSpaceFilename.contentType),
+      ChatGPTOAuthInvalidRequestError,
+    );
   });
 });
 
@@ -464,6 +570,65 @@ describe("POST /v1/audio/transcriptions end-to-end", () => {
           code: "invalid_request_error",
         },
       });
+      // 1b. 400 on duplicate top-level Content-Type headers
+      const sampleMultipart = buildMultipart("dup-ct-boundary", [
+        { name: "file", filename: "clip.ogg", contentType: "application/ogg", body: Buffer.from([1, 2, 3]) },
+      ]);
+      for (const rawCtHeaders of [
+        [sampleMultipart.contentType, sampleMultipart.contentType],
+        ["application/json", sampleMultipart.contentType],
+      ]) {
+        const dupRes = await new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+          const req = httpRequest(
+            `${apiBase}/v1/audio/transcriptions`,
+            { method: "POST", headers: { "Content-Type": rawCtHeaders } },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (chunk: Buffer) => chunks.push(chunk));
+              res.on("end", () => {
+                resolve({
+                  status: res.statusCode ?? 0,
+                  body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+                });
+              });
+            },
+          );
+          req.on("error", reject);
+          req.end(sampleMultipart.body);
+        });
+        assert.equal(dupRes.status, 400);
+        assert.deepEqual(dupRes.body, {
+          error: {
+            message: "request must not contain multiple Content-Type headers",
+            type: "invalid_request_error",
+            code: "invalid_request_error",
+          },
+        });
+      }
+
+      // 1c. 400 on non-text/plain Content-Type for text form fields and trailing-whitespace filename
+      for (const badMultipart of [
+        buildMultipart("bad-model-ct", [
+          { name: "file", filename: "clip.ogg", contentType: "application/ogg", body: Buffer.from([1, 2, 3]) },
+          { name: "model", contentType: "application/json", body: "whisper-1" },
+        ]),
+        buildMultipart("bad-fmt-ct", [
+          { name: "file", filename: "clip.ogg", contentType: "application/ogg", body: Buffer.from([1, 2, 3]) },
+          { name: "response_format", contentType: "application/json", body: "json" },
+        ]),
+        buildMultipart("bad-filename-space", [
+          { name: "file", filename: "clip.wav ", contentType: "audio/wav", body: Buffer.from([1, 2, 3]) },
+        ]),
+      ]) {
+        const badRes = await fetch(`${apiBase}/v1/audio/transcriptions`, {
+          method: "POST",
+          headers: { "Content-Type": badMultipart.contentType },
+          body: new Uint8Array(badMultipart.body),
+        });
+        assert.equal(badRes.status, 400);
+        const badJson = await badRes.json() as { error: { type: string } };
+        assert.equal(badJson.error.type, "invalid_request_error");
+      }
 
       // 2. Successful JSON transcription + verify upstream request wire format
       const audioPayload = Buffer.from([0x4f, 0x67, 0x67, 0x53, 0x00, 0xff, 0x10, 0x20]);

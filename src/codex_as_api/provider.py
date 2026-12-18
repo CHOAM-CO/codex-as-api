@@ -2217,6 +2217,12 @@ class ChatGPTOAuthProvider:
                             "authenticated account changed during transcription token refresh"
                         ) from exc
                     continue
+                if 300 <= exc.code < 400:
+                    exc.close()
+                    raise ChatGPTOAuthUpstreamError(
+                        None,
+                        "Codex transcription failed: upstream redirect is not allowed",
+                    ) from exc
                 redacted = _http_error_body(exc, token_values, deadline=deadline)
                 raise ChatGPTOAuthUpstreamError(
                     exc.code,

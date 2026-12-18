@@ -62,6 +62,11 @@ def _build_multipart(
         ("clip.m4a", "application/octet-stream", "m4a", "audio/mp4"),
         ("clip.ogg", None, "ogg", "audio/ogg"),
         (None, "audio/mpeg", "mp3", "audio/mpeg"),
+        ("blob", "audio/webm; codecs=vp8, opus", "webm", "audio/webm"),
+        ("blob", "audio/ogg; codecs=opus;", "ogg", "audio/ogg"),
+        (".wav", None, "wav", "audio/wav"),
+        ("dir/.WAV", "application/octet-stream", "wav", "audio/wav"),
+        ("clip.", "audio/wav", "wav", "audio/wav"),
     ],
 )
 def test_parse_transcription_multipart_accepts_all_codex_formats_and_mime_aliases(
@@ -91,6 +96,9 @@ def test_parse_transcription_multipart_accepts_all_codex_formats_and_mime_aliase
         ("blob", "application/octet-stream"),
         (None, None),
         ("clip.wav", "text/plain"),
+        (".txt", None),
+        (".txt", "audio/wav"),
+        (".wav", "audio/mpeg"),
     ],
 )
 def test_parse_transcription_multipart_rejects_mismatched_or_unsupported_formats(
@@ -118,6 +126,18 @@ def test_parse_transcription_multipart_validates_models_response_formats_and_unk
             assert parsed.model == valid_model
             assert parsed.response_format == valid_fmt
 
+    ct_params, body_params = _build_multipart(
+        [
+            ("file", b"AUDIO", "clip.webm", "audio/webm; codecs=vp8, opus"),
+            ("model", b"whisper-1", None, "text/plain; charset=utf-8;"),
+            ("response_format", b"text", None, "text/plain; charset=utf-8;"),
+        ]
+    )
+    parsed_params = parse_transcription_multipart(ct_params, body_params)
+    assert parsed_params.extension == "webm"
+    assert parsed_params.canonical_mime == "audio/webm"
+    assert parsed_params.model == "whisper-1"
+    assert parsed_params.response_format == "text"
     for bad_model in (
         b"gpt-4o-transcribe-diarize",
         b"gpt-5",
@@ -414,6 +434,21 @@ def test_audio_transcriptions_route_e2e_formats_refresh_caps_and_errors(
         assert rl_resp.status_code == 429
         assert rl_resp.headers.get("retry-after") == "12"
         assert refreshed_access not in rl_resp.text
+
+        # 5b. 302 redirect is refused and mapped to HTTP 502 upstream_error without forwarding Location
+        received.clear()
+        mode["status"] = 302
+        mode["headers"] = {"Location": f"http://127.0.0.1:{httpd.server_port}/redirected"}
+        mode["body"] = b""
+        redir_resp = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("clip.wav", b"RIFF", "audio/wav")},
+        )
+        assert redir_resp.status_code == 502
+        assert redir_resp.json()["error"]["type"] == "upstream_error"
+        assert redir_resp.json()["error"]["message"] == "Codex transcription failed: upstream redirect is not allowed"
+        assert "location" not in redir_resp.headers
+        assert len(received) == 1
 
         # 6. 2xx > 64 KiB cap (both with Content-Length and without Content-Length) -> 502
         mode["status"] = 200

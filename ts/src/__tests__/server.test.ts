@@ -16,6 +16,8 @@ import {
   ChatGPTOAuthRefreshError,
   ChatGPTOAuthUnavailableError,
   ChatGPTOAuthUpstreamError,
+  ENCRYPTION_KEY_ENV,
+  loadTokenData,
   redactText,
 } from "../auth.js";
 import {
@@ -1651,6 +1653,59 @@ describe("server model defaults", () => {
       });
       assert.equal(JSON.stringify(body).includes("/secret/auth.json"), false);
     });
+  });
+
+  it("returns 503 with unavailable credentials message on GET /health when encrypted auth.json has a missing, wrong, or malformed key", async () => {
+    const auth = writeAuthFile();
+    const previousKey = process.env[ENCRYPTION_KEY_ENV];
+    const validKey = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const wrongKey = "ff".repeat(32);
+    try {
+      process.env[ENCRYPTION_KEY_ENV] = validKey;
+      loadTokenData(auth.authPath);
+      const encryptedOnDisk = JSON.parse(fs.readFileSync(auth.authPath, "utf8")) as Record<string, unknown>;
+      assert.equal(encryptedOnDisk.format, "codex-as-api-auth-encrypted-v1");
+
+      delete process.env[ENCRYPTION_KEY_ENV];
+      const provider = new ChatGPTOAuthProvider({
+        model: "gpt-5.6-sol",
+        baseUrl: "http://127.0.0.1:9/backend-api/codex",
+        authJsonPath: auth.authPath,
+      });
+      await withServer(provider, async (baseUrl) => {
+        for (const badKey of [undefined, wrongKey, "malformed-encryption-key-value"]) {
+          if (badKey === undefined) delete process.env[ENCRYPTION_KEY_ENV];
+          else process.env[ENCRYPTION_KEY_ENV] = badKey;
+
+          const response = await fetch(`${baseUrl}/health`);
+          assert.equal(response.status, 503);
+          const body = await response.json() as Record<string, unknown>;
+          assert.equal(body.status, "error");
+          assert.equal(body.auth_available, false);
+          assert.deepEqual(body.error, {
+            type: "authentication_error",
+            message: "ChatGPT OAuth credentials are unavailable",
+          });
+          assert.equal(JSON.stringify(body).includes(ENCRYPTION_KEY_ENV), false);
+          assert.equal(JSON.stringify(body).includes("malformed-encryption-key-value"), false);
+        }
+
+        process.env[ENCRYPTION_KEY_ENV] = validKey;
+        fs.writeFileSync(auth.authPath, JSON.stringify({ format: "codex-as-api-auth-encrypted-v2" }));
+        const badEnvelopeResponse = await fetch(`${baseUrl}/health`);
+        assert.equal(badEnvelopeResponse.status, 503);
+        const badEnvelopeBody = await badEnvelopeResponse.json() as Record<string, unknown>;
+        assert.equal(badEnvelopeBody.auth_available, false);
+        assert.deepEqual(badEnvelopeBody.error, {
+          type: "authentication_error",
+          message: "ChatGPT OAuth credentials are unavailable",
+        });
+      }, { authPath: auth.authPath });
+    } finally {
+      if (previousKey === undefined) delete process.env[ENCRYPTION_KEY_ENV];
+      else process.env[ENCRYPTION_KEY_ENV] = previousKey;
+      fs.rmSync(auth.directory, { recursive: true, force: true });
+    }
   });
 
   it("reports an unknown configured model as not ready without a fallback", async () => {

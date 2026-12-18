@@ -1562,9 +1562,21 @@ def test_encrypted_envelope_rejects_malformed_shapes_missing_key_and_wrong_key(m
 
     auth_path = auth_json_factory(account_id="acc-enc", refresh_token="rt-secret-999")
     monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", _VECTOR_KEY_HEX)
-    # First load migrates plaintext to encrypted envelope
+    import codex_as_api.auth as auth_mod
+
+    orig_parse_key = auth_mod._parse_encryption_key
+    key_parse_calls = 0
+
+    def counted_parse_key(raw: str) -> bytes:
+        nonlocal key_parse_calls
+        key_parse_calls += 1
+        return orig_parse_key(raw)
+
+    monkeypatch.setattr(auth_mod, "_parse_encryption_key", counted_parse_key)
+    # First load migrates plaintext to encrypted envelope while parsing env key once
     token = load_token_data(auth_path)
     assert token.account_id == "acc-enc"
+    assert key_parse_calls == 1
     raw_on_disk = auth_path.read_text(encoding="utf-8")
     assert "rt-secret-999" not in raw_on_disk
     envelope = json.loads(raw_on_disk)

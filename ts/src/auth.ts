@@ -357,10 +357,14 @@ export function redactText(text: string, ...values: (string | null | undefined)[
 
 export function loadTokenData(authJsonPath?: string | null): ChatGPTTokenData {
   const authPath = resolveAuthPath(authJsonPath !== undefined ? (authJsonPath ?? null) : undefined);
-  const doc = readAuthDocument(authPath);
+  return loadTokenDataWithKey(authPath, encryptionKeyFromEnvironment());
+}
+
+function loadTokenDataWithKey(authPath: string, key: Buffer | null): ChatGPTTokenData {
+  const doc = readAuthDocument(authPath, key);
   const token = tokenDataFromDocument(doc.data, authPath);
-  if (!doc.encrypted && encryptionKeyFromEnvironment() != null) {
-    writeAuthJson(authPath, doc.data as Record<string, unknown>);
+  if (!doc.encrypted && key !== null) {
+    writeAuthJson(authPath, doc.data as Record<string, unknown>, { key });
   }
   return token;
 }
@@ -406,13 +410,6 @@ function decryptAuthDocument(
   key: Buffer,
   envelope: Record<string, unknown>,
 ): unknown {
-  if (
-    envelope["format"] !== AUTH_ENCRYPTION_FORMAT
-    || envelope["alg"] !== AUTH_ENCRYPTION_ALG
-    || Object.keys(envelope).some((k) => !AUTH_ENVELOPE_KEYS.has(k))
-  ) {
-    throw new ChatGPTOAuthError("encrypted auth file has an unsupported format");
-  }
   const nonceText = envelope["nonce"];
   if (typeof nonceText !== "string") {
     throw new ChatGPTOAuthError("encrypted auth file is missing nonce");
@@ -447,25 +444,17 @@ function decryptAuthDocument(
   } catch {
     throw new ChatGPTOAuthError("decrypted auth file is not valid UTF-8");
   }
-  let decrypted: unknown;
   try {
-    decrypted = parseJsonStrict(plaintext);
+    return parseJsonStrict(plaintext);
   } catch {
     throw new ChatGPTOAuthError("decrypted auth file is invalid JSON");
   }
-  if (
-    typeof decrypted === "object"
-    && decrypted !== null
-    && !Array.isArray(decrypted)
-    && Object.hasOwn(decrypted, "format")
-  ) {
-    throw new ChatGPTOAuthError("decrypted auth file has an unsupported format");
-  }
-  return decrypted;
 }
 
-function readAuthDocument(authPath: string): { data: unknown; encrypted: boolean } {
-  const key = encryptionKeyFromEnvironment();
+function readAuthDocument(
+  authPath: string,
+  key: Buffer | null,
+): { data: unknown; encrypted: boolean } {
   let rawBytes: Buffer;
   try {
     rawBytes = fs.readFileSync(authPath);
@@ -689,7 +678,7 @@ export function localAuthStatus(authJsonPath?: string | null): "authenticated" |
     return "reauthentication_required";
   }
   try {
-    const doc = readAuthDocument(authPath);
+    const doc = readAuthDocument(authPath, encryptionKeyFromEnvironment());
     tokenDataFromDocument(doc.data, authPath);
     return "authenticated";
   } catch {
@@ -729,7 +718,7 @@ export function commitLoginCredentials(
   const validated = tokenDataFromDocument(data, authPath);
   let renamed = false;
   try {
-    writeAuthJson(authPath, data, () => { renamed = true; }, beforeReplace);
+    writeAuthJson(authPath, data, { onRename: () => { renamed = true; }, beforeReplace });
   } catch (error) {
     if (renamed) throw new LoginPersistenceUncertainError();
     throw error;
@@ -739,8 +728,12 @@ export function commitLoginCredentials(
 
 const NO_WRITE_FAILURE = Symbol("no auth write failure");
 
-function writeAuthJson(filePath: string, data: Record<string, unknown>, onRename?: () => void, beforeReplace?: () => void): void {
-  const encryptionKey = encryptionKeyFromEnvironment();
+function writeAuthJson(
+  filePath: string,
+  data: Record<string, unknown>,
+  opts?: { key?: Buffer | null; onRename?: () => void; beforeReplace?: () => void },
+): void {
+  const encryptionKey = opts?.key !== undefined ? opts.key : encryptionKeyFromEnvironment();
   const document = encryptionKey != null ? encryptAuthDocument(encryptionKey, data) : data;
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -761,9 +754,9 @@ function writeAuthJson(filePath: string, data: Record<string, unknown>, onRename
   }
   if (failure === NO_WRITE_FAILURE) {
     try {
-      beforeReplace?.();
+      opts?.beforeReplace?.();
       fs.renameSync(tmp, filePath);
-      onRename?.();
+      opts?.onRename?.();
     } catch (err) {
       failure = err;
     }
@@ -946,9 +939,11 @@ async function performRefresh(
   }
   validateRefreshedTokenAccounts(p, current.account_id);
 
+  let postRefreshKey: Buffer | null;
   let latestAfterRefresh: ChatGPTTokenData;
   try {
-    latestAfterRefresh = loadTokenData(current.auth_path);
+    postRefreshKey = encryptionKeyFromEnvironment();
+    latestAfterRefresh = loadTokenDataWithKey(current.auth_path, postRefreshKey);
   } catch (err) {
     throw new Error("failed to re-read ChatGPT OAuth auth file after refresh", { cause: err });
   }
@@ -962,7 +957,7 @@ async function performRefresh(
   let data: Record<string, unknown>;
   let parsed: unknown;
   try {
-    parsed = readAuthDocument(current.auth_path).data;
+    parsed = readAuthDocument(current.auth_path, postRefreshKey).data;
   } catch (err) {
     throw new Error("failed to re-read ChatGPT OAuth auth file", { cause: err });
   }
@@ -1007,9 +1002,9 @@ async function performRefresh(
   } catch {
     throw new ChatGPTOAuthProtocolError("ChatGPT OAuth token refresh returned invalid credentials");
   }
-  writeAuthJson(current.auth_path, data);
+  writeAuthJson(current.auth_path, data, { key: postRefreshKey });
   try {
-    return loadTokenData(current.auth_path);
+    return loadTokenDataWithKey(current.auth_path, postRefreshKey);
   } catch (err) {
     throw new Error("failed to load persisted ChatGPT OAuth credentials", { cause: err });
   }

@@ -1345,32 +1345,27 @@ fn is_valid_extension_origin(origin: &str) -> bool {
 
 fn resolve_cors_allow_headers(headers: &HeaderMap) -> axum::http::HeaderValue {
     const DEFAULT_ALLOW_HEADERS: &str = "authorization, content-type";
-    let mut values = headers
-        .get_all(axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS)
-        .iter();
-    let Some(first) = values.next() else {
-        return axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS);
-    };
-    if values.next().is_some() {
+    let mut names = Vec::new();
+    for value in headers.get_all(axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS) {
+        let Ok(raw) = value.to_str() else {
+            return axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS);
+        };
+        for part in raw.split(',') {
+            let name = part.trim_matches([' ', '\t']);
+            if name.is_empty()
+                || !name.is_ascii()
+                || HeaderName::from_bytes(name.as_bytes()).is_err()
+            {
+                return axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS);
+            }
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
         return axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS);
     }
-    let Ok(raw) = first.to_str() else {
-        return axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS);
-    };
-    let trimmed = raw.trim_matches([' ', '\t']);
-    if trimmed.is_empty() {
-        return axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS);
-    }
-    let valid = trimmed.split(',').all(|part| {
-        let name = part.trim_matches([' ', '\t']);
-        !name.is_empty() && name.is_ascii() && HeaderName::from_bytes(name.as_bytes()).is_ok()
-    });
-    if valid {
-        axum::http::HeaderValue::from_str(trimmed)
-            .unwrap_or_else(|_| axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS))
-    } else {
-        axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS)
-    }
+    axum::http::HeaderValue::from_str(&names.join(", "))
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS))
 }
 
 async fn browser_extension_cors(request: Request, next: Next) -> Response {
@@ -13415,6 +13410,71 @@ mod tests {
             "authorization, content-type"
         );
 
+        // Multi-line Access-Control-Request-Headers (RFC 9110 §5.3 / HTTP/2 split header lines).
+        let mut split_req_headers = reqwest::header::HeaderMap::new();
+        split_req_headers.insert(
+            reqwest::header::ORIGIN,
+            reqwest::header::HeaderValue::from_static(ext_origin),
+        );
+        split_req_headers.insert(
+            "Access-Control-Request-Method",
+            reqwest::header::HeaderValue::from_static("POST"),
+        );
+        split_req_headers.append(
+            reqwest::header::ACCESS_CONTROL_REQUEST_HEADERS,
+            reqwest::header::HeaderValue::from_static("authorization"),
+        );
+        split_req_headers.append(
+            reqwest::header::ACCESS_CONTROL_REQUEST_HEADERS,
+            reqwest::header::HeaderValue::from_static("x-custom-sdk-header"),
+        );
+        assert_eq!(
+            split_req_headers
+                .get_all(reqwest::header::ACCESS_CONTROL_REQUEST_HEADERS)
+                .iter()
+                .count(),
+            2
+        );
+        let preflight_split = client
+            .request(reqwest::Method::OPTIONS, format!("{api_url}/v1/chat/completions"))
+            .headers(split_req_headers)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight_split.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight_split.headers().get("access-control-allow-headers").unwrap(),
+            "authorization, x-custom-sdk-header"
+        );
+
+        let mut split_invalid_headers = reqwest::header::HeaderMap::new();
+        split_invalid_headers.insert(
+            reqwest::header::ORIGIN,
+            reqwest::header::HeaderValue::from_static(ext_origin),
+        );
+        split_invalid_headers.append(
+            reqwest::header::ACCESS_CONTROL_REQUEST_HEADERS,
+            reqwest::header::HeaderValue::from_static("authorization"),
+        );
+        split_invalid_headers.append(
+            reqwest::header::ACCESS_CONTROL_REQUEST_HEADERS,
+            reqwest::header::HeaderValue::from_static("invalid header"),
+        );
+        let preflight_split_invalid = client
+            .request(reqwest::Method::OPTIONS, format!("{api_url}/v1/models"))
+            .headers(split_invalid_headers)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight_split_invalid.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight_split_invalid
+                .headers()
+                .get("access-control-allow-headers")
+                .unwrap(),
+            "authorization, content-type"
+        );
+
         // 2. GET and POST inference routes attach Vary, Allow-Origin, and Expose-Headers.
         let safari_origin = "safari-web-extension://com.example.ext_1";
         let get_models = client
@@ -14015,6 +14075,64 @@ mod tests {
             let err_json: Value = serde_json::from_str(&err_text).unwrap();
             assert_eq!(err_json["error"]["type"], "upstream_protocol_error");
         }
+
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audio_transcriptions_maps_upstream_302_redirect_to_502_bad_gateway() {
+        let upstream_app = Router::new()
+            .route("/models", get(test_models))
+            .route(
+                "/transcribe",
+                post(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "https://login.example/sso")],
+                        "redirecting",
+                    )
+                }),
+            );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app).await.unwrap();
+        });
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_url,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let body = build_test_multipart(
+            "bndRedirect",
+            &[("file", Some("clip.wav"), Some("audio/wav"), b"RIFFdata")],
+        );
+        let response = client
+            .post(format!("{api_url}/v1/audio/transcriptions"))
+            .header("Content-Type", "multipart/form-data; boundary=bndRedirect")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
+        assert!(response.headers().get(reqwest::header::LOCATION).is_none());
+        let err_json: Value = response.json().await.unwrap();
+        assert_eq!(err_json["error"]["type"], "upstream_error");
+        assert_eq!(err_json["error"]["code"], "upstream_error");
+        assert!(
+            err_json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unexpected HTTP 302 redirect"),
+            "{err_json}"
+        );
 
         api_handle.abort();
         upstream_handle.abort();

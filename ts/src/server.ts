@@ -451,6 +451,7 @@ function healthErrorMessage(err: unknown): string {
   if (err instanceof ChatGPTOAuthUpstreamError || err instanceof ChatGPTOAuthUnavailableError) {
     return err.message;
   }
+  if (err instanceof ChatGPTOAuthError) return "ChatGPT OAuth credentials are unavailable";
   return "health preflight failed";
 }
 
@@ -809,6 +810,21 @@ export function createApp(opts?: CreateAppOptions): express.Express {
   });
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.method === "POST" && req.path === AUDIO_TRANSCRIPTIONS_ROUTE) {
+      let contentTypeCount = 0;
+      for (let index = 0; index < req.rawHeaders.length; index += 2) {
+        if (req.rawHeaders[index]?.toLowerCase() === "content-type") {
+          contentTypeCount += 1;
+        }
+      }
+      if (contentTypeCount > 1) {
+        sendRequestTransportError(
+          req,
+          res,
+          400,
+          "request must not contain multiple Content-Type headers",
+        );
+        return;
+      }
       if (!isMultipartFormDataContentType(req.headers["content-type"])) {
         sendRequestTransportError(
           req,
@@ -3133,19 +3149,6 @@ function formatOpenAIUsage(usage: Usage): Record<string, unknown> {
     }
     details[field] = value;
   }
-  let completionDetails: Record<string, number> | undefined;
-  if (usage.reasoning_tokens != null) {
-    if (
-      typeof usage.reasoning_tokens !== "number"
-      || !Number.isSafeInteger(usage.reasoning_tokens)
-      || usage.reasoning_tokens < 0
-    ) {
-      throw new ChatGPTOAuthProtocolError(
-        "provider usage reasoning_tokens must be a non-negative integer when provided",
-      );
-    }
-    completionDetails = { reasoning_tokens: usage.reasoning_tokens };
-  }
   return {
     prompt_tokens: usage.prompt_tokens,
     completion_tokens: usage.completion_tokens,
@@ -3153,9 +3156,9 @@ function formatOpenAIUsage(usage: Usage): Record<string, unknown> {
     ...(Object.keys(details).length === 0
       ? {}
       : { prompt_tokens_details: details }),
-    ...(completionDetails == null
+    ...(usage.reasoning_tokens == null
       ? {}
-      : { completion_tokens_details: completionDetails }),
+      : { completion_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }),
   };
 }
 

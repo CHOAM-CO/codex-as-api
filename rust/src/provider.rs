@@ -3568,6 +3568,12 @@ impl ChatGPTOAuthProvider {
             match builder.send() {
                 Ok(mut response) => {
                     let status = response.status();
+                    if status.is_redirection() {
+                        return Err(ProviderError::UpstreamTransport(format!(
+                            "ChatGPT OAuth transcription request received unexpected HTTP {} redirect",
+                            status.as_u16()
+                        )));
+                    }
                     if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
                         token = auth::refresh_after_unauthorized(&token)?;
                         if token.account_id != initial_account_id {

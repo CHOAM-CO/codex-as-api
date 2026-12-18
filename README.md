@@ -9,7 +9,7 @@ Use ChatGPT / Codex OAuth as a local OpenAI-compatible API server.
 
 ## Features
 
-- **OpenAI & Anthropic compatible** — Responses (`/v1/responses`, `/v1/responses/compact`), Chat Completions, Messages, and `GET /v1/models`
+- **OpenAI & Anthropic compatible** — Responses (`/v1/responses`, `/v1/responses/compact`), Chat Completions, Messages, and `GET /v1/models` with model retrieval by ID
 - **Claude Code ready** — use Codex models directly from Claude Code CLI
 - **Streaming** — full SSE streaming for both OpenAI and Anthropic protocols
 - **Tool calling** — function calls, tool results, and parallel tool calls
@@ -284,7 +284,7 @@ model_auto_compact_token_limit = 244800
 
 Ordinary models and capabilities come from the authenticated Codex `/models` response. The proxy keeps each account/base-URL/client-version snapshot in memory for 300 seconds and invalidates it when a Responses `X-Models-Etag` changes. An unavailable or malformed refresh returns `503 catalog_unavailable` before streaming headers are sent; an upstream HTTP rejection after the one allowed OAuth refresh preserves its status as `upstream_error`. Model snapshots are never shared across accounts or served as an offline fallback.
 
-Use `GET /v1/models` for the effective catalog. It includes exact slugs, visibility, `supported_in_api`, reasoning-summary controls, and opaque `comp_hash` compatibility identifiers when supplied. Unknown IDs return `404 model_not_found`. Automatic default selection uses only the upstream catalog's originally visible models, not the experimental additions below.
+Use `GET /v1/models` for the effective catalog. Each entry includes the standard OpenAI `id`, `object`, `created`, and `owned_by` fields, plus exact slugs, visibility, `supported_in_api`, reasoning controls (`supported_reasoning_levels`, `reasoning.supported_efforts`, `supports_reasoning`), context and modality metadata, and opaque `comp_hash` compatibility identifiers when supplied. `GET /v1/models/{id}` returns one entry, and unknown IDs return `404 model_not_found`. Automatic default selection uses only the upstream catalog's originally visible models, not the experimental additions below.
 
 #### Experimental hidden models
 
@@ -318,15 +318,17 @@ CODEX_AS_API_HOST=0.0.0.0 codex-as-api
 
 ### `GET /v1/models`
 
-Returns the current account's authenticated Codex model catalog using an OpenAI-compatible list envelope. The response includes safe routing and capability metadata but omits backend instructions and model messages.
+Returns the current account's authenticated Codex model catalog using an OpenAI-compatible list envelope. The response includes safe routing and capability metadata but omits backend instructions and model messages. `GET /v1/models/{id}` returns a single model object or `404 model_not_found`.
 
 ```bash
 curl http://localhost:18080/v1/models
 ```
 
+OpenAI-compatible clients such as Nanobrowser can use `http://127.0.0.1:<port>/v1` as their base URL. List entries include `created`, `context_window`, `input_modalities`, `reasoning.supported_efforts`, and `supports_reasoning` so the client can read capabilities without probing. Browser extension origins (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`) receive CORS headers and preflight responses on the API routes; other web origins do not.
+
 ### `POST /v1/chat/completions`
 
-Standard OpenAI chat completions. Supports streaming (`stream: true`) and non-streaming.
+Standard OpenAI chat completions. Supports streaming (`stream: true`) and non-streaming. `max_tokens` and `max_completion_tokens` are accepted as positive compatibility hints from OpenAI-compatible clients and are not forwarded, because the private Codex OAuth transport has no matching output-token cap. Usage includes `completion_tokens_details.reasoning_tokens` when the upstream reports reasoning tokens.
 
 ```bash
 curl http://localhost:18080/v1/chat/completions \

@@ -24,9 +24,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from email.utils import format_datetime, parsedate_to_datetime
 from typing import Any, cast
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .strict_json import JS_SAFE_INTEGER, strict_json_loads
 
@@ -34,6 +37,11 @@ CHATGPT_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 DEFAULT_AUTH_PATH = "~/.codex-as-api/auth.json"
 DEFAULT_REFRESH_URL = "https://auth.openai.com/oauth/token"
 REFRESH_URL_OVERRIDE_ENV = "CODEX_REFRESH_TOKEN_URL_OVERRIDE"
+ENCRYPTION_KEY_ENV = "CODEX_AS_API_ENCRYPTION_KEY"
+AUTH_ENCRYPTION_FORMAT = "codex-as-api-auth-encrypted-v1"
+AUTH_ENCRYPTION_ALG = "AES-256-GCM"
+AUTH_ENCRYPTION_AAD = b"codex-as-api-auth-v1"
+_ENCRYPTION_ENVELOPE_KEYS = frozenset({"format", "alg", "nonce", "ciphertext"})
 REFRESH_WINDOW = _dt.timedelta(minutes=5)
 REFRESH_TIMEOUT_SECONDS = 30.0
 
@@ -290,19 +298,147 @@ def redact_text(text: str, *values: str | None) -> str:
     return redacted
 
 
-def load_token_data(auth_json_path: str | pathlib.Path | None = None) -> ChatGPTTokenData:
-    path = resolve_auth_path(str(auth_json_path) if auth_json_path is not None else None)
+def _encryption_key_from_env() -> bytes | None:
+    raw = os.getenv(ENCRYPTION_KEY_ENV)
+    if raw is None:
+        return None
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw):
+        raise ChatGPTOAuthMissingError(f"{ENCRYPTION_KEY_ENV} must contain valid Unicode")
+    return _parse_encryption_key(raw)
+
+
+def _parse_encryption_key(raw: str) -> bytes:
+    if not raw or raw != raw.strip():
+        raise ChatGPTOAuthMissingError(
+            f"{ENCRYPTION_KEY_ENV} must not be empty or contain surrounding whitespace"
+        )
+    if len(raw) == 64 and re.fullmatch(r"[0-9A-Fa-f]{64}\Z", raw, flags=re.ASCII) is not None:
+        return bytes.fromhex(raw)
+    if re.fullmatch(r"[A-Za-z0-9+/]{43}=?\Z", raw, flags=re.ASCII) is not None:
+        padded = raw if len(raw) == 44 else f"{raw}="
+        decoded = base64.b64decode(padded.encode("ascii"))
+        if len(decoded) == 32 and base64.b64encode(decoded).decode("ascii") == padded:
+            return decoded
+    elif re.fullmatch(r"[A-Za-z0-9_-]{43}=?\Z", raw, flags=re.ASCII) is not None:
+        padded = raw if len(raw) == 44 else f"{raw}="
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        if len(decoded) == 32 and base64.urlsafe_b64encode(decoded).decode("ascii") == padded:
+            return decoded
+    raise ChatGPTOAuthMissingError(
+        f"{ENCRYPTION_KEY_ENV} must be a base64 or 64-character hex value that decodes to 32 bytes"
+    )
+
+
+def _decode_standard_base64(value: str) -> bytes:
+    if not value:
+        return b""
+    if "=" in value:
+        if len(value) % 4 != 0 or re.fullmatch(r"[A-Za-z0-9+/]+={1,2}\Z", value, flags=re.ASCII) is None:
+            raise ValueError("invalid padded base64")
+        unpadded = value.rstrip("=")
+        padded = value
+    else:
+        if len(value) % 4 == 1 or re.fullmatch(r"[A-Za-z0-9+/]+\Z", value, flags=re.ASCII) is None:
+            raise ValueError("invalid unpadded base64")
+        unpadded = value
+        padded = value + "=" * ((4 - len(value) % 4) % 4)
+    decoded = base64.b64decode(padded.encode("ascii"))
+    if base64.b64encode(decoded).rstrip(b"=").decode("ascii") != unpadded:
+        raise ValueError("non-canonical base64")
+    return decoded
+
+
+def _encrypt_auth_document(key: bytes, data: dict[str, Any]) -> dict[str, str]:
+    nonce = os.urandom(12)
+    plaintext = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    ciphertext = AESGCM(key).encrypt(nonce, plaintext, AUTH_ENCRYPTION_AAD)
+    return {
+        "format": AUTH_ENCRYPTION_FORMAT,
+        "alg": AUTH_ENCRYPTION_ALG,
+        "nonce": base64.b64encode(nonce).rstrip(b"=").decode("ascii"),
+        "ciphertext": base64.b64encode(ciphertext).rstrip(b"=").decode("ascii"),
+    }
+
+
+def _decrypt_auth_document(key: bytes, envelope: dict[str, Any]) -> object:
+    if (
+        envelope.get("format") != AUTH_ENCRYPTION_FORMAT
+        or envelope.get("alg") != AUTH_ENCRYPTION_ALG
+        or any(field not in _ENCRYPTION_ENVELOPE_KEYS for field in envelope)
+    ):
+        raise ChatGPTOAuthMissingError("encrypted auth file has an unsupported format")
+    nonce_text = envelope.get("nonce")
+    if not isinstance(nonce_text, str):
+        raise ChatGPTOAuthMissingError("encrypted auth file is missing nonce")
+    ciphertext_text = envelope.get("ciphertext")
+    if not isinstance(ciphertext_text, str):
+        raise ChatGPTOAuthMissingError("encrypted auth file is missing ciphertext")
+    try:
+        nonce_bytes = _decode_standard_base64(nonce_text)
+    except ValueError as exc:
+        raise ChatGPTOAuthMissingError("encrypted auth file nonce is invalid") from exc
+    if len(nonce_bytes) != 12:
+        raise ChatGPTOAuthMissingError("encrypted auth file nonce is invalid")
+    try:
+        ciphertext_bytes = _decode_standard_base64(ciphertext_text)
+    except ValueError as exc:
+        raise ChatGPTOAuthMissingError("encrypted auth file ciphertext is invalid") from exc
+    if len(ciphertext_bytes) < 16:
+        raise ChatGPTOAuthMissingError("encrypted auth file ciphertext is invalid")
+    try:
+        plaintext = AESGCM(key).decrypt(nonce_bytes, ciphertext_bytes, AUTH_ENCRYPTION_AAD)
+    except InvalidTag:
+        raise ChatGPTOAuthMissingError(f"failed to decrypt auth file; check {ENCRYPTION_KEY_ENV}") from None
+    try:
+        return strict_json_loads(plaintext)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ChatGPTOAuthMissingError("decrypted auth file is invalid JSON") from exc
+
+
+def _parse_auth_document(raw: str, key: bytes | None) -> tuple[object, bool]:
+    try:
+        parsed = strict_json_loads(raw)
+    except ValueError as exc:
+        raise ChatGPTOAuthMissingError("ChatGPT OAuth auth file is invalid JSON") from exc
+    if isinstance(parsed, dict) and "format" in parsed:
+        if (
+            parsed.get("format") != AUTH_ENCRYPTION_FORMAT
+            or parsed.get("alg") != AUTH_ENCRYPTION_ALG
+            or any(field not in _ENCRYPTION_ENVELOPE_KEYS for field in parsed)
+        ):
+            raise ChatGPTOAuthMissingError("encrypted auth file has an unsupported format")
+        if not isinstance(parsed.get("nonce"), str):
+            raise ChatGPTOAuthMissingError("encrypted auth file is missing nonce")
+        if not isinstance(parsed.get("ciphertext"), str):
+            raise ChatGPTOAuthMissingError("encrypted auth file is missing ciphertext")
+        if key is None:
+            raise ChatGPTOAuthMissingError(f"encrypted auth file requires {ENCRYPTION_KEY_ENV}")
+        return _decrypt_auth_document(key, parsed), True
+    return parsed, False
+
+
+def _read_auth_document(path: pathlib.Path) -> tuple[object, bool]:
+    key = _encryption_key_from_env()
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise ChatGPTOAuthMissingError("ChatGPT OAuth auth file not found") from exc
     except (OSError, UnicodeError) as exc:
         raise ChatGPTOAuthMissingError("ChatGPT OAuth auth file is unavailable") from exc
-    try:
-        data = strict_json_loads(raw)
-    except ValueError as exc:
-        raise ChatGPTOAuthMissingError("ChatGPT OAuth auth file is invalid JSON") from exc
-    return _token_data_from_document(data, path)
+    return _parse_auth_document(raw, key)
+
+
+def load_token_data(auth_json_path: str | pathlib.Path | None = None) -> ChatGPTTokenData:
+    path = resolve_auth_path(str(auth_json_path) if auth_json_path is not None else None)
+    data, encrypted = _read_auth_document(path)
+    token = _token_data_from_document(data, path)
+    if not encrypted and _encryption_key_from_env() is not None:
+        with _write_lock(path):
+            latest_data, latest_encrypted = _read_auth_document(path)
+            token = _token_data_from_document(latest_data, path)
+            if not latest_encrypted:
+                _write_auth_json(path, cast(dict[str, Any], latest_data))
+    return token
 
 
 def _token_data_from_document(data: object, path: pathlib.Path) -> ChatGPTTokenData:
@@ -435,6 +571,24 @@ def is_auth_locally_available(auth_json_path: str | pathlib.Path | None = None) 
     return bool(data.access_token and data.account_id)
 
 
+def local_auth_status(auth_json_path: str | pathlib.Path | None = None) -> str:
+    try:
+        path = resolve_auth_path(str(auth_json_path) if auth_json_path is not None else None)
+    except ValueError:
+        return "reauthentication_required"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "unauthenticated"
+    except (OSError, UnicodeError):
+        return "reauthentication_required"
+    try:
+        data, _encrypted = _parse_auth_document(raw, _encryption_key_from_env())
+        _token_data_from_document(data, path)
+        return "authenticated"
+    except (ChatGPTOAuthError, OSError, ValueError):
+        return "reauthentication_required"
+
 def _refresh_lock(path: pathlib.Path) -> threading.Lock:
     resolved = path.expanduser()
     with _REFRESH_LOCKS_GUARD:
@@ -480,8 +634,10 @@ class AuthDurabilityUnknownError(OSError):
 def _write_auth_json(
     path: pathlib.Path, data: dict[str, Any], *, before_replace: Callable[[], bool] | None = None
 ) -> None:
+    key = _encryption_key_from_env()
+    document: Mapping[str, Any] = _encrypt_auth_document(key, data) if key is not None else data
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    payload = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=path.parent)
     tmp = pathlib.Path(tmp_name)
     failure: BaseException | None = None
@@ -587,6 +743,7 @@ def _refresh_url_from_environment() -> str:
 
 def validate_auth_environment() -> None:
     _refresh_url_from_environment()
+    _encryption_key_from_env()
 
 
 def _refresh_token(current: ChatGPTTokenData, *, refresh_if_expiring: bool) -> ChatGPTTokenData:
@@ -655,13 +812,14 @@ def _refresh_token(current: ChatGPTTokenData, *, refresh_if_expiring: bool) -> C
 
         with _write_lock(current.auth_path):
             try:
-                data = strict_json_loads(current.auth_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
+                raw_data = _read_auth_document(current.auth_path)[0]
+            except (ChatGPTOAuthError, OSError, ValueError) as exc:
                 raise RuntimeError("failed to re-read ChatGPT OAuth auth file") from exc
             try:
-                exact = _token_data_from_document(data, current.auth_path)
+                exact = _token_data_from_document(raw_data, current.auth_path)
             except ChatGPTOAuthError as exc:
                 raise RuntimeError("ChatGPT OAuth auth file changed to an invalid schema") from exc
+            data = cast(dict[str, Any], raw_data)
             _fail_if_account_changed(current, exact)
             if _access_token_changed(current, exact):
                 return exact

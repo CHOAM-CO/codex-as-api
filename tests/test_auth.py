@@ -1398,3 +1398,357 @@ def test_refresh_request_does_not_follow_redirect(monkeypatch, auth_json_factory
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+# ---------------------------------------------------------------------------
+# PR #8: AES-256-GCM encrypted OAuth credential store
+# ---------------------------------------------------------------------------
+
+_VECTOR_KEY_HEX = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+
+def test_encryption_key_decoding_accepts_hex_std_b64_and_b64url_and_rejects_malformed(monkeypatch):
+    from codex_as_api.auth import _encryption_key_from_env, _parse_encryption_key
+
+    # 32-byte key containing 0xFB and 0xFF so std base64 has '+' and '/' while base64url has '-' and '_'
+    raw_key = bytes([0xFB, 0xFF] * 16)
+    std_padded = base64.b64encode(raw_key).decode("ascii")
+    std_unpadded = std_padded.rstrip("=")
+    url_padded = base64.urlsafe_b64encode(raw_key).decode("ascii")
+    url_unpadded = url_padded.rstrip("=")
+    assert "+" in std_unpadded and "/" in std_unpadded
+    assert "-" in url_unpadded and "_" in url_unpadded
+    assert len(std_padded) == 44 and std_padded.endswith("=")
+    assert len(std_unpadded) == 43
+
+    for valid in (raw_key.hex(), raw_key.hex().upper(), std_padded, std_unpadded, url_padded, url_unpadded):
+        assert _parse_encryption_key(valid) == raw_key
+        monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", valid)
+        assert _encryption_key_from_env() == raw_key
+        validate_auth_environment()
+
+    monkeypatch.delenv("CODEX_AS_API_ENCRYPTION_KEY", raising=False)
+    assert _encryption_key_from_env() is None
+
+    # Non-canonical trailing 2 bits on 43rd char: replace trailing 'A' (000000) with 'B' (000001)
+    zero_key_b64 = base64.b64encode(b"\x00" * 32).decode("ascii")
+    assert zero_key_b64 == "A" * 43 + "="
+    non_canonical_unpadded = "A" * 42 + "B"
+    non_canonical_padded = "A" * 42 + "B="
+    mixed_alphabet = std_unpadded.replace("/", "_")
+    double_padded = std_unpadded + "=="
+    short_key = base64.b64encode(b"\x01" * 16).decode("ascii")
+    long_key = base64.b64encode(b"\x01" * 33).decode("ascii")
+    secret_invalid = "super-secret-malformed-key-material-12345"
+
+    for bad in (
+        "",
+        "   ",
+        f" {std_padded}",
+        f"{std_padded}\n",
+        non_canonical_unpadded,
+        non_canonical_padded,
+        mixed_alphabet,
+        double_padded,
+        short_key,
+        long_key,
+        "g" * 64,
+        secret_invalid,
+    ):
+        monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", bad)
+        with pytest.raises(ChatGPTOAuthMissingError) as caught:
+            validate_auth_environment()
+        if bad.strip():
+            assert bad.strip() not in str(caught.value)
+
+
+def test_deterministic_cross_runtime_aes_256_gcm_vector_and_padded_unpadded_compatibility(monkeypatch, tmp_path):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from codex_as_api.auth import (
+        AUTH_ENCRYPTION_AAD,
+        AUTH_ENCRYPTION_ALG,
+        AUTH_ENCRYPTION_FORMAT,
+        _decrypt_auth_document,
+    )
+
+    key = bytes.fromhex(_VECTOR_KEY_HEX)
+    nonce = bytes.fromhex("000102030405060708090a0b")
+    assert AUTH_ENCRYPTION_AAD == b"codex-as-api-auth-v1"
+    envelope_fixed = {
+        "format": AUTH_ENCRYPTION_FORMAT,
+        "alg": AUTH_ENCRYPTION_ALG,
+        "nonce": "AAECAwQFBgcICQoL",
+        "ciphertext": "PCC3brGNnXbiJfKpi8sbBeKi4ESEWSK3Kb6NpvK6+Wr7d+SjoVHb",
+    }
+    assert _decrypt_auth_document(key, envelope_fixed) == {"auth_mode": "chatgpt"}
+    rust_vector_ct = (
+        "PCC3brGNnXbiJfKpi8sbBeKi4ESEWXNeTAiO4HMaIoh6Ms+fzKRh6yvQEIbt6QoCzDhO73S1gfYd9kl6d5abmq9Voljp80cC"
+        "fyCHX82jLIFc1b0NHQY9Ssff+uId3t+v59org8IzrWn2Q0rdIxBPXYBFEN/O9AfnMCkUV5Vy4SJlGMM2wHqGMeA"
+    )
+    assert _decrypt_auth_document(key, {**envelope_fixed, "ciphertext": rust_vector_ct}) == {
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "access_token": "a.b.c",
+            "account_id": "acct-1",
+            "id_token": "d.e.f",
+            "refresh_token": "rt-1",
+        },
+    }
+    ts_vector_ct = (
+        "PCC3brGNnXbiJfKpi8sbBeKi4ESEWXNeTAiO4HMaIoh6Ms+fzKRh6yvQEIbt6QoCzDwZxzK05LlW2ENTS7aPp8FyrzOgmEgz"
+        "KTfpJ9nGZZhg3IooT002EbeS+oQqh9r3pI4V1OI2qUmral31HgB4KNESO5nasWmoC84ziuWPIWDIO1n03L+vFGyWLOcEshXw"
+        "eIKHYgAhy3jgNKEdlbuwud39+lbYzZYp6VO/yZb0y+jX96xzpdga20fz4rUUo8WWYCTVjmK2s6cVbPGUzmyv4YIKlwQQMZjd"
+        "U/j+mDUn5J8tAe6Ng1lJTTAA22H6eDYC/enwRNNZwNZeBTVG6N8Lt126gsjLmQIHWboLTdhJclit17Ci9sez6QZOPmR8l/0d"
+        "dFqJI8+c/C7mcAgcO/HntPGFNS0gzf1/8FVacuBZA9ChzE1k/QQv3JO4SUw2mncN+kOAyvZwxjl7+S8ovdN7ti1iqpO8MiPl"
+        "U8bDAbuXA0vnkmoXmq5ppb3fFr2/NC0f0+ajreh1/u2DDYPs5O2yCv7qf+qruqhCHCbA"
+    )
+    ts_path = tmp_path / "ts_vector.json"
+    ts_path.write_text(json.dumps({**envelope_fixed, "ciphertext": ts_vector_ct}), encoding="utf-8")
+    monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", _VECTOR_KEY_HEX)
+    ts_loaded = load_token_data(ts_path)
+    assert ts_loaded.account_id == "acct-vector-1"
+    assert ts_loaded.refresh_token == "rt-vector-1"
+    # Padded ('==') and unpadded standard base64 ciphertext must both decode cleanly
+    ct_40 = AESGCM(key).encrypt(nonce, b'{"auth_mode": "chatgpt"}', AUTH_ENCRYPTION_AAD)
+    padded_ct_40 = base64.b64encode(ct_40).decode("ascii")
+    assert padded_ct_40.endswith("==")
+    assert _decrypt_auth_document(key, {**envelope_fixed, "ciphertext": padded_ct_40}) == {"auth_mode": "chatgpt"}
+    assert _decrypt_auth_document(key, {**envelope_fixed, "ciphertext": padded_ct_40.rstrip("=")}) == {
+        "auth_mode": "chatgpt"
+    }
+
+    # Wrong AAD ciphertext must fail closed
+    wrong_aad_ct = AESGCM(key).encrypt(nonce, b'{"auth_mode":"chatgpt"}', b"wrong-aad")
+    with pytest.raises(ChatGPTOAuthMissingError):
+        _decrypt_auth_document(
+            key,
+            {
+                **envelope_fixed,
+                "ciphertext": base64.b64encode(wrong_aad_ct).rstrip(b"=").decode("ascii"),
+            },
+        )
+
+    # Full token store deterministic vector round-trip via load_token_data
+    plain_path = tmp_path / "plain.json"
+    monkeypatch.delenv("CODEX_AS_API_ENCRYPTION_KEY", raising=False)
+    # Build valid JWT auth document
+    claims = {"exp": 9999999999, "https://api.openai.com/auth": {"chatgpt_account_id": "acc-vec"}}
+    jwt = _jwt_with_raw_payload(json.dumps(claims))
+    doc = {
+        "auth_mode": "chatgpt",
+        "tokens": {"access_token": jwt, "refresh_token": "rt-vec", "id_token": jwt},
+    }
+    ct_full = AESGCM(key).encrypt(nonce, json.dumps(doc).encode("utf-8"), AUTH_ENCRYPTION_AAD)
+    plain_path.write_text(
+        json.dumps(
+            {
+                "format": AUTH_ENCRYPTION_FORMAT,
+                "alg": AUTH_ENCRYPTION_ALG,
+                "nonce": base64.b64encode(nonce).rstrip(b"=").decode("ascii"),
+                "ciphertext": base64.b64encode(ct_full).decode("ascii"),  # padded standard base64
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", _VECTOR_KEY_HEX)
+    loaded = load_token_data(plain_path)
+    assert loaded.account_id == "acc-vec"
+    assert loaded.refresh_token == "rt-vec"
+
+
+def test_encrypted_envelope_rejects_malformed_shapes_missing_key_and_wrong_key(monkeypatch, auth_json_factory):
+    from codex_as_api.auth import AUTH_ENCRYPTION_ALG, AUTH_ENCRYPTION_FORMAT, local_auth_status
+
+    auth_path = auth_json_factory(account_id="acc-enc", refresh_token="rt-secret-999")
+    monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", _VECTOR_KEY_HEX)
+    # First load migrates plaintext to encrypted envelope
+    token = load_token_data(auth_path)
+    assert token.account_id == "acc-enc"
+    raw_on_disk = auth_path.read_text(encoding="utf-8")
+    assert "rt-secret-999" not in raw_on_disk
+    envelope = json.loads(raw_on_disk)
+    assert set(envelope) == {"format", "alg", "nonce", "ciphertext"}
+    assert envelope["format"] == AUTH_ENCRYPTION_FORMAT
+    assert envelope["alg"] == AUTH_ENCRYPTION_ALG
+    assert "=" not in envelope["nonce"]
+    assert "=" not in envelope["ciphertext"]
+
+    # Unset key fails closed without writing plaintext fallback
+    monkeypatch.delenv("CODEX_AS_API_ENCRYPTION_KEY", raising=False)
+    with pytest.raises(ChatGPTOAuthMissingError) as missing_err:
+        load_token_data(auth_path)
+    assert "CODEX_AS_API_ENCRYPTION_KEY" in str(missing_err.value)
+    assert local_auth_status(auth_path) == "reauthentication_required"
+    assert auth_path.read_text(encoding="utf-8") == raw_on_disk
+
+    # Wrong key fails closed without leaking key or tokens
+    wrong_key_hex = "ff" * 32
+    monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", wrong_key_hex)
+    with pytest.raises(ChatGPTOAuthMissingError) as wrong_err:
+        load_token_data(auth_path)
+    assert wrong_key_hex not in str(wrong_err.value)
+    assert local_auth_status(auth_path) == "reauthentication_required"
+    assert auth_path.read_text(encoding="utf-8") == raw_on_disk
+
+    # Malformed env key fails closed even when auth file is plaintext!
+    plain_path = auth_json_factory(account_id="acc-plain")
+    monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", "malformed-secret-key")
+    with pytest.raises(ChatGPTOAuthMissingError) as bad_env_err:
+        load_token_data(plain_path)
+    assert "malformed-secret-key" not in str(bad_env_err.value)
+    assert local_auth_status(plain_path) == "reauthentication_required"
+
+    # Envelope structural rejections: unsupported format, extra keys, short nonce, short ciphertext
+    monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", _VECTOR_KEY_HEX)
+    for bad_envelope in (
+        {
+            "format": "codex-as-api-auth-encrypted-v2",
+            "alg": "AES-256-GCM",
+            "nonce": "AAECAwQFBgcICQoL",
+            "ciphertext": envelope["ciphertext"],
+        },
+        {**envelope, "alg": "AES-128-GCM"},
+        {**envelope, "extra": True},
+        {
+            "format": AUTH_ENCRYPTION_FORMAT,
+            "alg": AUTH_ENCRYPTION_ALG,
+            "nonce": "AAEC",
+            "ciphertext": envelope["ciphertext"],
+        },
+        {
+            "format": AUTH_ENCRYPTION_FORMAT,
+            "alg": AUTH_ENCRYPTION_ALG,
+            "nonce": envelope["nonce"],
+            "ciphertext": "AAECAwQFBgcICQoL",
+        },
+        {"format": "unknown-only"},
+    ):
+        auth_path.write_text(json.dumps(bad_envelope), encoding="utf-8")
+        with pytest.raises(ChatGPTOAuthMissingError):
+            load_token_data(auth_path)
+        assert local_auth_status(auth_path) == "reauthentication_required"
+
+
+def test_local_auth_status_validates_without_migrating_plaintext_disk(monkeypatch, auth_json_factory, tmp_path):
+    from codex_as_api.auth import local_auth_status
+
+    assert local_auth_status(tmp_path / "nonexistent.json") == "unauthenticated"
+    auth_path = auth_json_factory(account_id="acc-readonly", refresh_token="rt-readonly")
+    original_bytes = auth_path.read_bytes()
+    monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", _VECTOR_KEY_HEX)
+    assert local_auth_status(auth_path) == "authenticated"
+    # Must NOT have migrated plaintext file on disk!
+    assert auth_path.read_bytes() == original_bytes
+    assert "format" not in json.loads(auth_path.read_text(encoding="utf-8"))
+
+    # Now load_token_data DOES migrate disk to encrypted, and local_auth_status still succeeds
+    load_token_data(auth_path)
+    assert json.loads(auth_path.read_text(encoding="utf-8"))["format"] == "codex-as-api-auth-encrypted-v1"
+    assert local_auth_status(auth_path) == "authenticated"
+
+
+def test_plaintext_migration_rechecks_under_write_lock_to_avoid_clobbering_concurrent_login(
+    monkeypatch, auth_json_factory, make_jwt
+):
+    from codex_as_api.auth import _write_lock, commit_login
+
+    auth_path = auth_json_factory(account_id="acc-old", refresh_token="rt-old")
+    monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", _VECTOR_KEY_HEX)
+
+    lock = _write_lock(auth_path)
+    entered_first_read = threading.Event()
+    allow_migration = threading.Event()
+    orig_read = pathlib.Path.read_text
+    read_count = 0
+
+    def hooked_read_text(self, *args, **kwargs):
+        nonlocal read_count
+        result = orig_read(self, *args, **kwargs)
+        if self == auth_path:
+            read_count += 1
+            if read_count == 1:
+                entered_first_read.set()
+                allow_migration.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(pathlib.Path, "read_text", hooked_read_text)
+    results: list[object] = []
+
+    def reader_worker():
+        results.append(load_token_data(auth_path))
+
+    t = threading.Thread(target=reader_worker)
+    t.start()
+    assert entered_first_read.wait(timeout=5)
+    # Concurrent login commits a new encrypted credential while reader is paused before _write_lock!
+    new_claims = {"exp": 9999999999, "https://api.openai.com/auth": {"chatgpt_account_id": "acc-new"}}
+    new_jwt = make_jwt(new_claims)
+    assert commit_login(auth_path, {"access_token": new_jwt, "refresh_token": "rt-new", "id_token": new_jwt}) is True
+    committed_disk = auth_path.read_text(encoding="utf-8")
+    assert not lock.locked()
+    allow_migration.set()
+    t.join(timeout=5)
+
+    assert len(results) == 1
+    # Reader must return the new token and MUST NOT have overwritten the newly committed encrypted file!
+    assert results[0].account_id == "acc-new"
+    assert results[0].refresh_token == "rt-new"
+    assert auth_path.read_text(encoding="utf-8") == committed_disk
+
+
+def test_commit_login_and_refresh_token_round_trip_with_encrypted_store(monkeypatch, tmp_path, make_jwt):
+    from codex_as_api.auth import AUTH_ENCRYPTION_FORMAT, commit_login
+
+    monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", _VECTOR_KEY_HEX)
+    auth_path = tmp_path / "enc_store" / "auth.json"
+    auth_claim = {"https://api.openai.com/auth": {"chatgpt_account_id": "acc-rt"}}
+    initial_access = make_jwt({"exp": int(time.time()) + 60, **auth_claim})
+    initial_id = make_jwt({"exp": 9999999999, **auth_claim})
+    assert commit_login(
+        auth_path,
+        {"access_token": initial_access, "refresh_token": "refresh-before", "id_token": initial_id},
+    ) is True
+    first_envelope = json.loads(auth_path.read_text(encoding="utf-8"))
+    assert first_envelope["format"] == AUTH_ENCRYPTION_FORMAT
+    assert "refresh-before" not in auth_path.read_text(encoding="utf-8")
+
+    refreshed_access = make_jwt({"exp": 9999999999, "https://api.openai.com/auth": {"chatgpt_account_id": "acc-rt"}})
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            req_body = json.loads(self.rfile.read(length))
+            assert req_body["refresh_token"] == "refresh-before"
+            resp = json.dumps(
+                {"access_token": refreshed_access, "refresh_token": "refresh-after", "id_token": initial_id}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, _format, *args):  # noqa: ANN001
+            del args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE", f"http://127.0.0.1:{server.server_port}/oauth/token")
+        updated = refresh_token(auth_path)
+        assert updated.access_token == refreshed_access
+        assert updated.refresh_token == "refresh-after"
+        second_raw = auth_path.read_text(encoding="utf-8")
+        assert "refresh-after" not in second_raw
+        second_envelope = json.loads(second_raw)
+        assert second_envelope["format"] == AUTH_ENCRYPTION_FORMAT
+        assert second_envelope["nonce"] != first_envelope["nonce"]
+        reloaded = load_token_data(auth_path)
+        assert reloaded.refresh_token == "refresh-after"
+        assert reloaded.access_token == refreshed_access
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

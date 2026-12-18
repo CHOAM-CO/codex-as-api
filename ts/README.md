@@ -32,6 +32,14 @@ The store accepts a nested `tokens` object with `auth_mode` equal to `chatgpt`,
 `null`, or absent. External `chatgptAuthTokens` files require a host refresh
 bridge and are rejected rather than being refreshed or rewritten.
 
+Set `CODEX_AS_API_ENCRYPTION_KEY` to a 32-byte key (64-character hex or strict
+base64/base64url, such as `openssl rand -base64 32`) to encrypt `auth.json` at
+rest with AES-256-GCM (`codex-as-api-auth-encrypted-v1`, wire-compatible across
+Python, Rust, and TypeScript). When set, new logins and token refreshes write
+the encrypted envelope and existing valid plaintext stores migrate on first
+authenticated load (`GET /auth/status` remains read-only). A missing, wrong, or
+malformed key fails closed with no plaintext fallback.
+
 ## Install and run
 
 ```bash
@@ -42,9 +50,7 @@ codex-as-api
 The server listens on `127.0.0.1:18080` by default.
 
 Model membership and capabilities come only from the authenticated Codex
-`/models` response. `GET /v1/models` returns the current fresh catalog; no
-bundled or stale model fallback is shipped. `/health` returns `503` unless OAuth,
-catalog refresh, and effective-model resolution are ready.
+`/models` response. `GET /v1/models` returns the current fresh catalog (including `created`, `reasoning.supported_efforts`, and `supports_reasoning`), and `GET /v1/models/{id}` retrieves a single catalog entry or returns `404 model_not_found`; no bundled, stale, or synthetic model entries are shipped. On `/v1/chat/completions`, `max_tokens` and `max_completion_tokens` are validated as positive integer compatibility hints, usage includes `completion_tokens_details.reasoning_tokens` when reported upstream, and browser-extension origins (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`) receive CORS headers on API routes (never on `/auth` or `/auth/*`). `/health` returns `503` unless OAuth, catalog refresh, and effective-model resolution are ready.
 
 `/v1/messages/count_tokens` bundles a dependency-free port of official
 `tiktoken` `o200k_base` ordinary encoding, including the Unicode text split,
@@ -80,6 +86,13 @@ last checked with `2.1.220`.
 `CODEX_AS_API_TRANSPORT=auto` uses WebSockets for Chat, Messages and Responses with a session ID or cache key, falling back to HTTP SSE on upgrade failure. Use `ws` to disable fallback or `http` to force HTTP. Keyless requests always use HTTP. The `ChatGPTOAuthProvider` option `transport` overrides the environment.
 
 When settings and history match the last completed turn, only the new input and previous response ID are uploaded. Other requests send full input. Call `provider.close()` at shutdown when embedding the provider.
+
+To route outbound requests through `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` on Node.js (22.15+), set `NODE_USE_ENV_PROXY=1` together with `CODEX_AS_API_TRANSPORT=http` so all upstream traffic uses Node's proxy-aware `fetch` transport rather than direct WebSocket upgrades:
+
+```bash
+NODE_USE_ENV_PROXY=1 CODEX_AS_API_TRANSPORT=http \
+HTTPS_PROXY=http://127.0.0.1:8080 NO_PROXY=localhost,127.0.0.1,::1 codex-as-api
+```
 
 ## Client identity and hidden experimental models
 
@@ -146,6 +159,14 @@ blocks / `thinking_delta` content and the existing `codex_reasoning` extensions.
 Omitted and disabled thinking suppress reasoning output. No signature is
 fabricated. Valid Anthropic thinking history is validated and stripped during
 replay. OpenAI Chat `reasoning_content` remains response-only.
+
+## Audio transcription
+
+`POST /v1/audio/transcriptions` proxies `multipart/form-data` audio uploads to the authenticated Codex `/backend-api/transcribe` endpoint (zero `ffmpeg` or external media dependencies).
+
+- `file` (required): non-empty audio file up to 50 MiB in one of the 5 supported Codex formats: `wav`, `mp3`, `m4a`, `webm`, or `ogg`.
+- `model` (optional compatibility hint): `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, or `whisper-1` (never fabricated in `GET /v1/models`). `gpt-4o-transcribe-diarize` and unknown models return `400`.
+- `response_format` (optional): `json` (default, `{"text": "..."}`) or `text` (`text/plain; charset=utf-8`). Formats requiring timestamps or diarization (`verbose_json`, `srt`, `vtt`, `diarized_json`) and unsupported fields (`language`, `prompt`, `temperature`, `stream`, `timestamp_granularities`, etc.) fail loud with `400`.
 
 ## Realtime voice (ChatGPT Live)
 

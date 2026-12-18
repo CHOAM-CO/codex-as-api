@@ -1,6 +1,5 @@
 use axum::extract::rejection::JsonRejection;
-use axum::extract::Request;
-use axum::extract::{DefaultBodyLimit, OriginalUri, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, OriginalUri, Request, State};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
@@ -18,7 +17,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task;
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::anthropic_adapter::{
     anthropic_request_to_internal, anthropic_request_to_internal_for_model,
@@ -36,6 +34,10 @@ use crate::provider::{
     ChatGPTOAuthProvider, CompactControls, GenerationControls, ProviderError, ResolvedModel,
 };
 use crate::strict_json;
+use crate::transcribe::{
+    self, TranscriptionInputError, TranscriptionResponseFormat,
+    TRANSCRIPTION_REQUEST_BODY_LIMIT_BYTES,
+};
 
 pub const REQUEST_BODY_LIMIT_BYTES: usize = 50 * 1024 * 1024;
 
@@ -1328,22 +1330,103 @@ fn management_router(
         .layer(middleware::from_fn_with_state(key, management_guard))
 }
 
-fn browser_extension_cors() -> CorsLayer {
-    CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(|origin, _| {
-            origin.to_str().is_ok_and(|origin| {
-                origin.starts_with("chrome-extension://")
-                    || origin.starts_with("moz-extension://")
-                    || origin.starts_with("safari-web-extension://")
-            })
-        }))
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers(Any)
-        .expose_headers([
-            HeaderName::from_static("retry-after"),
-            HeaderName::from_static("retry-after-ms"),
-        ])
-        .max_age(Duration::from_secs(600))
+fn is_valid_extension_origin(origin: &str) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    matches!(
+        scheme,
+        "chrome-extension" | "moz-extension" | "safari-web-extension"
+    ) && !authority.is_empty()
+        && authority
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn resolve_cors_allow_headers(headers: &HeaderMap) -> axum::http::HeaderValue {
+    const DEFAULT_ALLOW_HEADERS: &str = "authorization, content-type";
+    let mut values = headers
+        .get_all(axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .iter();
+    let Some(first) = values.next() else {
+        return axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS);
+    };
+    if values.next().is_some() {
+        return axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS);
+    }
+    let Ok(raw) = first.to_str() else {
+        return axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS);
+    };
+    let trimmed = raw.trim_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS);
+    }
+    let valid = trimmed.split(',').all(|part| {
+        let name = part.trim_matches([' ', '\t']);
+        !name.is_empty() && name.is_ascii() && HeaderName::from_bytes(name.as_bytes()).is_ok()
+    });
+    if valid {
+        axum::http::HeaderValue::from_str(trimmed)
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS))
+    } else {
+        axum::http::HeaderValue::from_static(DEFAULT_ALLOW_HEADERS)
+    }
+}
+
+async fn browser_extension_cors(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path == "/auth" || path.starts_with("/auth/") {
+        return next.run(request).await;
+    }
+    let origin = {
+        let mut origins = request.headers().get_all(axum::http::header::ORIGIN).iter();
+        match (origins.next(), origins.next()) {
+            (Some(origin), None) => origin
+                .to_str()
+                .ok()
+                .filter(|value| is_valid_extension_origin(value))
+                .map(|_| origin.clone()),
+            _ => None,
+        }
+    };
+    let Some(origin) = origin else {
+        return next.run(request).await;
+    };
+    if request.method() == Method::OPTIONS {
+        let allow_headers = resolve_cors_allow_headers(request.headers());
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            axum::http::header::VARY,
+            axum::http::HeaderValue::from_static("Origin"),
+        );
+        headers.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(
+            axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+            axum::http::HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        headers.insert(
+            axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+            allow_headers,
+        );
+        headers.insert(
+            axum::http::header::ACCESS_CONTROL_MAX_AGE,
+            axum::http::HeaderValue::from_static("600"),
+        );
+        return response;
+    }
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Origin"),
+    );
+    headers.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        axum::http::HeaderValue::from_static("Retry-After, retry-after-ms"),
+    );
+    response
 }
 
 pub fn create_router(state: AppState) -> Router {
@@ -1362,13 +1445,18 @@ pub fn create_router(state: AppState) -> Router {
         .route("/v1/responses", post(openai_responses))
         .route("/v1/responses/compact", post(openai_responses_compact))
         .route("/v1/images/generations", post(images_generations))
+        .route(
+            "/v1/audio/transcriptions",
+            post(audio_transcriptions)
+                .layer(DefaultBodyLimit::max(TRANSCRIPTION_REQUEST_BODY_LIMIT_BYTES)),
+        )
         .route("/v1/inspect", post(inspect))
         .route("/v1/compact", post(compact))
         .route("/v1/messages/compact", post(compact))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/messages", post(anthropic_messages))
-        .layer(browser_extension_cors())
         .layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT_BYTES))
+        .layer(middleware::from_fn(browser_extension_cors))
         .with_state(state)
         .merge(management)
 }
@@ -4112,6 +4200,75 @@ async fn images_generations(
         "created": chrono::Utc::now().timestamp(),
         "data": data,
     })))
+}
+fn transcription_input_error_response(error: TranscriptionInputError) -> Response {
+    let (status, message) = match error {
+        TranscriptionInputError::UnsupportedMediaType(message) => {
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, message)
+        }
+        TranscriptionInputError::PayloadTooLarge(message) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, message)
+        }
+        TranscriptionInputError::InvalidRequest(message) => (StatusCode::BAD_REQUEST, message),
+    };
+    error_response_with_type(status, message, "invalid_request_error").into_response()
+}
+
+async fn audio_transcriptions(State(state): State<AppState>, request: Request) -> Response {
+    let boundary = match transcribe::validate_multipart_content_type(request.headers()) {
+        Ok(boundary) => boundary,
+        Err(error) => return transcription_input_error_response(error),
+    };
+    let body = match axum::body::Bytes::from_request(request, &()).await {
+        Ok(body) => body,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return error_response_with_type(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds 50 MiB".to_string(),
+                    "invalid_request_error",
+                )
+                .into_response();
+            }
+            return provider_error_response(&ProviderError::InvalidRequest(
+                "failed to read multipart request body".to_string(),
+            ));
+        }
+    };
+    let parsed = match transcribe::parse_transcription_multipart_with_boundary(&boundary, &body) {
+        Ok(parsed) => parsed,
+        Err(error) => return transcription_input_error_response(error),
+    };
+    drop(body);
+
+    let provider = state.provider.clone();
+    let canonical_mime = parsed.canonical_mime;
+    let extension = parsed.extension;
+    let response_format = parsed.response_format;
+    let audio_bytes = parsed.audio_bytes;
+
+    let text = match task::spawn_blocking(move || {
+        provider.transcribe_audio(&audio_bytes, canonical_mime, extension)
+    })
+    .await
+    {
+        Ok(Ok(text)) => text,
+        Ok(Err(error)) => return provider_error_response(&error),
+        Err(error) => return join_error_response(error),
+    };
+
+    match response_format {
+        TranscriptionResponseFormat::Json => Json(json!({"text": text})).into_response(),
+        TranscriptionResponseFormat::Text => (
+            StatusCode::OK,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+            )],
+            text,
+        )
+            .into_response(),
+    }
 }
 
 async fn inspect(
@@ -7880,13 +8037,21 @@ mod tests {
     struct EnvironmentGuard {
         name: &'static str,
         previous: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl EnvironmentGuard {
         fn set(name: &'static str, value: &str) -> Self {
+            let lock = crate::auth::AUTH_PATH_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let previous = std::env::var_os(name);
             std::env::set_var(name, value);
-            Self { name, previous }
+            Self {
+                name,
+                previous,
+                _lock: lock,
+            }
         }
     }
 
@@ -13087,6 +13252,769 @@ mod tests {
         assert_eq!(chat_res.status(), reqwest::StatusCode::BAD_GATEWAY);
         let chat_err: Value = chat_res.json().await.unwrap();
         assert_eq!(chat_err["error"]["type"], "upstream_protocol_error");
+
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+    fn assert_zero_cors_headers(headers: &reqwest::header::HeaderMap) {
+        for name in [
+            "access-control-allow-origin",
+            "access-control-allow-methods",
+            "access-control-allow-headers",
+            "access-control-expose-headers",
+            "access-control-max-age",
+            "access-control-allow-credentials",
+        ] {
+            assert!(
+                headers.get(name).is_none(),
+                "expected zero CORS headers, found {name}: {:?}",
+                headers.get(name)
+            );
+        }
+    }
+
+    type TestMultipartPart<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a [u8]);
+
+    fn build_test_multipart(boundary: &str, parts: &[TestMultipartPart<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, filename, ct, data) in parts {
+            out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            match filename {
+                Some(fname) => out.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{name}\"; filename=\"{fname}\"\r\n"
+                    )
+                    .as_bytes(),
+                ),
+                None => out.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n").as_bytes(),
+                ),
+            }
+            if let Some(ct) = ct {
+                out.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
+            }
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(data);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn browser_extension_cors_preflight_and_inference_enforce_strict_origin_and_isolate_auth() {
+        for valid in [
+            "chrome-extension://abcdefghijklmnop",
+            "moz-extension://12345678-1234-1234-1234-123456789abc",
+            "safari-web-extension://com.example.Extension_1-2",
+        ] {
+            assert!(is_valid_extension_origin(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "null",
+            "https://evil.example",
+            "http://127.0.0.1:18080",
+            "chrome-extension://",
+            "chrome-extension://abc/",
+            "chrome-extension://abc/path",
+            "chrome-extension://abc?x=1",
+            "chrome-extension://abc#frag",
+            "chrome-extension://abc:8080",
+            "chrome-extension://user@abc",
+            "chrome-extension://abc def",
+            " chrome-extension://abc",
+            "CHROME-EXTENSION://abc",
+        ] {
+            assert!(!is_valid_extension_origin(invalid), "{invalid}");
+        }
+
+        let upstream_app = Router::new()
+            .route("/models", get(test_models))
+            .route(
+                "/responses",
+                post(|| async {
+                    let output = json!({
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "ok"}]
+                        }
+                    });
+                    let completed = json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp-cors",
+                            "end_turn": true,
+                            "usage": {
+                                "input_tokens": 3,
+                                "output_tokens": 2,
+                                "total_tokens": 5,
+                                "input_tokens_details": {"cached_tokens": 0}
+                            }
+                        }
+                    });
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {output}\n\ndata: {completed}\n\n"),
+                    )
+                }),
+            );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app).await.unwrap();
+        });
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_url,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        // 1. Valid extension preflight mirrors Access-Control-Request-Headers (never '*').
+        let ext_origin = "chrome-extension://abcdefghijklmnop";
+        let preflight = client
+            .request(reqwest::Method::OPTIONS, format!("{api_url}/v1/chat/completions"))
+            .header("Origin", ext_origin)
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "authorization, content-type")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(preflight.headers().get("vary").unwrap(), "Origin");
+        assert_eq!(
+            preflight.headers().get("access-control-allow-origin").unwrap(),
+            ext_origin
+        );
+        assert_eq!(
+            preflight.headers().get("access-control-allow-methods").unwrap(),
+            "GET, POST, OPTIONS"
+        );
+        assert_eq!(
+            preflight.headers().get("access-control-allow-headers").unwrap(),
+            "authorization, content-type"
+        );
+        assert_eq!(preflight.headers().get("access-control-max-age").unwrap(), "600");
+
+        // Fallback allow-headers when Access-Control-Request-Headers is absent or invalid.
+        let preflight_default = client
+            .request(reqwest::Method::OPTIONS, format!("{api_url}/v1/models"))
+            .header("Origin", "moz-extension://12345678-1234-1234-1234-123456789abc")
+            .header("Access-Control-Request-Headers", "invalid header name")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight_default.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight_default.headers().get("access-control-allow-headers").unwrap(),
+            "authorization, content-type"
+        );
+
+        // 2. GET and POST inference routes attach Vary, Allow-Origin, and Expose-Headers.
+        let safari_origin = "safari-web-extension://com.example.ext_1";
+        let get_models = client
+            .get(format!("{api_url}/v1/models"))
+            .header("Origin", safari_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_models.status(), reqwest::StatusCode::OK);
+        assert_eq!(get_models.headers().get("vary").unwrap(), "Origin");
+        assert_eq!(
+            get_models.headers().get("access-control-allow-origin").unwrap(),
+            safari_origin
+        );
+        assert_eq!(
+            get_models.headers().get("access-control-expose-headers").unwrap(),
+            "Retry-After, retry-after-ms"
+        );
+
+        let post_chat = client
+            .post(format!("{api_url}/v1/chat/completions"))
+            .header("Origin", ext_origin)
+            .json(&json!({
+                "model": "gpt-5.5",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_chat.status(), reqwest::StatusCode::OK);
+        assert_eq!(post_chat.headers().get("vary").unwrap(), "Origin");
+        assert_eq!(
+            post_chat.headers().get("access-control-allow-origin").unwrap(),
+            ext_origin
+        );
+        assert_eq!(
+            post_chat.headers().get("access-control-expose-headers").unwrap(),
+            "Retry-After, retry-after-ms"
+        );
+
+        // 3. Non-extension / malformed / absent Origin emits ZERO CORS headers.
+        let no_origin = client.get(format!("{api_url}/v1/models")).send().await.unwrap();
+        assert_zero_cors_headers(no_origin.headers());
+        for rejected_origin in [
+            "https://evil.example",
+            "null",
+            "chrome-extension://",
+            "chrome-extension://abc/path",
+            "chrome-extension://abc:8080",
+        ] {
+            let opt_resp = client
+                .request(reqwest::Method::OPTIONS, format!("{api_url}/v1/chat/completions"))
+                .header("Origin", rejected_origin)
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(opt_resp.status(), reqwest::StatusCode::NO_CONTENT);
+            assert_zero_cors_headers(opt_resp.headers());
+
+            let get_resp = client
+                .get(format!("{api_url}/v1/models"))
+                .header("Origin", rejected_origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(get_resp.status(), reqwest::StatusCode::OK);
+            assert_zero_cors_headers(get_resp.headers());
+        }
+
+        // 4. /auth/* routes NEVER receive CORS headers even with a valid extension Origin.
+        for (method, path) in [
+            (reqwest::Method::GET, "/auth/status"),
+            (reqwest::Method::POST, "/auth/login"),
+            (reqwest::Method::OPTIONS, "/auth/status"),
+            (reqwest::Method::OPTIONS, "/auth/login"),
+            (reqwest::Method::OPTIONS, "/auth/unknown"),
+        ] {
+            let auth_resp = client
+                .request(method.clone(), format!("{api_url}{path}"))
+                .header("Origin", ext_origin)
+                .header("Access-Control-Request-Headers", "authorization, content-type")
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(auth_resp.status(), reqwest::StatusCode::NO_CONTENT, "{method} {path}");
+            assert_zero_cors_headers(auth_resp.headers());
+        }
+
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_completions_exposes_reasoning_tokens_in_streaming_and_non_streaming_usage() {
+        let upstream_app = Router::new()
+            .route("/models", get(test_models))
+            .route(
+                "/responses",
+                post(|| async {
+                    let delta = json!({
+                        "type": "response.output_text.delta",
+                        "delta": "42"
+                    });
+                    let output = json!({
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "42"}]
+                        }
+                    });
+                    let completed = json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp-reasoning-usage",
+                            "end_turn": true,
+                            "usage": {
+                                "input_tokens": 12,
+                                "output_tokens": 30,
+                                "total_tokens": 42,
+                                "input_tokens_details": {"cached_tokens": 4},
+                                "output_tokens_details": {"reasoning_tokens": 19}
+                            }
+                        }
+                    });
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {delta}\n\ndata: {output}\n\ndata: {completed}\n\n"),
+                    )
+                }),
+            );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app).await.unwrap();
+        });
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_url,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        let non_stream = client
+            .post(format!("{api_url}/v1/chat/completions"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "messages": [{"role": "user", "content": "compute"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(non_stream.status(), reqwest::StatusCode::OK);
+        let non_stream_json: Value = non_stream.json().await.unwrap();
+        assert_eq!(non_stream_json["usage"]["prompt_tokens"], 12);
+        assert_eq!(non_stream_json["usage"]["completion_tokens"], 30);
+        assert_eq!(non_stream_json["usage"]["total_tokens"], 42);
+        assert_eq!(non_stream_json["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        assert_eq!(
+            non_stream_json["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            19
+        );
+
+        let stream_resp = client
+            .post(format!("{api_url}/v1/chat/completions"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "messages": [{"role": "user", "content": "compute"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.status(), reqwest::StatusCode::OK);
+        let events = parse_sse_json_events(&stream_resp.text().await.unwrap());
+        let usage_chunk = events
+            .iter()
+            .find(|chunk| chunk.get("usage").is_some_and(|u| !u.is_null()))
+            .expect("expected final usage SSE chunk");
+        assert_eq!(usage_chunk["usage"]["prompt_tokens"], 12);
+        assert_eq!(usage_chunk["usage"]["completion_tokens"], 30);
+        assert_eq!(usage_chunk["usage"]["total_tokens"], 42);
+        assert_eq!(usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+        assert_eq!(
+            usage_chunk["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            19
+        );
+
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn audio_transcriptions_supports_all_five_formats_url_derivation_and_leaves_models_unchanged() {
+        struct CapturedCall {
+            mime: String,
+            ext: String,
+            bytes: Vec<u8>,
+            has_session_headers: bool,
+        }
+        #[derive(Clone, Default)]
+        struct CapturedTranscribe {
+            calls: Arc<Mutex<Vec<CapturedCall>>>,
+        }
+        let captured = CapturedTranscribe::default();
+        let captured_for_route = captured.clone();
+        let upstream_app = Router::new()
+            .route("/backend-api/codex/models", get(test_models))
+            .route(
+                "/backend-api/transcribe",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let captured = captured_for_route.clone();
+                    async move {
+                        assert_eq!(headers.get("originator").unwrap(), "codex_cli_rs");
+                        assert_eq!(headers.get("accept").unwrap(), "application/json");
+                        assert_eq!(headers.get("chatgpt-account-id").unwrap(), "account-id");
+                        assert!(headers.get("authorization").unwrap().to_str().unwrap().starts_with("Bearer "));
+                        let has_session_headers = headers.contains_key("session-id")
+                            || headers.contains_key("thread-id")
+                            || headers.contains_key("x-client-request-id");
+                        let boundary = transcribe::validate_multipart_content_type(&headers).unwrap();
+                        let parsed = transcribe::parse_transcription_multipart_with_boundary(&boundary, &body).unwrap();
+                        assert_eq!(parsed.model, None);
+                        let body_str = String::from_utf8_lossy(&body);
+                        let expected_filename = format!("filename=\"audio.{}\"", parsed.extension);
+                        assert!(body_str.contains(&expected_filename), "{body_str}");
+                        captured.calls.lock().unwrap().push(CapturedCall {
+                            mime: parsed.canonical_mime.to_string(),
+                            ext: parsed.extension.to_string(),
+                            bytes: parsed.audio_bytes,
+                            has_session_headers,
+                        });
+                        Json(json!({"text": "official codex transcript"}))
+                    }
+                })
+                .layer(DefaultBodyLimit::max(60 * 1024 * 1024)),
+            );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_codex_base = format!(
+            "http://{}/backend-api/codex",
+            upstream_listener.local_addr().unwrap()
+        );
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app).await.unwrap();
+        });
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_codex_base,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        // Verify all 5 official formats, canonical forwarding, model allowlist, json & text formats, and CORS.
+        let format_cases = [
+            ("sample.wav", Some("audio/x-wav"), "audio/wav", "wav", Some("gpt-4o-transcribe"), None),
+            ("sample.mp3", Some("audio/mp3"), "audio/mpeg", "mp3", Some("gpt-4o-mini-transcribe"), Some("json")),
+            ("sample.m4a", Some("audio/x-m4a"), "audio/mp4", "m4a", Some("whisper-1"), Some("text")),
+            ("sample.webm", Some("video/webm"), "audio/webm", "webm", None, Some("json")),
+            ("sample.ogg", Some("application/ogg"), "audio/ogg", "ogg", None, Some("text")),
+        ];
+        let binary_sample = b"RIFF\x00\x01\xfe\xff\r\naudio-bytes";
+        let ext_origin = "chrome-extension://abcdefghijklmnop";
+        for (fname, part_ct, expected_mime, expected_ext, model_opt, resp_fmt_opt) in format_cases {
+            let mut parts: Vec<TestMultipartPart<'_>> = vec![(
+                "file",
+                Some(fname),
+                part_ct,
+                binary_sample,
+            )];
+            if let Some(m) = model_opt {
+                parts.push(("model", None, None, m.as_bytes()));
+            }
+            if let Some(rf) = resp_fmt_opt {
+                parts.push(("response_format", None, None, rf.as_bytes()));
+            }
+            let body = build_test_multipart("codexTestBoundary", &parts);
+            let resp = client
+                .post(format!("{api_url}/v1/audio/transcriptions"))
+                .header("Origin", ext_origin)
+                .header("Content-Type", "multipart/form-data; boundary=codexTestBoundary")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "{fname}");
+            assert_eq!(resp.headers().get("access-control-allow-origin").unwrap(), ext_origin);
+            if resp_fmt_opt == Some("text") {
+                assert_eq!(
+                    resp.headers().get("content-type").unwrap(),
+                    "text/plain; charset=utf-8"
+                );
+                assert_eq!(resp.text().await.unwrap(), "official codex transcript");
+            } else {
+                assert!(resp.headers().get("content-type").unwrap().to_str().unwrap().starts_with("application/json"));
+                let payload: Value = resp.json().await.unwrap();
+                assert_eq!(payload, json!({"text": "official codex transcript"}));
+            }
+            let last = captured.calls.lock().unwrap().pop().unwrap();
+            assert_eq!(last.mime, expected_mime);
+            assert_eq!(last.ext, expected_ext);
+            assert_eq!(last.bytes, binary_sample);
+            assert!(!last.has_session_headers, "transcription request must not send session headers");
+        }
+
+        // Verify GET /v1/models NEVER injects audio transcription models.
+        let models_resp = client.get(format!("{api_url}/v1/models")).send().await.unwrap();
+        assert_eq!(models_resp.status(), reqwest::StatusCode::OK);
+        let models_json: Value = models_resp.json().await.unwrap();
+        let ids: Vec<&str> = models_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        for forbidden in [
+            "gpt-4o-transcribe",
+            "gpt-4o-mini-transcribe",
+            "whisper-1",
+            "gpt-4o-transcribe-diarize",
+        ] {
+            assert!(!ids.contains(&forbidden), "GET /v1/models must not inject {forbidden}");
+        }
+
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn audio_transcriptions_rejects_invalid_inputs_and_enforces_route_specific_body_limits() {
+        let upstream_app = Router::new()
+            .route("/models", get(test_models))
+            .route(
+                "/transcribe",
+                post(|_body: Bytes| async { Json(json!({"text": "ok"})) })
+                    .layer(DefaultBodyLimit::max(60 * 1024 * 1024)),
+            );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app).await.unwrap();
+        });
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_url,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let endpoint = format!("{api_url}/v1/audio/transcriptions");
+
+        // 415 on non-multipart Content-Type.
+        let non_mp = client
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .body(r#"{"file":"x"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(non_mp.status(), reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let non_mp_err: Value = non_mp.json().await.unwrap();
+        assert_eq!(non_mp_err["error"]["message"], "request Content-Type must be multipart/form-data");
+
+        // 400 on empty file, MIME/ext mismatch, unsupported formats (flac/aac), bad model, bad response_format, unsupported fields.
+        let invalid_cases: Vec<Vec<TestMultipartPart<'_>>> = vec![
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"")],
+            vec![("file", Some("a.wav"), Some("audio/mpeg"), b"123")],
+            vec![("file", Some("a.flac"), Some("audio/flac"), b"123")],
+            vec![("file", Some("a.aac"), Some("audio/aac"), b"123")],
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("model", None, None, b"gpt-4o-transcribe-diarize")],
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("model", None, None, b"unknown-audio-model")],
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("response_format", None, None, b"srt")],
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("response_format", None, None, b"vtt")],
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("response_format", None, None, b"verbose_json")],
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("response_format", None, None, b"diarized_json")],
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("language", None, None, b"en")],
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("prompt", None, None, b"hint")],
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("stream", None, None, b"true")],
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("temperature", None, None, b"0")],
+            vec![("file", Some("a.wav"), Some("audio/wav"), b"123"), ("timestamp_granularities[]", None, None, b"word")],
+        ];
+        for (idx, parts) in invalid_cases.iter().enumerate() {
+            let body = build_test_multipart("bnd", parts);
+            let resp = client
+                .post(&endpoint)
+                .header("Content-Type", "multipart/form-data; boundary=bnd")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "case {idx}");
+            let payload: Value = resp.json().await.unwrap();
+            assert_eq!(payload["error"]["type"], "invalid_request_error");
+        }
+
+        // Exact 50 MiB file succeeds (total HTTP body > 50 MiB, within 50 MiB + 64 KiB).
+        let exact_50_mib = vec![b'a'; 50 * 1024 * 1024];
+        let exact_body = build_test_multipart(
+            "bnd50",
+            &[("file", Some("max.wav"), Some("audio/wav"), &exact_50_mib)],
+        );
+        assert!(exact_body.len() > REQUEST_BODY_LIMIT_BYTES);
+        let ok_50 = client
+            .post(&endpoint)
+            .header("Content-Type", "multipart/form-data; boundary=bnd50")
+            .body(exact_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_50.status(), reqwest::StatusCode::OK);
+
+        // 50 MiB + 1 byte audio file (within 50 MiB + 64 KiB outer limit) -> 413 "audio file exceeds 50 MiB".
+        let over_file = vec![b'a'; 50 * 1024 * 1024 + 1];
+        let over_file_body = build_test_multipart(
+            "bnd50",
+            &[("file", Some("over.wav"), Some("audio/wav"), &over_file)],
+        );
+        assert!(over_file_body.len() <= TRANSCRIPTION_REQUEST_BODY_LIMIT_BYTES);
+        let resp_413_file = client
+            .post(&endpoint)
+            .header("Content-Type", "multipart/form-data; boundary=bnd50")
+            .body(over_file_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_413_file.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        let err_413_file: Value = resp_413_file.json().await.unwrap();
+        assert_eq!(err_413_file["error"]["message"], "audio file exceeds 50 MiB");
+
+        // Outer HTTP body > 50 MiB + 64 KiB -> 413 "request body exceeds 50 MiB".
+        let over_outer = vec![b'a'; TRANSCRIPTION_REQUEST_BODY_LIMIT_BYTES + 1];
+        let resp_413_outer = client
+            .post(&endpoint)
+            .header("Content-Type", "multipart/form-data; boundary=bnd50")
+            .body(over_outer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_413_outer.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        let err_413_outer: Value = resp_413_outer.json().await.unwrap();
+        assert_eq!(err_413_outer["error"]["message"], "request body exceeds 50 MiB");
+
+        // JSON routes remain capped at 50 MiB (50 MiB + 1 KiB rejected with 413).
+        let json_over_50 = vec![b' '; REQUEST_BODY_LIMIT_BYTES + 1024];
+        let json_413 = client
+            .post(format!("{api_url}/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .body(json_over_50)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(json_413.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn audio_transcriptions_refreshes_once_on_401_and_enforces_64kib_and_strict_json() {
+        #[derive(Clone)]
+        struct TranscribeUpstreamState {
+            mode: Arc<Mutex<String>>,
+            transcribe_auths: Arc<Mutex<Vec<String>>>,
+            refresh_calls: Arc<AtomicUsize>,
+        }
+        let state = TranscribeUpstreamState {
+            mode: Arc::new(Mutex::new("unauthorized_once".to_string())),
+            transcribe_auths: Arc::new(Mutex::new(Vec::new())),
+            refresh_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        use base64::Engine;
+        let refreshed_access = format!(
+            "header.{}.signature",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"account-id"},"sub":"refreshed"}"#
+            )
+        );
+        let refreshed_for_token = refreshed_access.clone();
+        let state_for_transcribe = state.clone();
+        let state_for_token = state.clone();
+        let upstream_app = Router::new()
+            .route("/models", get(test_models))
+            .route(
+                "/token",
+                post(move || {
+                    let state = state_for_token.clone();
+                    let access = refreshed_for_token.clone();
+                    async move {
+                        state.refresh_calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"access_token": access}))
+                    }
+                }),
+            )
+            .route(
+                "/transcribe",
+                post(move |headers: HeaderMap| {
+                    let state = state_for_transcribe.clone();
+                    async move {
+                        let auth_hdr = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        state.transcribe_auths.lock().unwrap().push(auth_hdr);
+                        let mode = state.mode.lock().unwrap().clone();
+                        match mode.as_str() {
+                            "unauthorized_once" => {
+                                *state.mode.lock().unwrap() = "ok".to_string();
+                                (StatusCode::UNAUTHORIZED, "expired token").into_response()
+                            }
+                            "ok" => Json(json!({"text": "recovered after refresh"})).into_response(),
+                            "rate_limit" => (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(reqwest::header::RETRY_AFTER, "9")],
+                                "slow down",
+                            )
+                                .into_response(),
+                            "oversized" => {
+                                let secret_transcript = "S".repeat(65 * 1024);
+                                (StatusCode::OK, format!("{{\"text\":\"{secret_transcript}\"}}"))
+                                    .into_response()
+                            }
+                            "malformed_json" => {
+                                (StatusCode::OK, "not-valid-json-private-transcript").into_response()
+                            }
+                            "missing_text" => {
+                                (StatusCode::OK, r#"{"unexpected":"private-transcript"}"#)
+                                    .into_response()
+                            }
+                            "non_string_text" => {
+                                (StatusCode::OK, r#"{"text":12345}"#).into_response()
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }),
+            );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app).await.unwrap();
+        });
+        let _refresh_guard = EnvironmentGuard::set(
+            crate::auth::REFRESH_URL_OVERRIDE_ENV,
+            &format!("{upstream_url}/token"),
+        );
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_url,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let send_wav = || {
+            let body = build_test_multipart(
+                "bndRetry",
+                &[("file", Some("clip.wav"), Some("audio/wav"), b"RIFFdata")],
+            );
+            client
+                .post(format!("{api_url}/v1/audio/transcriptions"))
+                .header("Content-Type", "multipart/form-data; boundary=bndRetry")
+                .body(body)
+                .send()
+        };
+
+        // 1. 401 -> refresh once -> 200.
+        let retry_ok = send_wav().await.unwrap();
+        assert_eq!(retry_ok.status(), reqwest::StatusCode::OK);
+        let retry_json: Value = retry_ok.json().await.unwrap();
+        assert_eq!(retry_json, json!({"text": "recovered after refresh"}));
+        assert_eq!(state.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.transcribe_auths.lock().unwrap().len(), 2);
+        assert_eq!(
+            state.transcribe_auths.lock().unwrap()[1],
+            format!("Bearer {refreshed_access}")
+        );
+
+        // 2. 429 preserves Retry-After header.
+        *state.mode.lock().unwrap() = "rate_limit".to_string();
+        let rate_limited = send_wav().await.unwrap();
+        assert_eq!(rate_limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(rate_limited.headers().get("retry-after").unwrap(), "9");
+
+        // 3. >64 KiB upstream response and malformed/invalid JSON -> 502 without leaking transcript.
+        for bad_mode in ["oversized", "malformed_json", "missing_text", "non_string_text"] {
+            *state.mode.lock().unwrap() = bad_mode.to_string();
+            let bad_resp = send_wav().await.unwrap();
+            assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_GATEWAY, "{bad_mode}");
+            let err_text = bad_resp.text().await.unwrap();
+            assert!(!err_text.contains("private-transcript"), "{bad_mode}: {err_text}");
+            assert!(!err_text.contains(&"S".repeat(32)), "{bad_mode}: {err_text}");
+            let err_json: Value = serde_json::from_str(&err_text).unwrap();
+            assert_eq!(err_json["error"]["type"], "upstream_protocol_error");
+        }
 
         api_handle.abort();
         upstream_handle.abort();

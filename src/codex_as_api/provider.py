@@ -13,6 +13,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
@@ -342,6 +343,27 @@ def _normalize_base_url(value: str) -> str:
         raise ValueError("base_url must be an HTTP(S) URL without credentials, query, or fragment")
     return value.rstrip("/")
 
+MAX_TRANSCRIBE_RESPONSE_BYTES = 64 * 1024
+
+
+def _derive_transcribe_url(base_url: str) -> str:
+    base = base_url.rstrip("/")
+    if base.endswith("/codex"):
+        base = base[: -len("/codex")]
+    elif (
+        base in {"https://chatgpt.com", "https://chat.openai.com"}
+        or base.startswith(
+            (
+                "https://chatgpt.com/",
+                "https://chatgpt.com:",
+                "https://chat.openai.com/",
+                "https://chat.openai.com:",
+            )
+        )
+    ) and "/backend-api" not in base:
+        base = f"{base}/backend-api"
+    return f"{base}/transcribe"
+
 
 def _validate_header_token(value: str, field: str) -> str:
     if not isinstance(value, str) or not value or not all("!" <= char <= "~" for char in value):
@@ -363,28 +385,40 @@ def _response_socket(response: Any) -> Any | None:
     return None
 
 
-def _read_response_before_deadline(response: Any, deadline: float) -> bytes:
+def _read_response_before_deadline(response: Any, deadline: float, *, max_bytes: int | None = None) -> bytes:
     sock = _response_socket(response)
     read1 = getattr(response, "read1", None)
     if sock is None or not callable(read1):
-        body = response.read()
+        if max_bytes is None:
+            body = cast(bytes, response.read())
+        else:
+            try:
+                body = cast(bytes, response.read(max_bytes + 1))
+            except TypeError:
+                body = cast(bytes, response.read())
         if time.monotonic() >= deadline:
             raise TimeoutError("upstream response body exceeded its total deadline")
-        return cast(bytes, body)
+        if max_bytes is not None and len(body) > max_bytes:
+            raise ChatGPTOAuthProtocolError("ChatGPT OAuth transcription response exceeded 64 KiB")
+        return body
 
     chunks: list[bytes] = []
+    total_read = 0
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("upstream response body exceeded its total deadline")
         sock.settimeout(remaining)
-        chunk = read1(64 * 1024)
+        read_size = 64 * 1024 if max_bytes is None else min(64 * 1024, max_bytes + 1 - total_read)
+        chunk = cast(bytes, read1(read_size))
         if not chunk:
             return b"".join(chunks)
+        total_read += len(chunk)
+        if max_bytes is not None and total_read > max_bytes:
+            raise ChatGPTOAuthProtocolError("ChatGPT OAuth transcription response exceeded 64 KiB")
         chunks.append(chunk)
         if callable(getattr(response, "isclosed", None)) and response.isclosed():
             return b"".join(chunks)
-
 
 def _http_error_body(
     exc: urllib.error.HTTPError,
@@ -2124,6 +2158,97 @@ class ChatGPTOAuthProvider:
                 ) from exc
         raise AssertionError("unreachable ChatGPT OAuth request retry state")
 
+    def transcribe_audio(self, audio_bytes: bytes, canonical_mime: str, extension: str) -> str:
+        url = _derive_transcribe_url(self.base_url)
+        boundary = str(uuid.uuid4())
+        preamble = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="audio.{extension}"\r\n'
+            f"Content-Type: {canonical_mime}\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        epilogue = f"\r\n--{boundary}--\r\n".encode("ascii")
+        multipart_body = preamble + audio_bytes + epilogue
+        content_type = f"multipart/form-data; boundary={boundary}"
+
+        token_values: tuple[str | None, ...] = (None,)
+        resolved_client_version = self._resolve_client_version()
+        token = token_for_request(self.auth_json_path)
+        initial_account_id = token.account_id
+        for attempt in range(2):
+            headers = self._headers(token, client_version=resolved_client_version)
+            headers["Content-Type"] = content_type
+            headers["Accept"] = "application/json"
+            token_values = (token.access_token, token.refresh_token, token.id_token, token.account_id)
+            req = urllib.request.Request(
+                url,
+                data=multipart_body,
+                headers=headers,
+                method="POST",
+            )
+            deadline = time.monotonic() + self.timeout
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("ChatGPT OAuth transcribe request exceeded its total deadline")
+                with _urlopen_no_redirect(req, timeout=remaining) as response:
+                    resp_headers = getattr(response, "headers", None)
+                    if resp_headers is not None:
+                        raw_cl = resp_headers.get("Content-Length")
+                        if raw_cl is not None:
+                            try:
+                                if int(raw_cl) > MAX_TRANSCRIBE_RESPONSE_BYTES:
+                                    raise ChatGPTOAuthProtocolError(
+                                        "ChatGPT OAuth transcription response exceeded 64 KiB"
+                                    )
+                            except ValueError:
+                                pass
+                    raw = _read_response_before_deadline(
+                        response,
+                        deadline,
+                        max_bytes=MAX_TRANSCRIBE_RESPONSE_BYTES,
+                    )
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 and attempt == 0:
+                    exc.close()
+                    token = refresh_after_unauthorized(token)
+                    if token.account_id != initial_account_id:
+                        raise ChatGPTOAuthRefreshError(
+                            "authenticated account changed during transcription token refresh"
+                        ) from exc
+                    continue
+                redacted = _http_error_body(exc, token_values, deadline=deadline)
+                raise ChatGPTOAuthUpstreamError(
+                    exc.code,
+                    f"ChatGPT OAuth request failed: HTTP {exc.code}: {redacted}",
+                    exc.headers.get("Retry-After") if exc.headers else None,
+                ) from exc
+            except ChatGPTOAuthError:
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                raise ChatGPTOAuthUpstreamError(
+                    None,
+                    f"ChatGPT OAuth transport failed: {redact_text(str(exc), *token_values)}",
+                ) from exc
+
+            try:
+                parsed = strict_json_loads(raw)
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ChatGPTOAuthProtocolError(
+                    "ChatGPT OAuth transcription response must be valid JSON"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise ChatGPTOAuthProtocolError(
+                    "ChatGPT OAuth transcription response must be a JSON object"
+                )
+            text = parsed.get("text")
+            if not isinstance(text, str):
+                raise ChatGPTOAuthProtocolError(
+                    "ChatGPT OAuth transcription response is missing string text"
+                )
+            return text
+        raise AssertionError("unreachable ChatGPT OAuth transcribe retry state")
+
 
 def _validate_non_empty_string(value: object, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
@@ -3806,12 +3931,22 @@ def _usage_from_response(value: Any) -> Usage | None:
                 token_details["cache_write_tokens"],
                 "cache_write_tokens",
             )
+    output_details = value.get("output_tokens_details")
+    if output_details is not None and not isinstance(output_details, dict):
+        raise ChatGPTOAuthProtocolError("response usage output_tokens_details must be an object or null")
+    reasoning_tokens = None
+    if isinstance(output_details, dict) and output_details.get("reasoning_tokens") is not None:
+        reasoning_tokens = _usage_integer(
+            output_details["reasoning_tokens"],
+            "reasoning_tokens",
+        )
     return Usage(
         prompt_tokens=prompt,
         completion_tokens=completion,
         total_tokens=total,
         cached_tokens=cached_tokens,
         cache_write_tokens=cache_write_tokens,
+        reasoning_tokens=reasoning_tokens,
     )
 
 

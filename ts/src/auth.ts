@@ -18,6 +18,11 @@ const CHATGPT_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const DEFAULT_AUTH_PATH = "~/.codex-as-api/auth.json";
 const DEFAULT_REFRESH_URL = "https://auth.openai.com/oauth/token";
 const REFRESH_URL_OVERRIDE_ENV = "CODEX_REFRESH_TOKEN_URL_OVERRIDE";
+export const ENCRYPTION_KEY_ENV = "CODEX_AS_API_ENCRYPTION_KEY";
+const AUTH_ENCRYPTION_FORMAT = "codex-as-api-auth-encrypted-v1";
+const AUTH_ENCRYPTION_ALG = "AES-256-GCM";
+const AUTH_ENCRYPTION_AAD = Buffer.from("codex-as-api-auth-v1", "utf8");
+const AUTH_ENVELOPE_KEYS = new Set(["format", "alg", "nonce", "ciphertext"]);
 const REFRESH_WINDOW_MS = 5 * 60 * 1000;
 const refreshFlights = new Map<string, Promise<ChatGPTTokenData>>();
 const UNSUPPORTED_ROOT_CREDENTIAL_FIELDS = [
@@ -231,6 +236,40 @@ function refreshEndpointFromEnvironment(): string {
 
 export function validateAuthEnvironment(): void {
   refreshEndpointFromEnvironment();
+  encryptionKeyFromEnvironment();
+}
+
+function encryptionKeyFromEnvironment(): Buffer | null {
+  const raw = process.env[ENCRYPTION_KEY_ENV];
+  if (raw === undefined) return null;
+  return parseEncryptionKey(raw);
+}
+
+function parseEncryptionKey(raw: string): Buffer {
+  if (raw.length === 0 || raw !== raw.trim()) {
+    throw new ChatGPTOAuthError(
+      `${ENCRYPTION_KEY_ENV} must not be empty or contain surrounding whitespace`,
+    );
+  }
+  if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+    return Buffer.from(raw, "hex");
+  }
+  if (/^[A-Za-z0-9+/]{43}=?$/.test(raw)) {
+    const padded = raw.length === 43 ? `${raw}=` : raw;
+    const decoded = Buffer.from(padded, "base64");
+    if (decoded.length === 32 && decoded.toString("base64") === padded) {
+      return decoded;
+    }
+  } else if (/^[A-Za-z0-9_-]{43}=?$/.test(raw)) {
+    const unpadded = raw.length === 44 ? raw.slice(0, -1) : raw;
+    const decoded = Buffer.from(unpadded, "base64url");
+    if (decoded.length === 32 && decoded.toString("base64url") === unpadded) {
+      return decoded;
+    }
+  }
+  throw new ChatGPTOAuthError(
+    `${ENCRYPTION_KEY_ENV} must be a base64 or 64-character hex value that decodes to 32 bytes`,
+  );
 }
 
 function jwtClaims(jwt: string): Record<string, unknown> {
@@ -318,6 +357,115 @@ export function redactText(text: string, ...values: (string | null | undefined)[
 
 export function loadTokenData(authJsonPath?: string | null): ChatGPTTokenData {
   const authPath = resolveAuthPath(authJsonPath !== undefined ? (authJsonPath ?? null) : undefined);
+  const doc = readAuthDocument(authPath);
+  const token = tokenDataFromDocument(doc.data, authPath);
+  if (!doc.encrypted && encryptionKeyFromEnvironment() != null) {
+    writeAuthJson(authPath, doc.data as Record<string, unknown>);
+  }
+  return token;
+}
+
+function decodeStrictStandardBase64(value: string): Buffer | null {
+  if (value.length === 0) return null;
+  if (value.includes("=")) {
+    if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={1,2}$/.test(value)) {
+      return null;
+    }
+    const decoded = Buffer.from(value, "base64");
+    return decoded.toString("base64") === value ? decoded : null;
+  }
+  if (value.length % 4 === 1 || !/^[A-Za-z0-9+/]+$/.test(value)) {
+    return null;
+  }
+  const decoded = Buffer.from(value, "base64");
+  return decoded.toString("base64").replace(/=+$/, "") === value ? decoded : null;
+}
+
+function encryptAuthDocument(
+  key: Buffer,
+  data: Record<string, unknown>,
+): Record<string, string> {
+  const nonce = crypto.randomBytes(12);
+  const plaintext = Buffer.from(JSON.stringify(data), "utf8");
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, nonce);
+  cipher.setAAD(AUTH_ENCRYPTION_AAD);
+  const encrypted = Buffer.concat([
+    cipher.update(plaintext),
+    cipher.final(),
+    cipher.getAuthTag(),
+  ]);
+  return {
+    format: AUTH_ENCRYPTION_FORMAT,
+    alg: AUTH_ENCRYPTION_ALG,
+    nonce: nonce.toString("base64").replace(/=+$/, ""),
+    ciphertext: encrypted.toString("base64").replace(/=+$/, ""),
+  };
+}
+
+function decryptAuthDocument(
+  key: Buffer,
+  envelope: Record<string, unknown>,
+): unknown {
+  if (
+    envelope["format"] !== AUTH_ENCRYPTION_FORMAT
+    || envelope["alg"] !== AUTH_ENCRYPTION_ALG
+    || Object.keys(envelope).some((k) => !AUTH_ENVELOPE_KEYS.has(k))
+  ) {
+    throw new ChatGPTOAuthError("encrypted auth file has an unsupported format");
+  }
+  const nonceText = envelope["nonce"];
+  if (typeof nonceText !== "string") {
+    throw new ChatGPTOAuthError("encrypted auth file is missing nonce");
+  }
+  const ciphertextText = envelope["ciphertext"];
+  if (typeof ciphertextText !== "string") {
+    throw new ChatGPTOAuthError("encrypted auth file is missing ciphertext");
+  }
+  const nonceBytes = decodeStrictStandardBase64(nonceText);
+  if (nonceBytes === null || nonceBytes.length !== 12) {
+    throw new ChatGPTOAuthError("encrypted auth file nonce is invalid");
+  }
+  const ciphertextBytes = decodeStrictStandardBase64(ciphertextText);
+  if (ciphertextBytes === null || ciphertextBytes.length < 16) {
+    throw new ChatGPTOAuthError("encrypted auth file ciphertext is invalid");
+  }
+  let plaintextBytes: Buffer;
+  try {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, nonceBytes);
+    decipher.setAAD(AUTH_ENCRYPTION_AAD);
+    decipher.setAuthTag(ciphertextBytes.subarray(ciphertextBytes.length - 16));
+    plaintextBytes = Buffer.concat([
+      decipher.update(ciphertextBytes.subarray(0, ciphertextBytes.length - 16)),
+      decipher.final(),
+    ]);
+  } catch {
+    throw new ChatGPTOAuthError(`failed to decrypt auth file; check ${ENCRYPTION_KEY_ENV}`);
+  }
+  let plaintext: string;
+  try {
+    plaintext = decodeUtf8Strict(plaintextBytes);
+  } catch {
+    throw new ChatGPTOAuthError("decrypted auth file is not valid UTF-8");
+  }
+  let decrypted: unknown;
+  try {
+    decrypted = parseJsonStrict(plaintext);
+  } catch {
+    throw new ChatGPTOAuthError("decrypted auth file is invalid JSON");
+  }
+  if (
+    typeof decrypted === "object"
+    && decrypted !== null
+    && !Array.isArray(decrypted)
+    && Object.hasOwn(decrypted, "format")
+  ) {
+    throw new ChatGPTOAuthError("decrypted auth file has an unsupported format");
+  }
+  return decrypted;
+}
+
+function readAuthDocument(authPath: string): { data: unknown; encrypted: boolean } {
+  const key = encryptionKeyFromEnvironment();
   let rawBytes: Buffer;
   try {
     rawBytes = fs.readFileSync(authPath);
@@ -333,13 +481,32 @@ export function loadTokenData(authJsonPath?: string | null): ChatGPTTokenData {
   } catch {
     throw new ChatGPTOAuthError("ChatGPT OAuth auth file is not valid UTF-8");
   }
-  let data: unknown;
+  let parsed: unknown;
   try {
-    data = parseJsonStrict(raw);
+    parsed = parseJsonStrict(raw);
   } catch {
     throw new ChatGPTOAuthError("ChatGPT OAuth auth file is invalid JSON");
   }
-  return tokenDataFromDocument(data, authPath);
+  if (
+    typeof parsed === "object"
+    && parsed !== null
+    && !Array.isArray(parsed)
+    && Object.hasOwn(parsed, "format")
+  ) {
+    const record = parsed as Record<string, unknown>;
+    if (
+      record["format"] !== AUTH_ENCRYPTION_FORMAT
+      || record["alg"] !== AUTH_ENCRYPTION_ALG
+      || Object.keys(record).some((k) => !AUTH_ENVELOPE_KEYS.has(k))
+    ) {
+      throw new ChatGPTOAuthError("encrypted auth file has an unsupported format");
+    }
+    if (key === null) {
+      throw new ChatGPTOAuthError(`encrypted auth file requires ${ENCRYPTION_KEY_ENV}`);
+    }
+    return { data: decryptAuthDocument(key, record), encrypted: true };
+  }
+  return { data: parsed, encrypted: false };
 }
 
 function tokenDataFromDocument(data: unknown, authPath: string): ChatGPTTokenData {
@@ -522,7 +689,8 @@ export function localAuthStatus(authJsonPath?: string | null): "authenticated" |
     return "reauthentication_required";
   }
   try {
-    loadTokenData(authPath);
+    const doc = readAuthDocument(authPath);
+    tokenDataFromDocument(doc.data, authPath);
     return "authenticated";
   } catch {
     return "reauthentication_required";
@@ -572,10 +740,12 @@ export function commitLoginCredentials(
 const NO_WRITE_FAILURE = Symbol("no auth write failure");
 
 function writeAuthJson(filePath: string, data: Record<string, unknown>, onRename?: () => void, beforeReplace?: () => void): void {
+  const encryptionKey = encryptionKeyFromEnvironment();
+  const document = encryptionKey != null ? encryptAuthDocument(encryptionKey, data) : data;
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmp = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomUUID()}`);
-  const payload = JSON.stringify(data, null, 2) + "\n";
+  const payload = JSON.stringify(document, null, 2) + "\n";
   const fd = fs.openSync(tmp, "wx", 0o600);
   let failure: unknown = NO_WRITE_FAILURE;
   try {
@@ -792,8 +962,7 @@ async function performRefresh(
   let data: Record<string, unknown>;
   let parsed: unknown;
   try {
-    const raw = decodeUtf8Strict(fs.readFileSync(current.auth_path));
-    parsed = parseJsonStrict(raw);
+    parsed = readAuthDocument(current.auth_path).data;
   } catch (err) {
     throw new Error("failed to re-read ChatGPT OAuth auth file", { cause: err });
   }

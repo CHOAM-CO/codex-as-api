@@ -15,6 +15,9 @@ import {
   refreshAfterUnauthorized,
   tokenForRequest,
   validateAuthEnvironment,
+  commitLoginCredentials,
+  localAuthStatus,
+  ENCRYPTION_KEY_ENV,
   ChatGPTOAuthError,
   ChatGPTOAuthMissingError,
   ChatGPTOAuthProtocolError,
@@ -1529,6 +1532,282 @@ describe("OAuth refresh coordination", () => {
       }
       restoreOpen();
       fs.rmSync(dir, { recursive: true });
+    }
+  });
+});
+
+function withEncryptionKey<T>(value: string | undefined, callback: () => T): T {
+  const previous = process.env[ENCRYPTION_KEY_ENV];
+  if (value === undefined) delete process.env[ENCRYPTION_KEY_ENV];
+  else process.env[ENCRYPTION_KEY_ENV] = value;
+  try {
+    return callback();
+  } finally {
+    if (previous === undefined) delete process.env[ENCRYPTION_KEY_ENV];
+    else process.env[ENCRYPTION_KEY_ENV] = previous;
+  }
+}
+
+describe("encrypted OAuth credential store (CODEX_AS_API_ENCRYPTION_KEY)", () => {
+  const VECTOR_KEY_HEX = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+  const VECTOR_KEY_BUF = Buffer.from(VECTOR_KEY_HEX, "hex");
+
+  it("decrypts deterministic cross-runtime AES-256-GCM vector (unpadded and padded standard base64)", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auth-enc-vector-"));
+    try {
+      const unpaddedEnvelope = {
+        format: "codex-as-api-auth-encrypted-v1",
+        alg: "AES-256-GCM",
+        nonce: "AAECAwQFBgcICQoL",
+        ciphertext:
+          "PCC3brGNnXbiJfKpi8sbBeKi4ESEWXNeTAiO4HMaIoh6Ms+fzKRh6yvQEIbt6QoCzDwZxzK05LlW2ENTS7aPp8FyrzOgmEgzKTfpJ9nGZZhg3IooT002EbeS+oQqh9r3pI4V1OI2qUmral31HgB4KNESO5nasWmoC84ziuWPIWDIO1n03L+vFGyWLOcEshXweIKHYgAhy3jgNKEdlbuwud39+lbYzZYp6VO/yZb0y+jX96xzpdga20fz4rUUo8WWYCTVjmK2s6cVbPGUzmyv4YIKlwQQMZjdU/j+mDUn5J8tAe6Ng1lJTTAA22H6eDYC/enwRNNZwNZeBTVG6N8Lt126gsjLmQIHWboLTdhJclit17Ci9sez6QZOPmR8l/0ddFqJI8+c/C7mcAgcO/HntPGFNS0gzf1/8FVacuBZA9ChzE1k/QQv3JO4SUw2mncN+kOAyvZwxjl7+S8ovdN7ti1iqpO8MiPlU8bDAbuXA0vnkmoXmq5ppb3fFr2/NC0f0+ajreh1/u2DDYPs5O2yCv7qf+qruqhCHCbA",
+      };
+      const filePath = writeAuthJson(dir, unpaddedEnvelope);
+      withEncryptionKey(VECTOR_KEY_HEX, () => {
+        const loaded = loadTokenData(filePath);
+        assert.equal(loaded.account_id, "acct-vector-1");
+        assert.equal(loaded.refresh_token, "rt-vector-1");
+      });
+
+      // Also verify padded standard base64 ciphertext (% 3 === 1 -> "==" padding)
+      const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "acct-vec" } };
+      const doc = {
+        auth_mode: "chatgpt",
+        tokens: {
+          access_token: makeJwt(claims),
+          refresh_token: "rt-vec12",
+          id_token: makeJwt(claims),
+          account_id: "acct-vec",
+        },
+      };
+      const nonce = Buffer.from("000102030405060708090a0b", "hex");
+      const cipher = crypto.createCipheriv("aes-256-gcm", VECTOR_KEY_BUF, nonce);
+      cipher.setAAD(Buffer.from("codex-as-api-auth-v1", "utf8"));
+      const ct = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(doc), "utf8")), cipher.final(), cipher.getAuthTag()]);
+      assert.equal(ct.toString("base64").endsWith("=="), true);
+      writeAuthJson(dir, {
+        format: "codex-as-api-auth-encrypted-v1",
+        alg: "AES-256-GCM",
+        nonce: nonce.toString("base64"),
+        ciphertext: ct.toString("base64"),
+      });
+      withEncryptionKey(VECTOR_KEY_HEX.toUpperCase(), () => {
+        const loaded = loadTokenData(filePath);
+        assert.equal(loaded.account_id, "acct-vec");
+        assert.equal(loaded.refresh_token, "rt-vec12");
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts 64-char hex, standard base64, and base64url 32-byte keys, and rejects malformed keys without leaking them", () => {
+    // Key bytes chosen to exercise '+' and '/' in standard base64 vs '-' and '_' in base64url
+    const keyBytes = Buffer.alloc(32, 0xfb);
+    keyBytes[0] = 0xff;
+    const stdPadded = keyBytes.toString("base64");
+    const stdUnpadded = stdPadded.slice(0, -1);
+    const urlUnpadded = keyBytes.toString("base64url");
+    const urlPadded = `${urlUnpadded}=`;
+    assert.equal(stdUnpadded.includes("+") || stdUnpadded.includes("/"), true);
+    assert.equal(urlUnpadded.includes("-") || urlUnpadded.includes("_"), true);
+
+    for (const validKey of [keyBytes.toString("hex"), keyBytes.toString("hex").toUpperCase(), stdPadded, stdUnpadded, urlPadded, urlUnpadded]) {
+      withEncryptionKey(validKey, () => {
+        validateAuthEnvironment();
+      });
+    }
+
+    const nonCanonicalTrailingBitsUnpadded = `${"A".repeat(42)}B`;
+    const nonCanonicalTrailingBitsPadded = `${"A".repeat(42)}B=`;
+    const mixedAlphabet = `${stdUnpadded.slice(0, 20)}${urlUnpadded.slice(20)}`;
+    const doublePadded = `${"A".repeat(42)}==`;
+    const shortKey = Buffer.alloc(16, 7).toString("base64");
+    const longKey = Buffer.alloc(33, 7).toString("base64");
+    const secretLookingInvalid = "super-secret-invalid-key-material-9999";
+
+    for (const badKey of [
+      "",
+      "   ",
+      ` ${stdPadded}`,
+      `${stdPadded}\n`,
+      nonCanonicalTrailingBitsUnpadded,
+      nonCanonicalTrailingBitsPadded,
+      mixedAlphabet,
+      doublePadded,
+      shortKey,
+      longKey,
+      `${"0".repeat(63)}g`,
+      secretLookingInvalid,
+    ]) {
+      withEncryptionKey(badKey, () => {
+        assert.throws(
+          () => validateAuthEnvironment(),
+          (err: unknown) => {
+            assert.ok(err instanceof ChatGPTOAuthError);
+            if (badKey.trim().length >= 4) {
+              assert.equal(err.message.includes(badKey.trim()), false);
+            }
+            return true;
+          },
+        );
+      });
+    }
+  });
+
+  it("encrypts login writes with fresh nonces, keeps localAuthStatus read-only, and migrates plaintext on loadTokenData", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auth-enc-migrate-"));
+    try {
+      const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "acct-migrate" } };
+      const grant = {
+        access_token: makeJwt(claims),
+        refresh_token: "refresh-secret-migrate",
+        id_token: makeJwt(claims),
+      };
+      const encStore = path.join(dir, "encrypted", "auth.json");
+      withEncryptionKey(VECTOR_KEY_HEX, () => {
+        commitLoginCredentials(encStore, grant);
+        const firstDisk = JSON.parse(fs.readFileSync(encStore, "utf8")) as Record<string, string>;
+        commitLoginCredentials(encStore, grant);
+        const secondDisk = JSON.parse(fs.readFileSync(encStore, "utf8")) as Record<string, string>;
+        assert.deepEqual(Object.keys(firstDisk).sort(), ["alg", "ciphertext", "format", "nonce"]);
+        assert.equal(firstDisk.format, "codex-as-api-auth-encrypted-v1");
+        assert.equal(firstDisk.alg, "AES-256-GCM");
+        assert.notEqual(firstDisk.nonce, secondDisk.nonce);
+        assert.notEqual(firstDisk.ciphertext, secondDisk.ciphertext);
+        const rawText = fs.readFileSync(encStore, "utf8");
+        assert.equal(rawText.includes("refresh-secret-migrate"), false);
+        assert.equal(rawText.includes(grant.access_token), false);
+        if (process.platform !== "win32") {
+          assert.equal(fs.statSync(encStore).mode & 0o777, 0o600);
+        }
+      });
+
+      // Plaintext store: localAuthStatus must NOT migrate disk, while loadTokenData MUST migrate disk.
+      const plainStore = writeAuthJson(path.join(dir, "plain"), {
+        auth_mode: "chatgpt",
+        tokens: grant,
+      });
+      const beforeBytes = fs.readFileSync(plainStore);
+      withEncryptionKey(VECTOR_KEY_HEX, () => {
+        assert.equal(localAuthStatus(plainStore), "authenticated");
+        assert.deepEqual(fs.readFileSync(plainStore), beforeBytes);
+
+        const token = loadTokenData(plainStore);
+        assert.equal(token.account_id, "acct-migrate");
+        const migrated = JSON.parse(fs.readFileSync(plainStore, "utf8")) as Record<string, unknown>;
+        assert.equal(migrated.format, "codex-as-api-auth-encrypted-v1");
+        assert.equal(fs.readFileSync(plainStore, "utf8").includes("refresh-secret-migrate"), false);
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on missing/wrong/malformed keys and malformed envelopes", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auth-enc-failclosed-"));
+    try {
+      const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "acct-closed" } };
+      const store = path.join(dir, "auth.json");
+      withEncryptionKey(VECTOR_KEY_HEX, () => {
+        commitLoginCredentials(store, {
+          access_token: makeJwt(claims),
+          refresh_token: "refresh-secret-closed",
+          id_token: makeJwt(claims),
+        });
+      });
+      const validEnvelope = JSON.parse(fs.readFileSync(store, "utf8")) as Record<string, string>;
+
+      // Missing key
+      withEncryptionKey(undefined, () => {
+        assert.throws(() => loadTokenData(store), /requires CODEX_AS_API_ENCRYPTION_KEY/);
+        assert.equal(isAuthLocallyAvailable(store), false);
+        assert.equal(localAuthStatus(store), "reauthentication_required");
+      });
+
+      // Wrong key
+      const wrongKey = "ff".repeat(32);
+      withEncryptionKey(wrongKey, () => {
+        assert.throws(() => loadTokenData(store), /failed to decrypt auth file/);
+        assert.equal(isAuthLocallyAvailable(store), false);
+        assert.equal(localAuthStatus(store), "reauthentication_required");
+      });
+
+      // Malformed key fails closed even when auth.json on disk is plaintext!
+      const plainStore = writeAuthJson(path.join(dir, "plain"), {
+        auth_mode: "chatgpt",
+        tokens: {
+          access_token: makeJwt(claims),
+          refresh_token: "rt",
+          id_token: makeJwt(claims),
+        },
+      });
+      withEncryptionKey("malformed-key", () => {
+        assert.throws(() => loadTokenData(plainStore), ChatGPTOAuthError);
+        assert.equal(localAuthStatus(plainStore), "reauthentication_required");
+      });
+
+      // Envelope tampering / strict base64 / own "format" detection / extra root keys
+      const badEnvelopes: Record<string, unknown>[] = [
+        { format: "codex-as-api-auth-encrypted-v2", alg: "AES-256-GCM", nonce: validEnvelope.nonce, ciphertext: validEnvelope.ciphertext },
+        { format: null },
+        { ...validEnvelope, alg: "AES-128-GCM" },
+        { ...validEnvelope, extra: true },
+        { format: validEnvelope.format, alg: validEnvelope.alg, ciphertext: validEnvelope.ciphertext },
+        { format: validEnvelope.format, alg: validEnvelope.alg, nonce: validEnvelope.nonce },
+        { ...validEnvelope, nonce: "short" },
+        { ...validEnvelope, nonce: `${validEnvelope.nonce}==` },
+        { ...validEnvelope, nonce: validEnvelope.nonce.replace(/\+/g, "-").replace(/\//g, "_") + "!" },
+        { ...validEnvelope, ciphertext: "AAAAAAAAAAAAAAAA" }, // 12 bytes < 16 byte tag
+        { ...validEnvelope, ciphertext: `${validEnvelope.ciphertext}$` },
+      ];
+      withEncryptionKey(VECTOR_KEY_HEX, () => {
+        for (const bad of badEnvelopes) {
+          const badPath = writeAuthJson(path.join(dir, "bad"), bad);
+          assert.throws(() => loadTokenData(badPath), ChatGPTOAuthError);
+          assert.equal(localAuthStatus(badPath), "reauthentication_required");
+        }
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("round-trips token refresh on an encrypted credential store", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auth-enc-refresh-"));
+    const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "acct-enc-refresh" } };
+    const store = path.join(dir, "auth.json");
+    const previousFetch = globalThis.fetch;
+    const previousKey = process.env[ENCRYPTION_KEY_ENV];
+    process.env[ENCRYPTION_KEY_ENV] = VECTOR_KEY_HEX;
+    try {
+      commitLoginCredentials(store, {
+        access_token: makeJwt({ exp: 1, ...claims }),
+        refresh_token: "refresh-before",
+        id_token: makeJwt(claims),
+      });
+      const beforeEnvelope = JSON.parse(fs.readFileSync(store, "utf8")) as Record<string, string>;
+      const newAccess = makeJwt({ exp: 9_999_999_999, ...claims });
+      globalThis.fetch = async () => new Response(JSON.stringify({
+        access_token: newAccess,
+        refresh_token: "refresh-after",
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+
+      const refreshed = await refreshToken(store);
+      assert.equal(refreshed.access_token, newAccess);
+      assert.equal(refreshed.refresh_token, "refresh-after");
+      const afterRaw = fs.readFileSync(store, "utf8");
+      assert.equal(afterRaw.includes("refresh-after"), false);
+      assert.equal(afterRaw.includes(newAccess), false);
+      const afterEnvelope = JSON.parse(afterRaw) as Record<string, string>;
+      assert.equal(afterEnvelope.format, "codex-as-api-auth-encrypted-v1");
+      assert.notEqual(afterEnvelope.nonce, beforeEnvelope.nonce);
+      assert.equal(loadTokenData(store).refresh_token, "refresh-after");
+    } finally {
+      globalThis.fetch = previousFetch;
+      if (previousKey === undefined) delete process.env[ENCRYPTION_KEY_ENV];
+      else process.env[ENCRYPTION_KEY_ENV] = previousKey;
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

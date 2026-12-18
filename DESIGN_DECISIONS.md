@@ -281,3 +281,35 @@ stream usage, display handling, and disabled-thinking effort mapping.
 The release requires the same request/response policies in Python, TypeScript,
 and Rust, plus a smoke test through Scheherazade's installed engine serializer
 and SSE consumer. A successful reviewer report is not a substitute for tests.
+
+## D-006 — Encrypted OAuth store, OpenAI client compatibility, and official Codex audio transcription (1.1.0)
+
+Status: APPROVED FOR IMPLEMENTATION (2026-12-18)
+
+### Evidence
+
+User words, verbatim:
+
+> 7번 -> 바로 머지 ㅇㅇ 다만 이것도 검토 및 정렬은 맞춰야해. 외부인 PR은 항상 이상한거 없나 빡세게 검토
+> 8,9번 -> 파이썬/타입스크립트/러스트 동작 맞춰서 테스트 통과하면 머지
+> 10/11번 -> 외부에 맞추는 PR은 안돼. 공식 코덱스 쪽 구현만 우리가 따로 업데이트 해서 1.1.0으로 내겠다 + 타 패키지 의존성을 별도 포맷 호환을 위해 덕지덕지 붙이는건 지양하고 있으니 이 PR은 반려하겠다고 코멘트 달아줘. 실제 작업도 그렇게 하면 되고. 1.1.0 준비해보자
+
+### Decision
+
+- **Optional AES-256-GCM credential-store encryption (Python, TypeScript, and Rust)**:
+  When `CODEX_AS_API_ENCRYPTION_KEY` is set to a 32-byte key (64-character hex or strict base64/base64url), all three runtimes encrypt and decrypt `auth.json` using the shared `codex-as-api-auth-encrypted-v1` (`AES-256-GCM`, AAD `codex-as-api-auth-v1`, 12-byte random nonce) envelope, migrate plaintext files safely under lock on read, keep `GET /auth/status` read-only, validate the key at startup and read time, and fail closed without writing plaintext or echoing key material.
+- **OpenAI client compatibility & model retrieval (amending D-003, all three runtimes)**:
+  - Accept positive-integer `max_tokens` and `max_completion_tokens` (and explicit `null`) on `POST /v1/chat/completions` as validated compatibility hints without forwarding them to the private Codex transport. Other unsupported OpenAI controls (`temperature`, `top_p`, etc.) and `/v1/responses` / `/v1/compact` remain fail-loud.
+  - Include `created` (Unix seconds), `reasoning.supported_efforts`, `reasoning.default_effort`, and `supports_reasoning` in `GET /v1/models`, and add `GET /v1/models/{id}` (authenticated live catalog lookup, `404 model_not_found` for unknown IDs).
+  - Expose upstream `output_tokens_details.reasoning_tokens` as `completion_tokens_details.reasoning_tokens` on both streaming and non-streaming `/v1/chat/completions`.
+  - Allow browser-extension-only CORS (`chrome-extension://`, `moz-extension://`, `safari-web-extension://` with strict authority validation), mirroring validated `Access-Control-Request-Headers` on `OPTIONS` preflight (so `Authorization` succeeds under WHATWG Fetch) and exposing `Retry-After` / `retry-after-ms`. Never attach CORS headers to `/auth/*` management routes or non-extension origins.
+- **Official Codex CLI audio transcription (`POST /v1/audio/transcriptions`, all three runtimes)**:
+  - Align directly with official OpenAI Codex CLI (`codex-rs/backend-client/src/client.rs` -> `POST https://chatgpt.com/backend-api/transcribe`, single multipart `file` part, redirects disabled, 2-attempt `401` refresh, bounded 64 KiB JSON `{"text": "..."}` response).
+  - Zero external binary dependencies (no `ffmpeg`) and zero third-party multipart dependencies; enforce exact 5 Codex audio formats (`wav`, `mp3`, `m4a`, `webm`, `ogg`, up to 50 MiB).
+  - Accept only `response_format` of `json` (default) or `text` and optional `model` compatibility hints (`gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1`) without injecting synthetic audio models into `GET /v1/models`. Fail loud (`400`) on unsupported fields (`language`, `prompt`, `temperature`, `stream`, `timestamp_granularities`, etc.), unsupported formats, and fabricated formats (`verbose_json`, `srt`, `vtt`, `diarized_json`).
+
+### Rejected Alternatives
+
+- Pulling in external `ffmpeg` or third-party router shims (`cx/transcribe`, 11 hardcoded aliases, synthetic SSE streaming, or synthetic SRT/VTT duration fabrication).
+- Applying `Access-Control-Allow-Headers: *` (fails WHATWG Fetch `Authorization` preflight) or exposing `/auth/*` management endpoints to CORS.
+

@@ -9,7 +9,7 @@ Use ChatGPT / Codex OAuth as a local OpenAI-compatible API server.
 
 ## Features
 
-- **OpenAI & Anthropic compatible** — Responses (`/v1/responses`, `/v1/responses/compact`), Chat Completions, Messages, and `GET /v1/models` with model retrieval by ID
+- **OpenAI & Anthropic compatible** — Responses (`/v1/responses`, `/v1/responses/compact`), Chat Completions, Messages, Audio Transcriptions (`/v1/audio/transcriptions`), and `GET /v1/models` with model retrieval by ID
 - **Claude Code ready** — use Codex models directly from Claude Code CLI
 - **Streaming** — full SSE streaming for both OpenAI and Anthropic protocols
 - **Tool calling** — function calls, tool results, and parallel tool calls
@@ -228,18 +228,23 @@ Environment variables (Python, Rust, and TypeScript):
 | `CODEX_AS_API_AUTH_PATH` | `CODEX_AS_API_HOME/auth.json`, else `~/.codex-as-api/auth.json` | Explicit application-owned OAuth store path; not an import command |
 | `CODEX_AS_API_HOME` | `~/.codex-as-api` | Application-owned credential directory |
 | `CODEX_AS_API_ADMIN_KEY` | unset (management disabled) | Independent bearer key for `/auth/*`; never use an OAuth token as this key |
-| `CODEX_AS_API_ENCRYPTION_KEY` | unset (plaintext store) | Rust: optional 32-byte key (base64 or 64-character hex) for AES-256-GCM encryption of the OAuth store |
+| `CODEX_AS_API_ENCRYPTION_KEY` | unset (plaintext store) | Optional 32-byte key (base64 or 64-character hex) for AES-256-GCM encryption of the OAuth store (Python, TypeScript, and Rust) |
 | `CODEX_AS_API_RESPONSES_LITE` | `auto` | Responses Lite mode: `auto`, `on`, or `off` |
 | `CODEX_AS_API_CODEX_METADATA` | `off` | Add Codex-style per-turn `client_metadata` and related backend headers |
 | `CODEX_HOME` | `~/.codex` | Optional Codex model/config discovery only; never used to find credentials |
 
 ### Proxy environment variables
 
-The Rust server uses the standard HTTP proxy variables for outbound requests
-to OpenAI and the npm registry. Set `HTTPS_PROXY` or `HTTP_PROXY` for a proxy
-URL, or `ALL_PROXY` as a fallback for any scheme without a specific setting.
-Lowercase names are accepted too. `NO_PROXY` is a comma-separated bypass list
-for hostnames, IP addresses and CIDR ranges. For example:
+The Rust server uses the standard HTTP proxy variables (`HTTPS_PROXY`,
+`HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY`, including lowercase names and CIDR
+ranges in `NO_PROXY`) for outbound requests to OpenAI and the npm registry.
+Python honors `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` (hostnames, exact
+IPs, and domain suffixes; standard `urllib.request` routes ignore `ALL_PROXY`
+and CIDR entries in `NO_PROXY`, while `httpx` login routes honor all four).
+TypeScript requires Node `>=22.15` with `NODE_USE_ENV_PROXY=1` (or
+`--use-env-proxy`) for `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` on HTTP requests
+and `CODEX_AS_API_TRANSPORT=http`, because `ws` WebSocket connections do not
+read proxy environment variables. For example:
 
 ```bash
 HTTPS_PROXY=http://127.0.0.1:8080 ALL_PROXY=http://127.0.0.1:8080 \
@@ -250,18 +255,19 @@ The server's own listener is unaffected: it binds to `CODEX_AS_API_HOST` and
 `CODEX_AS_API_PORT` as usual. Loopback requests stay local when loopback
 addresses are present in `NO_PROXY`, which is the default in the example above.
 
-### Encryption at rest (Rust)
+### Encryption at rest
 
-The Rust server encrypts the OAuth credential store with AES-256-GCM when
+All three servers (Python, TypeScript, and Rust) encrypt the OAuth credential
+store with AES-256-GCM using the same interoperable envelope format when
 `CODEX_AS_API_ENCRYPTION_KEY` is set. The key must decode to 32 bytes as base64
 or 64-character hex, for example with `openssl rand -base64 32`. Keep the key in
 the server environment, not in the credential file.
 
 When the key is set, new logins and token refreshes are encrypted automatically
-and existing plaintext credential files are encrypted on first read. When an
-encrypted store is present, the server decrypts it automatically for each
-request. A missing or wrong key makes the encrypted store unavailable and the
-API reports that credentials are unavailable; no plaintext fallback is written.
+and existing plaintext credential files are encrypted on first read (while
+`GET /auth/status` remains read-only). When an encrypted store is present, any
+of the three servers decrypts it automatically for each request. A missing,
+malformed, or wrong key fails closed without writing plaintext.
 
 ```bash
 CODEX_AS_API_ENCRYPTION_KEY="$(openssl rand -base64 32)" codex-as-api
@@ -537,6 +543,20 @@ curl http://localhost:18080/v1/images/generations \
     "prompt": "a futuristic city at sunset",
     "size": "auto"
   }'
+```
+
+### `POST /v1/audio/transcriptions`
+
+Transcribes an audio upload through the official ChatGPT / Codex backend transcription endpoint (`POST /backend-api/transcribe`), matching official Codex CLI without external binary dependencies such as `ffmpeg`. Supported identically in Python, TypeScript, and Rust.
+
+- **Request**: `multipart/form-data` with a required `file` part (`1` byte to `50 MiB`) in one of Codex CLI's five supported formats: `wav`, `mp3`, `m4a`, `webm`, or `ogg`.
+- **Optional fields**: `response_format` (`json`, default, or `text`) and compatibility `model` (`gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, or `whisper-1`). Transcription models are not synthesized into `GET /v1/models`.
+- **Fail-loud rejections**: Unsupported audio formats, unsupported formats such as `verbose_json`/`srt`/`vtt`/`diarized_json`, `gpt-4o-transcribe-diarize`, and unsupported fields (`language`, `prompt`, `temperature`, `stream`, `timestamp_granularities`, etc.) return `400 invalid_request_error`.
+
+```bash
+curl http://localhost:18080/v1/audio/transcriptions \
+  -F "file=@audio.wav;type=audio/wav" \
+  -F "model=gpt-4o-transcribe"
 ```
 
 ### `POST /v1/inspect`

@@ -20,6 +20,7 @@ export {
   CHATGPT_OAUTH_DEFAULT_BASE_URL,
   normalizeNativeResponsesInput,
   normalizeNativeResponsesTools,
+  resolveTranscribeUrl,
 } from "./provider.js";
 export { createApp, main, type CreateAppOptions } from "./server.js";
 export {
@@ -61,6 +62,7 @@ export {
   redactText,
   refreshToken,
   isTokenExpired,
+  ENCRYPTION_KEY_ENV,
 } from "./auth.js";
 export {
   ModelCatalogCache,
@@ -105,3 +107,17 @@ export {
   type ReasoningSignatureEnvelope,
   type AssistantReasoningItem,
 } from "./reasoning-signature.js";
+export {
+  AUDIO_TRANSCRIPTIONS_ROUTE,
+  MAX_AUDIO_FILE_BYTES,
+  MAX_TRANSCRIPTION_REQUEST_BYTES,
+  SUPPORTED_AUDIO_EXTENSIONS,
+  TRANSCRIPTION_MODELS,
+  TRANSCRIPTION_RESPONSE_FORMATS,
+  TranscriptionPayloadTooLargeError,
+  parseTranscriptionMultipart,
+  resolveAudioFormat,
+  type ParsedTranscriptionRequest,
+  type SupportedAudioExtension,
+  type TranscriptionResponseFormat,
+} from "./transcribe.js";

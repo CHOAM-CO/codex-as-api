@@ -65,6 +65,18 @@ import { localAuthStatus } from "./auth.js";
 import { DeviceLoginManager } from "./device-login.js";
 import { BrowserLoginManager } from "./browser-login.js";
 import { CombinedLoginManager, createAuthManagementRouter, type LoginManager } from "./auth-management.js";
+import {
+  AUDIO_TRANSCRIPTIONS_ROUTE,
+  isMultipartFormDataContentType,
+  MAX_TRANSCRIPTION_REQUEST_BYTES,
+  parseTranscriptionMultipart,
+  TranscriptionPayloadTooLargeError,
+} from "./transcribe.js";
+
+const BROWSER_EXTENSION_ORIGIN_RE =
+  /^(chrome-extension|moz-extension|safari-web-extension):\/\/[A-Za-z0-9._-]+$/;
+const CORS_HEADER_LIST_RE =
+  /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+(?:[ \t]*,[ \t]*[!#$%&'*+\-.^_`|~0-9A-Za-z]+)*$/;
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 18080;
@@ -755,6 +767,60 @@ export function createApp(opts?: CreateAppOptions): express.Express {
   app.use("/auth", createAuthManagementRouter(loginManager, () => localAuthStatus(authPath)));
   app.disable("etag");
   app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path === "/auth" || req.path.startsWith("/auth/")) {
+      next();
+      return;
+    }
+    const origin = req.headers.origin;
+    if (typeof origin !== "string" || !BROWSER_EXTENSION_ORIGIN_RE.test(origin)) {
+      next();
+      return;
+    }
+    res.vary("Origin");
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    if (req.method === "OPTIONS") {
+      const requestedHeaders = req.headers["access-control-request-headers"];
+      const trimmedRequested = typeof requestedHeaders === "string" ? requestedHeaders.trim() : "";
+      const allowHeaders =
+        trimmedRequested.length > 0 && CORS_HEADER_LIST_RE.test(trimmedRequested)
+          ? trimmedRequested
+          : "authorization, content-type";
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", allowHeaders);
+      res.setHeader("Access-Control-Max-Age", "600");
+      res.status(204).end();
+      return;
+    }
+    res.setHeader("Access-Control-Expose-Headers", "Retry-After, retry-after-ms");
+    next();
+  });
+  const jsonBodyParser = express.json({
+    limit: REQUEST_BODY_LIMIT_BYTES,
+    type: ["application/json", "application/*+json"],
+    verify: (_req, _res, buffer) => {
+      try {
+        parseJsonStrict(decodeUtf8Strict(buffer));
+      } catch {
+        throw new ChatGPTOAuthInvalidRequestError(
+          "request body must be valid strict JSON",
+        );
+      }
+    },
+  });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.method === "POST" && req.path === AUDIO_TRANSCRIPTIONS_ROUTE) {
+      if (!isMultipartFormDataContentType(req.headers["content-type"])) {
+        sendRequestTransportError(
+          req,
+          res,
+          415,
+          "request Content-Type must be multipart/form-data",
+        );
+        return;
+      }
+      next();
+      return;
+    }
     if (
       ["POST", "PUT", "PATCH"].includes(req.method)
       && !isAcceptedJsonContentType(req.headers["content-type"])
@@ -767,21 +833,8 @@ export function createApp(opts?: CreateAppOptions): express.Express {
       );
       return;
     }
-    next();
+    jsonBodyParser(req, res, next);
   });
-  app.use(express.json({
-    limit: REQUEST_BODY_LIMIT_BYTES,
-    type: ["application/json", "application/*+json"],
-    verify: (_req, _res, buffer) => {
-      try {
-        parseJsonStrict(decodeUtf8Strict(buffer));
-      } catch {
-        throw new ChatGPTOAuthInvalidRequestError(
-          "request body must be valid strict JSON",
-        );
-      }
-    },
-  }));
 
   app.get("/health", async (_req: Request, res: Response) => {
     let authAvailable = false;
@@ -842,40 +895,71 @@ export function createApp(opts?: CreateAppOptions): express.Express {
   app.get("/v1/models", async (_req: Request, res: Response) => {
     try {
       const snapshot = await provider.catalogSnapshot();
+      const created = Math.floor(snapshot.fetchedAt / 1000);
       res.json({
         object: "list",
-        data: snapshot.models.map((entry) => ({
-          id: entry.slug,
-          object: "model",
-          owned_by: "openai",
-          display_name: entry.displayName,
-          description: entry.description,
-          priority: entry.priority,
-          visibility: entry.visibility,
-          supported_in_api: entry.supportedInApi,
-          default_reasoning_level: entry.defaultReasoningEffort ?? null,
-          supported_reasoning_levels: entry.supportedReasoningEfforts,
-          multi_agent_reasoning_effort: entry.multiAgentReasoningEffort ?? null,
-          supports_reasoning_summary_parameter: entry.supportsReasoningSummaryParameter,
-          default_reasoning_summary: entry.defaultReasoningSummary,
-          comp_hash: entry.compHash ?? null,
-          context_window: entry.contextWindow ?? null,
-          max_context_window: entry.maxContextWindow ?? null,
-          auto_compact_token_limit: entry.autoCompactTokenLimit ?? null,
-          effective_context_window_percent: entry.effectiveContextWindowPercent,
-          service_tiers: entry.serviceTiers,
-          default_service_tier: entry.defaultServiceTier,
-          input_modalities: entry.inputModalities,
-          supports_image_detail_original: entry.supportsImageDetailOriginal,
-          support_verbosity: entry.supportVerbosity,
-          default_verbosity: entry.defaultVerbosity,
-          use_responses_lite: entry.useResponsesLite,
-        })),
+        data: snapshot.models.map((entry) => formatOpenAIModel(entry, created)),
       });
     } catch (err) {
       handleError(err, res);
     }
   });
+
+  app.get("/v1/models/:id", async (req: Request<{ id: string }>, res: Response) => {
+    try {
+      const snapshot = await provider.catalogSnapshot();
+      const requestedId = req.params.id;
+      const entry = snapshot.models.find((candidate) => candidate.slug === requestedId);
+      if (!entry) {
+        res.status(404).json({
+          error: {
+            message: `The model \`${requestedId}\` does not exist`,
+            type: "invalid_request_error",
+            param: null,
+            code: "model_not_found",
+          },
+        });
+        return;
+      }
+      res.json(formatOpenAIModel(entry, Math.floor(snapshot.fetchedAt / 1000)));
+    } catch (err) {
+      handleError(err, res);
+    }
+  });
+
+  app.post(
+    AUDIO_TRANSCRIPTIONS_ROUTE,
+    express.raw({ type: () => true, limit: MAX_TRANSCRIPTION_REQUEST_BYTES }),
+    async (req: Request, res: Response) => {
+      const downstream = downstreamAbortController(res);
+      try {
+        const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const parsed = parseTranscriptionMultipart(rawBody, req.headers["content-type"]);
+        const text = await provider.transcribeAudio(
+          parsed.audioBytes,
+          parsed.canonicalMime,
+          parsed.extension,
+          { signal: downstream.controller.signal },
+        );
+        if (parsed.responseFormat === "text") {
+          res
+            .status(200)
+            .setHeader("Content-Type", "text/plain; charset=utf-8")
+            .end(Buffer.from(text, "utf8"));
+          return;
+        }
+        res.status(200).json({ text });
+      } catch (err) {
+        if (err instanceof TranscriptionPayloadTooLargeError) {
+          sendRequestTransportError(req, res, 413, err.message);
+          return;
+        }
+        handleError(err, res);
+      } finally {
+        downstream.dispose();
+      }
+    },
+  );
 
   app.post(REALTIME_CALL_ROUTE, async (req: Request, res: Response) => {
     try {
@@ -951,15 +1035,11 @@ export function createApp(opts?: CreateAppOptions): express.Express {
           );
         }
         const stop = normalizeStop(body.stop);
-        const maxTokens = mergeOptionalNumbers(
-          body.max_completion_tokens,
-          body.max_tokens,
-          "max_completion_tokens",
-          "max_tokens",
-        );
+        optionalPositiveInteger(body.max_tokens, "max_tokens");
+        optionalPositiveInteger(body.max_completion_tokens, "max_completion_tokens");
         const toolChoice = optionalToolChoice(body.tool_choice);
         const temperature = optionalFiniteNumber(body.temperature, "temperature");
-        rejectUnsupportedTransportControls({ maxTokens, stop, temperature });
+        rejectUnsupportedTransportControls({ stop, temperature });
         const promptCacheKey = resolvePromptCacheKey(body.prompt_cache_key);
         const previousResponseId = resolvePreviousResponseId(body.previous_response_id);
         const serviceTier = optionalString(body.service_tier, "service_tier");
@@ -1005,7 +1085,6 @@ export function createApp(opts?: CreateAppOptions): express.Express {
           temperature,
           reasoningEffort: reasoning?.effort,
           reasoning,
-          maxTokens,
           stop,
           promptCacheKey,
           subagent,
@@ -2740,18 +2819,41 @@ function rejectAnthropicUnsupportedFieldPresence(
   }
 }
 
-function mergeOptionalNumbers(
-  primary: unknown,
-  secondary: unknown,
-  primaryField: string,
-  secondaryField: string,
-): number | undefined {
-  const first = optionalPositiveInteger(primary, primaryField);
-  const second = optionalPositiveInteger(secondary, secondaryField);
-  if (first != null && second != null && first !== second) {
-    throw new ChatGPTOAuthInvalidRequestError(`${primaryField} conflicts with ${secondaryField}`);
-  }
-  return first ?? second;
+function formatOpenAIModel(entry: ModelCapability, created: number): Record<string, unknown> {
+  const supportedEfforts = entry.supportedReasoningEfforts.map((r) => r.effort);
+  return {
+    id: entry.slug,
+    object: "model",
+    created,
+    owned_by: "openai",
+    display_name: entry.displayName,
+    description: entry.description,
+    priority: entry.priority,
+    visibility: entry.visibility,
+    supported_in_api: entry.supportedInApi,
+    default_reasoning_level: entry.defaultReasoningEffort ?? null,
+    supported_reasoning_levels: entry.supportedReasoningEfforts,
+    reasoning: {
+      supported_efforts: supportedEfforts,
+      default_effort: entry.defaultReasoningEffort ?? null,
+    },
+    supports_reasoning: supportedEfforts.length > 0,
+    multi_agent_reasoning_effort: entry.multiAgentReasoningEffort ?? null,
+    supports_reasoning_summary_parameter: entry.supportsReasoningSummaryParameter,
+    default_reasoning_summary: entry.defaultReasoningSummary,
+    comp_hash: entry.compHash ?? null,
+    context_window: entry.contextWindow ?? null,
+    max_context_window: entry.maxContextWindow ?? null,
+    auto_compact_token_limit: entry.autoCompactTokenLimit ?? null,
+    effective_context_window_percent: entry.effectiveContextWindowPercent,
+    service_tiers: entry.serviceTiers,
+    default_service_tier: entry.defaultServiceTier,
+    input_modalities: entry.inputModalities,
+    supports_image_detail_original: entry.supportsImageDetailOriginal,
+    support_verbosity: entry.supportVerbosity,
+    default_verbosity: entry.defaultVerbosity,
+    use_responses_lite: entry.useResponsesLite,
+  };
 }
 
 function optionalRecord(value: unknown, field: string): Record<string, unknown> | undefined {
@@ -3031,6 +3133,19 @@ function formatOpenAIUsage(usage: Usage): Record<string, unknown> {
     }
     details[field] = value;
   }
+  let completionDetails: Record<string, number> | undefined;
+  if (usage.reasoning_tokens != null) {
+    if (
+      typeof usage.reasoning_tokens !== "number"
+      || !Number.isSafeInteger(usage.reasoning_tokens)
+      || usage.reasoning_tokens < 0
+    ) {
+      throw new ChatGPTOAuthProtocolError(
+        "provider usage reasoning_tokens must be a non-negative integer when provided",
+      );
+    }
+    completionDetails = { reasoning_tokens: usage.reasoning_tokens };
+  }
   return {
     prompt_tokens: usage.prompt_tokens,
     completion_tokens: usage.completion_tokens,
@@ -3038,6 +3153,9 @@ function formatOpenAIUsage(usage: Usage): Record<string, unknown> {
     ...(Object.keys(details).length === 0
       ? {}
       : { prompt_tokens_details: details }),
+    ...(completionDetails == null
+      ? {}
+      : { completion_tokens_details: completionDetails }),
   };
 }
 

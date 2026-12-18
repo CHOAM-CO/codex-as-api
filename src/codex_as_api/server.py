@@ -5,19 +5,23 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
+import urllib.parse
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
+from starlette.routing import Match
 
 from .anthropic_adapter import (
     anthropic_parallel_tool_calls,
@@ -37,7 +41,7 @@ from .auth import (
     ChatGPTOAuthRefreshError,
     ChatGPTOAuthUpstreamError,
     commit_login,
-    load_token_data,
+    local_auth_status,
     resolve_auth_path,
     sanitized_error_detail,
     validate_auth_environment,
@@ -60,6 +64,11 @@ from .provider import (
     validate_codex_cli_version_environment,
 )
 from .strict_json import as_js_safe_integer, strict_json_loads
+from .transcribe import (
+    TRANSCRIPTION_MULTIPART_LIMIT_BYTES,
+    TranscriptionPayloadTooLargeError,
+    parse_transcription_multipart,
+)
 
 REQUEST_BODY_LIMIT_BYTES = 50 * 1024 * 1024
 
@@ -275,6 +284,8 @@ def _get_provider() -> ChatGPTOAuthProvider:
 def _error_status(exc: BaseException) -> int:
     if isinstance(exc, ChatGPTOAuthUpstreamError):
         return exc.status if 100 <= exc.status <= 599 else 500
+    if isinstance(exc, TranscriptionPayloadTooLargeError):
+        return 413
     if isinstance(exc, ChatGPTOAuthInvalidRequestError):
         return 400
     if isinstance(exc, ChatGPTOAuthModelNotFoundError):
@@ -293,7 +304,10 @@ def _error_status(exc: BaseException) -> int:
 def _public_error_message(exc: BaseException) -> str:
     if isinstance(exc, (ChatGPTOAuthMissingError, ChatGPTOAuthRefreshError)):
         return "ChatGPT OAuth credentials are unavailable; sign in using the codex-as-api login API"
-    if isinstance(exc, (ChatGPTOAuthInvalidRequestError, ChatGPTOAuthModelNotFoundError)):
+    if isinstance(
+        exc,
+        (ChatGPTOAuthInvalidRequestError, ChatGPTOAuthModelNotFoundError, TranscriptionPayloadTooLargeError),
+    ):
         return str(exc)
     if isinstance(exc, (ChatGPTOAuthCatalogUnavailableError, ChatGPTOAuthUpstreamError)):
         return str(exc)
@@ -583,7 +597,7 @@ def _merge_anthropic_text(
 def _error_type(exc: BaseException) -> str:
     if isinstance(exc, ChatGPTOAuthUpstreamError):
         return "upstream_error"
-    if isinstance(exc, ChatGPTOAuthInvalidRequestError):
+    if isinstance(exc, (ChatGPTOAuthInvalidRequestError, TranscriptionPayloadTooLargeError)):
         return "invalid_request_error"
     if isinstance(exc, ChatGPTOAuthModelNotFoundError):
         return "model_not_found"
@@ -620,7 +634,49 @@ app = FastAPI(
     title="codex-as-api",
     description="Local OpenAI-compatible API server backed by ChatGPT/Codex OAuth.",
     version="1.0.7",
+    redirect_slashes=False,
 )
+
+_BROWSER_EXTENSION_ORIGIN_RE = re.compile(
+    r"(?:chrome-extension|moz-extension|safari-web-extension)://[A-Za-z0-9._-]+\Z",
+    flags=re.ASCII,
+)
+_CORS_HEADER_TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z", flags=re.ASCII)
+
+
+def _browser_extension_origin(request: Request) -> str | None:
+    origins = request.headers.getlist("origin")
+    if len(origins) != 1:
+        return None
+    origin = origins[0]
+    if _BROWSER_EXTENSION_ORIGIN_RE.fullmatch(origin) is None:
+        return None
+    return origin
+
+
+def _cors_allow_headers_value(request: Request) -> str:
+    raw_values = request.headers.getlist("access-control-request-headers")
+    if not raw_values:
+        return "authorization, content-type"
+    tokens = [part.strip(" \t") for raw in raw_values for part in raw.split(",")]
+    if not tokens or any(_CORS_HEADER_TOKEN_RE.fullmatch(token) is None for token in tokens):
+        return "authorization, content-type"
+    return ", ".join(tokens)
+
+
+def _attach_browser_extension_cors(response: Any, origin: str | None) -> Any:
+    if origin is None:
+        return response
+    existing_vary = response.headers.get("vary")
+    if existing_vary:
+        vary_items = [item.strip().lower() for item in existing_vary.split(",")]
+        if "origin" not in vary_items:
+            response.headers["Vary"] = f"{existing_vary}, Origin"
+    else:
+        response.headers["Vary"] = "Origin"
+    response.headers["Access-Control-Allow-Origin"] = origin
+    response.headers["Access-Control-Expose-Headers"] = "Retry-After, retry-after-ms"
+    return response
 
 
 def _management_error(status: int, code: str, message: str) -> JSONResponse:
@@ -667,29 +723,93 @@ async def _strict_json_request_middleware(request: Request, call_next: Any) -> A
             return _management_error(500, "server_error", "Management request failed")
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    extension_origin = _browser_extension_origin(request)
+    if request.method == "OPTIONS" and extension_origin is not None:
+        return Response(
+            status_code=204,
+            headers={
+                "Vary": "Origin",
+                "Access-Control-Allow-Origin": extension_origin,
+                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                "Access-Control-Allow-Headers": _cors_allow_headers_value(request),
+                "Access-Control-Max-Age": "600",
+            },
+        )
+
+    if request.method == "POST" and request.url.path == "/v1/audio/transcriptions":
+        content_types = request.headers.getlist("content-type")
+        if not content_types:
+            return _attach_browser_extension_cors(
+                _request_transport_error_response(request, 415, "request Content-Type must be multipart/form-data"),
+                extension_origin,
+            )
+        if len(content_types) > 1:
+            return _attach_browser_extension_cors(
+                _request_transport_error_response(
+                    request, 400, "request must not contain multiple Content-Type headers"
+                ),
+                extension_origin,
+            )
+        media_type = content_types[0].split(";", 1)[0].strip(" \t").lower()
+        if media_type != "multipart/form-data":
+            return _attach_browser_extension_cors(
+                _request_transport_error_response(request, 415, "request Content-Type must be multipart/form-data"),
+                extension_origin,
+            )
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > TRANSCRIPTION_MULTIPART_LIMIT_BYTES:
+                    return _attach_browser_extension_cors(
+                        _request_transport_error_response(request, 413, "request body exceeds 50 MiB"),
+                        extension_origin,
+                    )
+            except ValueError:
+                pass
+        raw_buffer = bytearray()
+        async for chunk in request.stream():
+            raw_buffer.extend(chunk)
+            if len(raw_buffer) > TRANSCRIPTION_MULTIPART_LIMIT_BYTES:
+                return _attach_browser_extension_cors(
+                    _request_transport_error_response(request, 413, "request body exceeds 50 MiB"),
+                    extension_origin,
+                )
+        request._body = bytes(raw_buffer)
+        return _attach_browser_extension_cors(await call_next(request), extension_origin)
+
     if request.method in {"POST", "PUT", "PATCH"}:
         content_type = request.headers.get("content-type")
         media_type = content_type.split(";", 1)[0].strip().lower() if content_type is not None else ""
         if not (
             media_type == "application/json" or (media_type.startswith("application/") and media_type.endswith("+json"))
         ):
-            return _request_transport_error_response(
-                request,
-                415,
-                "request Content-Type must be application/json or application/*+json",
+            return _attach_browser_extension_cors(
+                _request_transport_error_response(
+                    request,
+                    415,
+                    "request Content-Type must be application/json or application/*+json",
+                ),
+                extension_origin,
             )
         content_length = request.headers.get("content-length")
         if content_length is not None:
             try:
                 if int(content_length) > REQUEST_BODY_LIMIT_BYTES:
-                    return _request_transport_error_response(request, 413, "request body exceeds 50 MiB")
+                    return _attach_browser_extension_cors(
+                        _request_transport_error_response(request, 413, "request body exceeds 50 MiB"),
+                        extension_origin,
+                    )
             except ValueError:
                 pass
         raw_buffer = bytearray()
         async for chunk in request.stream():
             raw_buffer.extend(chunk)
             if len(raw_buffer) > REQUEST_BODY_LIMIT_BYTES:
-                return _request_transport_error_response(request, 413, "request body exceeds 50 MiB")
+                return _attach_browser_extension_cors(
+                    _request_transport_error_response(request, 413, "request body exceeds 50 MiB"),
+                    extension_origin,
+                )
         raw = bytes(raw_buffer)
         request._body = raw  # Starlette caches request bodies here for downstream consumers.
         if raw:
@@ -698,23 +818,28 @@ async def _strict_json_request_middleware(request: Request, call_next: Any) -> A
             except (UnicodeDecodeError, ValueError):
                 error = ChatGPTOAuthInvalidRequestError("request body must contain valid JSON")
                 if request.url.path.startswith("/v1/messages"):
-                    return JSONResponse(
-                        status_code=400,
-                        content=format_anthropic_error(400, str(error)),
+                    return _attach_browser_extension_cors(
+                        JSONResponse(
+                            status_code=400,
+                            content=format_anthropic_error(400, str(error)),
+                        ),
+                        extension_origin,
                     )
                 error_type = "invalid_request_error"
-                return JSONResponse(
-                    status_code=400,
-                    content={
-                        "error": {
-                            "message": str(error),
-                            "type": error_type,
-                            "code": error_type,
-                        }
-                    },
+                return _attach_browser_extension_cors(
+                    JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": {
+                                "message": str(error),
+                                "type": error_type,
+                                "code": error_type,
+                            }
+                        },
+                    ),
+                    extension_origin,
                 )
-    return await call_next(request)
-
+    return _attach_browser_extension_cors(await call_next(request), extension_origin)
 
 def _request_transport_error_response(request: Request, status: int, message: str) -> JSONResponse:
     if request.url.path.startswith("/v1/messages"):
@@ -840,19 +965,7 @@ async def _cancel_login(login_id: str) -> JSONResponse:
 @app.get("/auth/status")
 async def _management_status() -> JSONResponse:
     # This only checks the local project store, not provider-side revocation.
-    path = resolve_auth_path(AUTH_PATH)
-    try:
-        path.stat()
-    except FileNotFoundError:
-        status = "unauthenticated"
-    except OSError:
-        status = "reauthentication_required"
-    else:
-        try:
-            load_token_data(path)
-            status = "authenticated"
-        except (ChatGPTOAuthError, OSError, ValueError):
-            status = "reauthentication_required"
+    status = await run_in_threadpool(local_auth_status, AUTH_PATH)
     return JSONResponse(content={"status": status}, headers={"Cache-Control": "no-store"})
 
 
@@ -945,8 +1058,13 @@ async def _unexpected_error_handler(
     request: Request,
     _exc: Exception,
 ) -> JSONResponse:
+    extension_origin = (
+        None
+        if request.url.path == "/auth" or request.url.path.startswith("/auth/")
+        else _browser_extension_origin(request)
+    )
     if request.url.path.startswith("/v1/messages"):
-        return JSONResponse(
+        response = JSONResponse(
             status_code=500,
             content={
                 "type": "error",
@@ -956,8 +1074,9 @@ async def _unexpected_error_handler(
                 },
             },
         )
+        return cast(JSONResponse, _attach_browser_extension_cors(response, extension_origin))
     error_type = "server_error"
-    return JSONResponse(
+    response = JSONResponse(
         status_code=500,
         content={
             "error": {
@@ -967,6 +1086,7 @@ async def _unexpected_error_handler(
             }
         },
     )
+    return cast(JSONResponse, _attach_browser_extension_cors(response, extension_origin))
 
 
 # ------------------------------------------------------------------
@@ -1624,12 +1744,6 @@ def _normalize_stop(stop: str | list[str] | None) -> list[str] | None:
     return list(stop)
 
 
-def _max_tokens_from_request(req: ChatCompletionRequest) -> int | None:
-    if req.max_completion_tokens is not None:
-        return req.max_completion_tokens
-    return req.max_tokens
-
-
 def _validate_store_option(value: object) -> None:
     if value is None:
         return
@@ -1685,6 +1799,12 @@ def _reject_unmapped_openai_controls(request: ChatCompletionRequest) -> None:
     _validate_stream_options(request.stream_options, stream=bool(request.stream))
     if request.user is not None and not request.user.strip():
         raise ChatGPTOAuthInvalidRequestError("user must be a non-empty string")
+    for name, limit in (
+        ("max_tokens", request.max_tokens),
+        ("max_completion_tokens", request.max_completion_tokens),
+    ):
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+            raise ChatGPTOAuthInvalidRequestError(f"{name} must be a positive integer when provided")
     controls = {
         "audio": request.audio,
         "function_call": request.function_call,
@@ -1699,8 +1819,6 @@ def _reject_unmapped_openai_controls(request: ChatCompletionRequest) -> None:
         "response_format": request.response_format,
         "seed": request.seed,
         "temperature": request.temperature,
-        "max_tokens": request.max_tokens,
-        "max_completion_tokens": request.max_completion_tokens,
         "top_logprobs": request.top_logprobs,
         "top_p": request.top_p,
         "frequency_penalty": request.frequency_penalty,
@@ -2018,58 +2136,122 @@ async def health() -> JSONResponse:
     )
 
 
+class _SingleRawSegmentRoute(APIRoute):
+    def matches(self, scope: MutableMapping[str, Any]) -> tuple[Match, MutableMapping[str, Any]]:
+        if scope["type"] == "http":
+            raw_path = scope.get("raw_path")
+            if isinstance(raw_path, (bytes, bytearray)):
+                raw_bytes = bytes(raw_path)
+            elif isinstance(raw_path, str):
+                raw_bytes = raw_path.encode("utf-8")
+            else:
+                raw_bytes = None
+            if raw_bytes is not None:
+                prefix = b"/v1/models/"
+                if not raw_bytes.startswith(prefix):
+                    return Match.NONE, {}
+                segment = raw_bytes[len(prefix) :]
+                if not segment or b"/" in segment:
+                    return Match.NONE, {}
+                try:
+                    decoded = urllib.parse.unquote_to_bytes(segment).decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    return Match.NONE, {}
+                if not decoded:
+                    return Match.NONE, {}
+                child_scope = dict(scope, path="/v1/models/_segment_")
+                match, child = super().matches(child_scope)
+                if match != Match.NONE:
+                    child = dict(child)
+                    child["path_params"] = {"model_id": decoded}
+                return match, child
+        return super().matches(scope)
+
+
+def _openai_model_object(model: ModelCapability, *, created: int) -> dict[str, Any]:
+    supported_efforts = [level.effort for level in model.supported_reasoning_levels]
+    return {
+        "id": model.slug,
+        "object": "model",
+        "created": created,
+        "owned_by": "openai",
+        "display_name": model.display_name,
+        "description": model.description,
+        "priority": model.priority,
+        "visibility": model.visibility,
+        "supported_in_api": model.supported_in_api,
+        "supported_reasoning_levels": [
+            {
+                "effort": level.effort,
+                "description": level.description,
+            }
+            for level in model.supported_reasoning_levels
+        ],
+        "default_reasoning_level": model.default_reasoning_level,
+        "reasoning": {
+            "supported_efforts": supported_efforts,
+            "default_effort": model.default_reasoning_level,
+        },
+        "supports_reasoning": bool(supported_efforts),
+        "multi_agent_reasoning_effort": model.multi_agent_reasoning_effort,
+        "supports_reasoning_summary_parameter": model.supports_reasoning_summary_parameter,
+        "default_reasoning_summary": model.default_reasoning_summary,
+        "comp_hash": model.comp_hash,
+        "context_window": model.context_window,
+        "max_context_window": model.max_context_window,
+        "effective_context_window_percent": model.effective_context_window_percent,
+        "auto_compact_token_limit": model.auto_compact_token_limit,
+        "input_modalities": list(model.input_modalities),
+        "service_tiers": [
+            {
+                "id": tier.id,
+                "name": tier.name,
+                "description": tier.description,
+            }
+            for tier in model.service_tiers
+        ],
+        "default_service_tier": model.default_service_tier,
+        "use_responses_lite": model.use_responses_lite,
+        "supports_image_detail_original": model.supports_image_detail_original,
+        "support_verbosity": model.support_verbosity,
+        "default_verbosity": model.default_verbosity,
+    }
+
+
 @app.get("/v1/models")
 async def list_models() -> JSONResponse:
     snapshot = await run_in_threadpool(_get_provider().get_model_catalog)
+    created = int(snapshot.fetched_at)
     return JSONResponse(
         content={
             "object": "list",
-            "data": [
-                {
-                    "id": model.slug,
-                    "object": "model",
-                    "owned_by": "openai",
-                    "display_name": model.display_name,
-                    "description": model.description,
-                    "priority": model.priority,
-                    "visibility": model.visibility,
-                    "supported_in_api": model.supported_in_api,
-                    "supported_reasoning_levels": [
-                        {
-                            "effort": level.effort,
-                            "description": level.description,
-                        }
-                        for level in model.supported_reasoning_levels
-                    ],
-                    "default_reasoning_level": model.default_reasoning_level,
-                    "multi_agent_reasoning_effort": (model.multi_agent_reasoning_effort),
-                    "supports_reasoning_summary_parameter": (model.supports_reasoning_summary_parameter),
-                    "default_reasoning_summary": model.default_reasoning_summary,
-                    "comp_hash": model.comp_hash,
-                    "context_window": model.context_window,
-                    "max_context_window": model.max_context_window,
-                    "effective_context_window_percent": (model.effective_context_window_percent),
-                    "auto_compact_token_limit": model.auto_compact_token_limit,
-                    "input_modalities": list(model.input_modalities),
-                    "service_tiers": [
-                        {
-                            "id": tier.id,
-                            "name": tier.name,
-                            "description": tier.description,
-                        }
-                        for tier in model.service_tiers
-                    ],
-                    "default_service_tier": model.default_service_tier,
-                    "use_responses_lite": model.use_responses_lite,
-                    "supports_image_detail_original": (model.supports_image_detail_original),
-                    "support_verbosity": model.support_verbosity,
-                    "default_verbosity": model.default_verbosity,
-                }
-                for model in snapshot.models
-            ],
+            "data": [_openai_model_object(model, created=created) for model in snapshot.models],
         }
     )
 
+
+async def get_model(model_id: str) -> JSONResponse:
+    snapshot = await run_in_threadpool(_get_provider().get_model_catalog)
+    created = int(snapshot.fetched_at)
+    for model in snapshot.models:
+        if model.slug == model_id:
+            return JSONResponse(content=_openai_model_object(model, created=created))
+    return JSONResponse(
+        status_code=404,
+        content={
+            "error": {
+                "message": f"The model `{model_id}` does not exist",
+                "type": "invalid_request_error",
+                "param": None,
+                "code": "model_not_found",
+            }
+        },
+    )
+
+
+app.router.routes.append(
+    _SingleRawSegmentRoute("/v1/models/{model_id}", get_model, methods=["GET"], response_model=None)
+)
 
 @app.post("/v1/chat/completions", response_model=None)
 async def chat_completions(request: ChatCompletionRequest, http_request: Request) -> JSONResponse | StreamingResponse:
@@ -2107,7 +2289,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
     tools = _parse_tools(request.tools)
     tool_choice = _parse_openai_tool_choice(request.tool_choice)
     stop = _normalize_stop(request.stop)
-    max_tokens = _max_tokens_from_request(request)
+    max_tokens: int | None = None
 
     subagent = _resolve_subagent(
         request.subagent,
@@ -2362,6 +2544,11 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                     if token_details.get("cache_write_tokens") is not None:
                         prompt_details["cache_write_tokens"] = token_details["cache_write_tokens"]
                     finish_usage["prompt_tokens_details"] = prompt_details
+                output_details = u.get("output_tokens_details")
+                if isinstance(output_details, dict) and output_details.get("reasoning_tokens") is not None:
+                    finish_usage["completion_tokens_details"] = {
+                        "reasoning_tokens": output_details["reasoning_tokens"],
+                    }
                 yield f"data: {json.dumps(finish_chunk)}\n\n"
 
             yield "data: [DONE]\n\n"
@@ -2460,11 +2647,31 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
             prompt_tokens_details["cache_write_tokens"] = response.usage.cache_write_tokens
         if prompt_tokens_details:
             result["usage"]["prompt_tokens_details"] = prompt_tokens_details
+        if response.usage.reasoning_tokens is not None:
+            result["usage"]["completion_tokens_details"] = {
+                "reasoning_tokens": response.usage.reasoning_tokens,
+            }
 
     return JSONResponse(
         content=result,
     )
 
+
+@app.post("/v1/audio/transcriptions", response_model=None)
+async def audio_transcriptions(http_request: Request) -> JSONResponse | PlainTextResponse:
+    provider = _get_provider()
+    content_type = http_request.headers.get("content-type", "")
+    raw_body = await http_request.body()
+    parsed = parse_transcription_multipart(content_type, raw_body)
+    text = await run_in_threadpool(
+        provider.transcribe_audio,
+        parsed.audio_bytes,
+        parsed.canonical_mime,
+        parsed.extension,
+    )
+    if parsed.response_format == "text":
+        return PlainTextResponse(content=text)
+    return JSONResponse(content={"text": text})
 
 @app.post("/v1/images/generations")
 async def images_generations(request: ImageGenerationRequest) -> JSONResponse:

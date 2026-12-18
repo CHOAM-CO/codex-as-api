@@ -31,6 +31,26 @@ pub const CHATGPT_OAUTH_DEFAULT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5 * 60);
 pub(crate) const MODEL_CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub const REMOTE_COMPACTION_MARKER: &str = "[Remote Responses compacted history]";
+pub const MAX_TRANSCRIBE_RESPONSE_BYTES: usize = 64 * 1024;
+
+pub(crate) fn transcribe_url_for_base(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let prefix = if let Some(stripped) = trimmed.strip_suffix("/codex") {
+        stripped.to_string()
+    } else if (trimmed == "https://chatgpt.com"
+        || trimmed.starts_with("https://chatgpt.com/")
+        || trimmed.starts_with("https://chatgpt.com:")
+        || trimmed == "https://chat.openai.com"
+        || trimmed.starts_with("https://chat.openai.com/")
+        || trimmed.starts_with("https://chat.openai.com:"))
+        && !trimmed.contains("/backend-api")
+    {
+        format!("{trimmed}/backend-api")
+    } else {
+        trimmed.to_string()
+    };
+    format!("{prefix}/transcribe")
+}
 #[cfg(test)]
 const CODEX_UPSTREAM_CONTRACT_JSON: &str =
     include_str!("../../config/codex-upstream-contract.json");
@@ -3495,6 +3515,151 @@ impl ChatGPTOAuthProvider {
         }
 
         unreachable!("ChatGPT OAuth request retry state")
+    }
+    pub fn transcribe_audio(
+        &self,
+        audio_bytes: &[u8],
+        canonical_mime: &str,
+        extension: &str,
+    ) -> Result<String, ProviderError> {
+        use std::io::Read;
+
+        let mut token = auth::token_for_request(self.auth_json_path.as_deref())?;
+        let initial_account_id = token.account_id.clone();
+        let client_version = self
+            .version_resolver
+            .resolve_blocking()
+            .map_err(provider_error_from_version_error)?;
+        let url = transcribe_url_for_base(&self.base_url);
+        let boundary = uuid::Uuid::new_v4().to_string();
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        let mut multipart_body = Vec::with_capacity(audio_bytes.len() + 256);
+        multipart_body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.{extension}\"\r\nContent-Type: {canonical_mime}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        multipart_body.extend_from_slice(audio_bytes);
+        multipart_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let multipart_body = axum::body::Bytes::from(multipart_body);
+
+        for attempt in 0..2 {
+            let mut headers = headers_for_token(&token, &client_version)?;
+            headers.insert("Content-Type".to_string(), content_type.clone());
+            headers.insert("Accept".to_string(), "application/json".to_string());
+            let token_values = [
+                token.access_token.as_str(),
+                token.refresh_token.as_str(),
+                token.id_token.as_str(),
+                token.account_id.as_str(),
+            ];
+
+            let client = reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| ProviderError::Request(error.to_string()))?;
+            let mut builder = client.post(&url);
+            for (name, value) in &headers {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+            builder = builder.timeout(self.timeout).body(multipart_body.clone());
+
+            match builder.send() {
+                Ok(mut response) => {
+                    let status = response.status();
+                    if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                        token = auth::refresh_after_unauthorized(&token)?;
+                        if token.account_id != initial_account_id {
+                            return Err(ProviderError::Auth(AuthError::OAuth(
+                                "authenticated account changed during transcription token refresh"
+                                    .to_string(),
+                            )));
+                        }
+                        continue;
+                    }
+                    if !status.is_success() {
+                        let retry_after = response
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .cloned();
+                        let mut error_bytes = Vec::new();
+                        (&mut response)
+                            .take(MAX_TRANSCRIBE_RESPONSE_BYTES as u64)
+                            .read_to_end(&mut error_bytes)
+                            .map_err(|error| ProviderError::UpstreamHttp {
+                                status: status.as_u16(),
+                                retry_after: retry_after.clone(),
+                                message: format!(
+                                    "ChatGPT OAuth request failed: HTTP {} and could not read the error body: {}",
+                                    status.as_u16(),
+                                    auth::redact_text(&error.to_string(), &token_values)
+                                ),
+                            })?;
+                        let body_text = String::from_utf8_lossy(&error_bytes);
+                        let redacted = auth::redact_text(&body_text, &token_values);
+                        return Err(ProviderError::UpstreamHttp {
+                            status: status.as_u16(),
+                            retry_after,
+                            message: format!(
+                                "ChatGPT OAuth request failed: HTTP {}: {}",
+                                status.as_u16(),
+                                redacted
+                            ),
+                        });
+                    }
+                    if response
+                        .content_length()
+                        .is_some_and(|len| len > MAX_TRANSCRIBE_RESPONSE_BYTES as u64)
+                    {
+                        return Err(ProviderError::UpstreamProtocol(
+                            "ChatGPT OAuth transcription response exceeded 64 KiB".to_string(),
+                        ));
+                    }
+                    let mut response_bytes = Vec::new();
+                    (&mut response)
+                        .take((MAX_TRANSCRIBE_RESPONSE_BYTES + 1) as u64)
+                        .read_to_end(&mut response_bytes)
+                        .map_err(|error| {
+                            ProviderError::UpstreamTransport(format!(
+                                "ChatGPT OAuth request failed: {}",
+                                auth::redact_text(&error.to_string(), &token_values)
+                            ))
+                        })?;
+                    if response_bytes.len() > MAX_TRANSCRIBE_RESPONSE_BYTES {
+                        return Err(ProviderError::UpstreamProtocol(
+                            "ChatGPT OAuth transcription response exceeded 64 KiB".to_string(),
+                        ));
+                    }
+                    let parsed = strict_json::parse_slice(&response_bytes).map_err(|_| {
+                        ProviderError::UpstreamProtocol(
+                            "ChatGPT OAuth transcription response must be valid JSON".to_string(),
+                        )
+                    })?;
+                    let Some(object) = parsed.as_object() else {
+                        return Err(ProviderError::UpstreamProtocol(
+                            "ChatGPT OAuth transcription response must be a JSON object"
+                                .to_string(),
+                        ));
+                    };
+                    let Some(text) = object.get("text").and_then(Value::as_str) else {
+                        return Err(ProviderError::UpstreamProtocol(
+                            "ChatGPT OAuth transcription response is missing string text"
+                                .to_string(),
+                        ));
+                    };
+                    return Ok(text.to_string());
+                }
+                Err(error) => {
+                    let redacted = auth::redact_text(&error.to_string(), &token_values);
+                    return Err(ProviderError::UpstreamTransport(format!(
+                        "ChatGPT OAuth request failed: {redacted}"
+                    )));
+                }
+            }
+        }
+
+        unreachable!("ChatGPT OAuth transcription retry state")
     }
 }
 
@@ -11007,5 +11172,40 @@ mod tests {
             ])
         );
         assert_eq!(seen_bodies[2]["reasoning"]["summary"], json!("concise"));
+    }
+    #[test]
+    fn transcribe_url_derivation_maps_codex_and_chatgpt_bases_to_backend_api_transcribe() {
+        assert_eq!(
+            transcribe_url_for_base("https://chatgpt.com/backend-api/codex"),
+            "https://chatgpt.com/backend-api/transcribe"
+        );
+        assert_eq!(
+            transcribe_url_for_base("https://chatgpt.com/backend-api/codex/"),
+            "https://chatgpt.com/backend-api/transcribe"
+        );
+        assert_eq!(
+            transcribe_url_for_base("https://chatgpt.com"),
+            "https://chatgpt.com/backend-api/transcribe"
+        );
+        assert_eq!(
+            transcribe_url_for_base("https://chatgpt.com/"),
+            "https://chatgpt.com/backend-api/transcribe"
+        );
+        assert_eq!(
+            transcribe_url_for_base("https://chat.openai.com"),
+            "https://chat.openai.com/backend-api/transcribe"
+        );
+        assert_eq!(
+            transcribe_url_for_base("https://chatgpt.com/backend-api"),
+            "https://chatgpt.com/backend-api/transcribe"
+        );
+        assert_eq!(
+            transcribe_url_for_base("http://127.0.0.1:18081/backend-api/codex"),
+            "http://127.0.0.1:18081/backend-api/transcribe"
+        );
+        assert_eq!(
+            transcribe_url_for_base("http://127.0.0.1:18081"),
+            "http://127.0.0.1:18081/transcribe"
+        );
     }
 }

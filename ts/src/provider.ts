@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   ChatGPTOAuthError,
   ChatGPTOAuthCatalogUnavailableError,
@@ -71,7 +72,7 @@ import type {
   ModelCapability,
   ModelCatalogSnapshot,
 } from "./model-capabilities.js";
-import { parseJsonResponseStrict, parseJsonStrict } from "./utf8-json.js";
+import { decodeUtf8Strict, parseJsonResponseStrict, parseJsonStrict } from "./utf8-json.js";
 import {
   isReasoningModelCompatible,
   validateReplayableReasoningItem,
@@ -1903,6 +1904,114 @@ export class ChatGPTOAuthProvider {
       headers["X-OpenAI-Fedramp"] = "true";
     }
     return headers;
+  }
+
+  async transcribeAudio(
+    audioBytes: Buffer,
+    canonicalMime: string,
+    extension: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<string> {
+    const clientVersion = await this.resolveClientVersion();
+    const url = resolveTranscribeUrl(this.baseUrl);
+    const boundary = randomUUID();
+    const preamble = Buffer.from(
+      `--${boundary}\r\n`
+        + `Content-Disposition: form-data; name="file"; filename="audio.${extension}"\r\n`
+        + `Content-Type: ${canonicalMime}\r\n\r\n`,
+      "utf8",
+    );
+    const epilogue = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
+    const multipartBody = Buffer.concat([preamble, audioBytes, epilogue]);
+
+    let token = await tokenForRequest(this.authJsonPath);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tokenValues = [
+        token.access_token,
+        token.refresh_token,
+        token.id_token,
+        token.account_id,
+      ];
+      const headers = this.getHeaders(token, clientVersion);
+      headers["Content-Type"] = `multipart/form-data; boundary=${boundary}`;
+
+      const caller = callerAbortController(opts?.signal);
+      const timer = setTimeout(() => {
+        caller.controller.abort(
+          new Error(`ChatGPT OAuth transcription request timed out after ${this.timeout}ms`),
+        );
+      }, this.timeout);
+      timer.unref?.();
+
+      let response: globalThis.Response;
+      let rawBytes: Uint8Array;
+      try {
+        try {
+          response = await fetch(url, {
+            method: "POST",
+            redirect: "manual",
+            headers,
+            body: multipartBody,
+            signal: caller.controller.signal,
+          });
+        } catch (err) {
+          opts?.signal?.throwIfAborted();
+          throw new ChatGPTOAuthUnavailableError(
+            `ChatGPT OAuth transcription request failed: ${redactText(String(err), ...tokenValues)}`,
+          );
+        }
+
+        if (response.status >= 300 && response.status < 400) {
+          await cancelResponseBody(response, tokenValues, "request");
+          throw new ChatGPTOAuthUnavailableError(
+            `ChatGPT OAuth transcription request received unexpected HTTP ${response.status} redirect`,
+          );
+        }
+
+        if (!response.ok) {
+          if (response.status === 401 && attempt === 0) {
+            await cancelResponseBody(response, tokenValues, "request");
+            token = await refreshAfterUnauthorized(token);
+            continue;
+          }
+          const redacted = await readBoundedRedactedErrorBody(response, tokenValues);
+          throw new ChatGPTOAuthUpstreamError(
+            response.status,
+            `ChatGPT OAuth transcription request failed: HTTP ${response.status}: ${redacted}`,
+            response.headers.get("retry-after"),
+          );
+        }
+
+        rawBytes = await readBoundedTranscribeResponseBytes(
+          response,
+          MAX_TRANSCRIBE_RESPONSE_BYTES,
+          tokenValues,
+          opts?.signal,
+        );
+      } finally {
+        clearTimeout(timer);
+        caller.dispose();
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = parseJsonStrict(decodeUtf8Strict(rawBytes));
+      } catch {
+        throw new ChatGPTOAuthProtocolError("ChatGPT OAuth transcription response is not valid JSON");
+      }
+      if (
+        typeof parsed !== "object"
+        || parsed === null
+        || Array.isArray(parsed)
+        || typeof (parsed as Record<string, unknown>).text !== "string"
+      ) {
+        throw new ChatGPTOAuthProtocolError(
+          "ChatGPT OAuth transcription response must be a JSON object with a string text field",
+        );
+      }
+      return (parsed as Record<string, unknown>).text as string;
+    }
+    throw new Error("unreachable");
   }
 
   private async postJSON(
@@ -4627,15 +4736,26 @@ export function usageFromResponse(value: unknown): Usage | null {
     completion_tokens: completion,
     total_tokens: total,
   };
-  if (tokenDetails == null) return result;
-  if (typeof tokenDetails !== "object" || Array.isArray(tokenDetails)) return null;
-  const d = tokenDetails as Record<string, unknown>;
-  if (!isNonNegativeSafeInteger(d.cached_tokens)) return null;
-  result.cached_tokens = d.cached_tokens;
-  const cacheWriteTokens = d.cache_write_tokens;
-  if (cacheWriteTokens != null) {
-    if (!isNonNegativeSafeInteger(cacheWriteTokens)) return null;
-    result.cache_write_tokens = cacheWriteTokens;
+  if (tokenDetails != null) {
+    if (typeof tokenDetails !== "object" || Array.isArray(tokenDetails)) return null;
+    const d = tokenDetails as Record<string, unknown>;
+    if (!isNonNegativeSafeInteger(d.cached_tokens)) return null;
+    result.cached_tokens = d.cached_tokens;
+    const cacheWriteTokens = d.cache_write_tokens;
+    if (cacheWriteTokens != null) {
+      if (!isNonNegativeSafeInteger(cacheWriteTokens)) return null;
+      result.cache_write_tokens = cacheWriteTokens;
+    }
+  }
+  const outputTokenDetails = v.output_tokens_details;
+  if (outputTokenDetails != null) {
+    if (typeof outputTokenDetails !== "object" || Array.isArray(outputTokenDetails)) return null;
+    const out = outputTokenDetails as Record<string, unknown>;
+    const reasoningTokens = out.reasoning_tokens;
+    if (reasoningTokens != null) {
+      if (!isNonNegativeSafeInteger(reasoningTokens)) return null;
+      result.reasoning_tokens = reasoningTokens;
+    }
   }
   return result;
 }
@@ -4654,3 +4774,109 @@ function isNonNegativeSafeInteger(value: unknown): value is number {
 }
 
 export { REMOTE_COMPACTION_MARKER };
+
+const MAX_TRANSCRIBE_RESPONSE_BYTES = 64 * 1024;
+
+export function resolveTranscribeUrl(baseUrl: string): string {
+  let base = baseUrl.replace(/\/+$/, "");
+  if (base.endsWith("/codex")) {
+    base = base.slice(0, -"/codex".length);
+  } else if (
+    (
+      base === "https://chatgpt.com"
+      || base.startsWith("https://chatgpt.com/")
+      || base === "https://chat.openai.com"
+      || base.startsWith("https://chat.openai.com/")
+    )
+    && !base.includes("/backend-api")
+  ) {
+    base = `${base}/backend-api`;
+  }
+  return `${base}/transcribe`;
+}
+
+async function readBoundedTranscribeResponseBytes(
+  response: globalThis.Response,
+  maxBytes: number,
+  tokenValues: (string | null | undefined)[],
+  callerSignal?: AbortSignal,
+): Promise<Uint8Array> {
+  const contentLength = response.headers.get("content-length");
+  if (contentLength !== null && /^[0-9]+$/.test(contentLength.trim())) {
+    const declared = Number(contentLength.trim());
+    if (declared > maxBytes) {
+      await cancelResponseBody(response, tokenValues, "request");
+      throw new ChatGPTOAuthProtocolError("ChatGPT OAuth transcription response exceeds 64 KiB");
+    }
+  }
+  if (response.body == null) {
+    return new Uint8Array(0);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ChatGPTOAuthProtocolError("ChatGPT OAuth transcription response exceeds 64 KiB");
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    if (err instanceof ChatGPTOAuthError) throw err;
+    callerSignal?.throwIfAborted();
+    throw new ChatGPTOAuthUnavailableError(
+      `ChatGPT OAuth transcription response read failed: ${redactText(String(err), ...tokenValues)}`,
+    );
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+async function readBoundedRedactedErrorBody(
+  response: globalThis.Response,
+  tokenValues: (string | null | undefined)[],
+  maxBytes = 16 * 1024,
+): Promise<string> {
+  if (response.body == null) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const slice = total + value.byteLength > maxBytes
+        ? value.subarray(0, maxBytes - total)
+        : value;
+      chunks.push(slice);
+      total += slice.byteLength;
+      if (total >= maxBytes) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return redactText(new TextDecoder("utf-8", { fatal: false }).decode(merged), ...tokenValues);
+  } catch (err) {
+    return `unable to read upstream error body: ${redactText(String(err), ...tokenValues)}`;
+  } finally {
+    reader.releaseLock();
+  }
+}

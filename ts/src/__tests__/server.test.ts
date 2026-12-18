@@ -22,6 +22,7 @@ import {
   ChatGPTOAuthProvider,
   MODEL_CATALOG_TIMEOUT_MS,
   messagesToResponseItems,
+  usageFromResponse,
   type PreparedModel,
 } from "../provider.js";
 import type { CodexConfig } from "../codex-config.js";
@@ -2059,7 +2060,7 @@ describe("live model catalog routes", () => {
     });
   });
 
-  it("exposes every live catalog row without inventing timestamps or private prompts", async () => {
+  it("exposes every live catalog row with snapshot created seconds, reasoning metadata, and no private prompts", async () => {
     await withServer({}, async (baseUrl) => {
       const response = await fetch(`${baseUrl}/v1/models`);
       assert.equal(response.status, 200);
@@ -2084,9 +2085,14 @@ describe("live model catalog routes", () => {
       assert.equal(catalogOnly?.supports_reasoning_summary_parameter, true);
       assert.equal(catalogOnly?.default_reasoning_summary, "auto");
       assert.equal(catalogOnly?.comp_hash, "compatibility-family");
+      assert.equal(catalogOnly?.supports_reasoning, true);
+      assert.deepEqual(catalogOnly?.reasoning, {
+        supported_efforts: ["none", "low", "medium", "high", "xhigh", "max"],
+        default_effort: "low",
+      });
       assert.equal(Object.hasOwn(catalogOnly ?? {}, "supports_parallel_tool_calls"), false);
       for (const model of body.data) {
-        assert.equal(Object.hasOwn(model, "created"), false);
+        assert.equal(model.created, 1);
         assert.equal(Object.hasOwn(model, "base_instructions"), false);
         assert.equal(Object.hasOwn(model, "model_messages"), false);
       }
@@ -7133,6 +7139,320 @@ describe("Anthropic /v1/messages encrypted reasoning HTTP round-trip and OpenAI 
         upstream.close((err) => (err ? reject(err) : resolve()));
       });
       fs.rmSync(auth.directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PR #9 parity: GET /v1/models/:id, max_tokens hints, reasoning_tokens, and extension CORS", () => {
+  it("serves GET /v1/models/:id, returns 404 model_not_found for unknown/audio slugs, and preserves catalog errors", async () => {
+    await withServer({}, async (baseUrl) => {
+      const listRes = await fetch(`${baseUrl}/v1/models`);
+      const listBody = await listRes.json() as { data: Record<string, unknown>[] };
+      const expected = listBody.data.find((m) => m.id === "gpt-5.6-sol");
+      assert.ok(expected);
+
+      const singleRes = await fetch(`${baseUrl}/v1/models/gpt-5.6-sol`);
+      assert.equal(singleRes.status, 200);
+      const singleBody = await singleRes.json() as Record<string, unknown>;
+      assert.deepEqual(singleBody, expected);
+      assert.equal(singleBody.created, 1);
+      assert.equal(singleBody.supports_reasoning, true);
+      assert.deepEqual(singleBody.reasoning, {
+        supported_efforts: ["none", "low", "medium", "high", "xhigh", "max"],
+        default_effort: "low",
+      });
+
+      for (const missingSlug of ["missing-model", "gpt-4o-transcribe", "gpt-4o-mini-transcribe", "whisper-1"]) {
+        assert.equal(listBody.data.some((m) => m.id === missingSlug), false);
+        const notFoundRes = await fetch(`${baseUrl}/v1/models/${missingSlug}`);
+        assert.equal(notFoundRes.status, 404);
+        assert.deepEqual(await notFoundRes.json(), {
+          error: {
+            message: `The model \`${missingSlug}\` does not exist`,
+            type: "invalid_request_error",
+            param: null,
+            code: "model_not_found",
+          },
+        });
+      }
+    });
+
+    // Preserves 401 and 503 when catalogSnapshot fails first
+    await withServer({
+      catalogSnapshot: async () => {
+        throw new ChatGPTOAuthMissingError("ChatGPT OAuth auth file not found");
+      },
+    }, async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/v1/models/gpt-5.6-sol`);
+      assert.equal(res.status, 401);
+    });
+    await withServer({
+      catalogSnapshot: async () => {
+        throw new ChatGPTOAuthCatalogUnavailableError("catalog down");
+      },
+    }, async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/v1/models/gpt-5.6-sol`);
+      assert.equal(res.status, 503);
+    });
+  });
+
+  it("validates max_tokens and max_completion_tokens hints on /v1/chat/completions without forwarding them or conflicting", async () => {
+    const receivedChatOpts: Record<string, unknown>[] = [];
+    const provider = {
+      async chat(_messages: unknown, opts: Record<string, unknown>) {
+        receivedChatOpts.push(opts);
+        return {
+          content: "ok",
+          tool_calls: [],
+          finish_reason: "stop",
+          usage: { prompt_tokens: 4, completion_tokens: 6, total_tokens: 10 },
+          reasoning_content: null,
+          raw: null,
+          response_id: "resp-hint",
+        };
+      },
+    };
+    await withServer(provider, async (baseUrl) => {
+      for (const validControl of [
+        { max_tokens: 128 },
+        { max_completion_tokens: 256 },
+        { max_tokens: 64, max_completion_tokens: 512 },
+        { max_tokens: null, max_completion_tokens: null },
+      ]) {
+        const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "gpt-5.6-sol",
+            messages: [{ role: "user", content: "hi" }],
+            ...validControl,
+          }),
+        });
+        assert.equal(res.status, 200, await res.clone().text());
+      }
+      assert.equal(receivedChatOpts.length, 4);
+      for (const opts of receivedChatOpts) {
+        assert.equal("maxTokens" in opts, false);
+      }
+
+      for (const invalidControl of [
+        { max_tokens: 0 },
+        { max_tokens: -5 },
+        { max_tokens: 1.5 },
+        { max_tokens: "128" },
+        { max_completion_tokens: 0 },
+        { max_completion_tokens: -1 },
+        { max_completion_tokens: 2.25 },
+        { max_completion_tokens: "128" },
+      ]) {
+        const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "gpt-5.6-sol",
+            messages: [{ role: "user", content: "hi" }],
+            ...invalidControl,
+          }),
+        });
+        assert.equal(res.status, 400);
+        const errBody = await res.json() as { error: { type: string } };
+        assert.equal(errBody.error.type, "invalid_request_error");
+      }
+      assert.equal(receivedChatOpts.length, 4);
+    });
+  });
+
+  it("parses output_tokens_details.reasoning_tokens and emits completion_tokens_details in streaming and non-streaming usage", async () => {
+    assert.deepEqual(
+      usageFromResponse({
+        input_tokens: 10,
+        output_tokens: 25,
+        total_tokens: 35,
+        output_tokens_details: { reasoning_tokens: 12 },
+      }),
+      { prompt_tokens: 10, completion_tokens: 25, total_tokens: 35, reasoning_tokens: 12 },
+    );
+    assert.deepEqual(
+      usageFromResponse({
+        input_tokens: 10,
+        output_tokens: 25,
+        total_tokens: 35,
+        input_tokens_details: { cached_tokens: 4 },
+        output_tokens_details: { reasoning_tokens: 0 },
+      }),
+      { prompt_tokens: 10, completion_tokens: 25, total_tokens: 35, cached_tokens: 4, reasoning_tokens: 0 },
+    );
+    assert.equal(
+      usageFromResponse({
+        input_tokens: 10,
+        output_tokens: 25,
+        total_tokens: 35,
+        output_tokens_details: { reasoning_tokens: -1 },
+      }),
+      null,
+    );
+    assert.equal(
+      usageFromResponse({
+        input_tokens: 10,
+        output_tokens: 25,
+        total_tokens: 35,
+        output_tokens_details: [],
+      }),
+      null,
+    );
+
+    const provider = {
+      async chat() {
+        return {
+          content: "answer",
+          tool_calls: [],
+          finish_reason: "stop",
+          usage: { prompt_tokens: 10, completion_tokens: 25, total_tokens: 35, cached_tokens: 2, reasoning_tokens: 15 },
+          reasoning_content: null,
+          raw: null,
+          response_id: "resp-reasoning-usage",
+        };
+      },
+      async *createChatStream() {
+        yield { type: "content", text: "answer" };
+        yield {
+          type: "finish",
+          finish_reason: "stop",
+          response_id: "resp-stream-usage",
+          usage: {
+            input_tokens: 10,
+            output_tokens: 25,
+            total_tokens: 35,
+            output_tokens_details: { reasoning_tokens: 15 },
+          },
+        };
+      },
+    };
+    await withServer(provider, async (baseUrl) => {
+      const nonStream = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-5.6-sol", messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(nonStream.status, 200);
+      const nonStreamJson = await nonStream.json() as { usage: Record<string, unknown> };
+      assert.deepEqual(nonStreamJson.usage, {
+        prompt_tokens: 10,
+        completion_tokens: 25,
+        total_tokens: 35,
+        prompt_tokens_details: { cached_tokens: 2 },
+        completion_tokens_details: { reasoning_tokens: 15 },
+      });
+
+      const streamRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gpt-5.6-sol",
+          stream: true,
+          stream_options: { include_usage: true },
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      assert.equal(streamRes.status, 200);
+      const streamText = await streamRes.text();
+      const usageChunk = streamText
+        .split("\n")
+        .filter((line) => line.startsWith("data: ") && line !== "data: [DONE]")
+        .map((line) => JSON.parse(line.slice(6)) as { usage?: Record<string, unknown> })
+        .find((chunk) => chunk.usage != null);
+      assert.deepEqual(usageChunk?.usage, {
+        prompt_tokens: 10,
+        completion_tokens: 25,
+        total_tokens: 35,
+        completion_tokens_details: { reasoning_tokens: 15 },
+      });
+    });
+  });
+
+  it("enables CORS strictly for browser-extension origins on API routes and never on /auth or /auth/*", async () => {
+    const previousAdminKey = process.env.CODEX_AS_API_ADMIN_KEY;
+    process.env.CODEX_AS_API_ADMIN_KEY = "test-admin-secret-cors";
+    try {
+      await withServer({}, async (baseUrl) => {
+        for (const extOrigin of [
+          "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+          "moz-extension://12345678-1234-1234-1234-123456789abc",
+          "safari-web-extension://com.example.extension_1",
+        ]) {
+          const preflight = await fetch(`${baseUrl}/v1/chat/completions`, {
+            method: "OPTIONS",
+            headers: {
+              Origin: extOrigin,
+              "Access-Control-Request-Method": "POST",
+              "Access-Control-Request-Headers": "Authorization, Content-Type, X-OpenAI-Subagent",
+            },
+          });
+          assert.equal(preflight.status, 204);
+          assert.equal(preflight.headers.get("access-control-allow-origin"), extOrigin);
+          assert.equal(preflight.headers.get("access-control-allow-methods"), "GET, POST, OPTIONS");
+          assert.equal(preflight.headers.get("access-control-allow-headers"), "Authorization, Content-Type, X-OpenAI-Subagent");
+          assert.equal(preflight.headers.get("access-control-max-age"), "600");
+          assert.equal(preflight.headers.get("vary")?.includes("Origin"), true);
+
+          const defaultHeadersPreflight = await fetch(`${baseUrl}/v1/models`, {
+            method: "OPTIONS",
+            headers: { Origin: extOrigin, "Access-Control-Request-Headers": "invalid header name" },
+          });
+          assert.equal(defaultHeadersPreflight.status, 204);
+          assert.equal(defaultHeadersPreflight.headers.get("access-control-allow-headers"), "authorization, content-type");
+
+          const actual = await fetch(`${baseUrl}/v1/models`, {
+            headers: { Origin: extOrigin },
+          });
+          assert.equal(actual.status, 200);
+          assert.equal(actual.headers.get("access-control-allow-origin"), extOrigin);
+          assert.equal(actual.headers.get("access-control-expose-headers"), "Retry-After, retry-after-ms");
+          assert.equal(actual.headers.get("vary")?.includes("Origin"), true);
+        }
+
+        // Non-extension or malformed origins receive ZERO Access-Control-* headers
+        for (const nonExtOrigin of [
+          undefined,
+          "http://localhost:3000",
+          "https://chatgpt.com",
+          "null",
+          "chrome-extension://",
+          "chrome-extension://abc/def",
+          "chrome-extension://abc?x=1",
+        ]) {
+          const res = await fetch(`${baseUrl}/v1/models`, {
+            headers: nonExtOrigin ? { Origin: nonExtOrigin } : {},
+          });
+          assert.equal(res.headers.get("access-control-allow-origin"), null);
+          assert.equal(res.headers.get("access-control-expose-headers"), null);
+        }
+
+        // /auth and /auth/* NEVER emit Access-Control-* headers even for valid extension Origin
+        const extOrigin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        for (const [method, authRoute] of [
+          ["OPTIONS", "/auth"],
+          ["OPTIONS", "/auth/status"],
+          ["OPTIONS", "/auth/login"],
+          ["GET", "/auth/status"],
+          ["POST", "/auth/login"],
+          ["GET", "/auth/unknown"],
+        ] as const) {
+          const res = await fetch(`${baseUrl}${authRoute}`, {
+            method,
+            headers: {
+              Origin: extOrigin,
+              Authorization: "Bearer test-admin-secret-cors",
+            },
+          });
+          assert.equal(res.headers.get("access-control-allow-origin"), null, `${method} ${authRoute}`);
+          assert.equal(res.headers.get("access-control-allow-methods"), null, `${method} ${authRoute}`);
+          assert.equal(res.headers.get("access-control-expose-headers"), null, `${method} ${authRoute}`);
+        }
+      });
+    } finally {
+      if (previousAdminKey === undefined) delete process.env.CODEX_AS_API_ADMIN_KEY;
+      else process.env.CODEX_AS_API_ADMIN_KEY = previousAdminKey;
     }
   });
 });

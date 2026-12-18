@@ -284,9 +284,22 @@ pub fn load_token_data(auth_json_path: Option<&str>) -> Result<ChatGPTTokenData,
     let (data, encrypted) = read_auth_document(&path)?;
     let token = token_data_from_document(&data, path.clone())?;
     if !encrypted && encryption_key_from_env()?.is_some() {
-        write_auth_json(&path, &data)?;
+        let lock = refresh_lock(&path)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| AuthError::Internal("OAuth store lock is poisoned".to_string()))?;
+        return load_token_data_locked(&path);
     }
     Ok(token)
+}
+
+fn load_token_data_locked(path: &Path) -> Result<ChatGPTTokenData, AuthError> {
+    let (latest_data, now_encrypted) = read_auth_document(path)?;
+    let latest_token = token_data_from_document(&latest_data, path.to_path_buf())?;
+    if !now_encrypted && encryption_key_from_env()?.is_some() {
+        write_auth_json(path, &latest_data)?;
+    }
+    Ok(latest_token)
 }
 
 fn read_auth_document(path: &Path) -> Result<(Value, bool), AuthError> {
@@ -301,15 +314,24 @@ fn read_auth_document(path: &Path) -> Result<(Value, bool), AuthError> {
 }
 
 fn parse_auth_document(raw: &str) -> Result<(Value, bool), AuthError> {
+    let configured_key = encryption_key_from_env()?;
     let parsed = strict_json::parse_str(raw)
         .map_err(|_| AuthError::OAuth("ChatGPT OAuth auth file is invalid JSON".to_string()))?;
     let encrypted = parsed
         .as_object()
-        .and_then(|object| object.get("format"))
-        .and_then(Value::as_str)
-        == Some(AUTH_ENCRYPTION_FORMAT);
+        .is_some_and(|object| object.contains_key("format"));
     if encrypted {
-        let key = encryption_key_from_env()?.ok_or_else(|| {
+        if parsed
+            .as_object()
+            .and_then(|object| object.get("format"))
+            .and_then(Value::as_str)
+            != Some(AUTH_ENCRYPTION_FORMAT)
+        {
+            return Err(AuthError::OAuth(
+                "encrypted auth file has an unsupported format".to_string(),
+            ));
+        }
+        let key = configured_key.ok_or_else(|| {
             AuthError::OAuth(format!("encrypted auth file requires {ENCRYPTION_KEY_ENV}"))
         })?;
         let data = decrypt_auth_document(&key, &parsed)?;
@@ -319,7 +341,25 @@ fn parse_auth_document(raw: &str) -> Result<(Value, bool), AuthError> {
     }
 }
 
+#[cfg(test)]
+static TEST_ENCRYPTION_ENV_RWLOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ENCRYPTION_ENV_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn encryption_key_from_env() -> Result<Option<[u8; 32]>, AuthError> {
+    #[cfg(test)]
+    let _read_guard = if TEST_ENCRYPTION_ENV_BYPASS.with(|cell| cell.get()) {
+        None
+    } else {
+        Some(
+            TEST_ENCRYPTION_ENV_RWLOCK
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    };
     match std::env::var(ENCRYPTION_KEY_ENV) {
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => Err(AuthError::OAuth(format!(
@@ -407,6 +447,11 @@ fn decrypt_auth_document(key: &[u8; 32], envelope: &Value) -> Result<Value, Auth
         .get("ciphertext")
         .and_then(Value::as_str)
         .ok_or_else(|| AuthError::OAuth("encrypted auth file is missing ciphertext".to_string()))?;
+    if object.len() != 4 {
+        return Err(AuthError::OAuth(
+            "encrypted auth file contains unexpected fields".to_string(),
+        ));
+    }
     let nonce_bytes = STANDARD_NO_PAD
         .decode(nonce_text)
         .or_else(|_| STANDARD.decode(nonce_text))
@@ -1001,9 +1046,9 @@ fn validate_refresh_url(value: String) -> Result<String, AuthError> {
 }
 
 pub fn validate_auth_environment() -> Result<(), String> {
-    refresh_url_from_environment()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    refresh_url_from_environment().map_err(|error| error.to_string())?;
+    encryption_key_from_env().map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn validate_refreshed_token_accounts(payload: &Value, account_id: &str) -> Result<(), AuthError> {
@@ -1033,7 +1078,7 @@ fn refresh_from_observed(
         .lock()
         .map_err(|_| AuthError::Refresh("OAuth refresh lock is poisoned".to_string()))?;
 
-    let latest = load_token_data(current.auth_path.to_str())?;
+    let latest = load_token_data_locked(&current.auth_path)?;
     fail_if_account_changed(&current, &latest)?;
     if current.login_generation != latest.login_generation
         || access_token_changed(&current, &latest)
@@ -1204,7 +1249,7 @@ fn persist_refresh_payload(
 
     write_auth_json(&current.auth_path, &data)
         .map_err(|error| AuthError::Internal(error.to_string()))?;
-    load_token_data(current.auth_path.to_str())
+    load_token_data_locked(&current.auth_path)
         .map_err(|error| AuthError::Internal(error.to_string()))
 }
 
@@ -1234,11 +1279,12 @@ fn apply_refresh_payload(data: &mut Value, payload: &Value) -> Result<(), AuthEr
 }
 
 #[cfg(test)]
+pub(crate) static AUTH_PATH_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
-
-    static AUTH_PATH_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn encryption_key_accepts_base64_and_hex_and_rejects_other_values() {
@@ -1277,6 +1323,311 @@ mod tests {
         assert_eq!(decrypt_auth_document(&key, &first).unwrap(), data);
         assert_eq!(decrypt_auth_document(&key, &second).unwrap(), data);
         assert!(decrypt_auth_document(&[8u8; 32], &first).is_err());
+    }
+    struct EncryptionKeyEnvGuard {
+        prev_key: Option<std::ffi::OsString>,
+        _write_guard: std::sync::RwLockWriteGuard<'static, ()>,
+        _path_guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl EncryptionKeyEnvGuard {
+        fn lock() -> Self {
+            let path_guard = AUTH_PATH_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let write_guard = TEST_ENCRYPTION_ENV_RWLOCK
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            TEST_ENCRYPTION_ENV_BYPASS.with(|cell| cell.set(true));
+            Self {
+                prev_key: std::env::var_os(ENCRYPTION_KEY_ENV),
+                _write_guard: write_guard,
+                _path_guard: path_guard,
+            }
+        }
+    }
+
+    impl Drop for EncryptionKeyEnvGuard {
+        fn drop(&mut self) {
+            restore_env(ENCRYPTION_KEY_ENV, self.prev_key.take());
+            TEST_ENCRYPTION_ENV_BYPASS.with(|cell| cell.set(false));
+        }
+    }
+
+    #[test]
+    fn deterministic_cross_runtime_encrypted_vector_and_envelope_validation() {
+        let _guard = EncryptionKeyEnvGuard::lock();
+        let key_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let key = parse_encryption_key(key_hex).unwrap();
+        let expected_key: [u8; 32] = core::array::from_fn(|i| i as u8);
+        assert_eq!(key, expected_key);
+
+        let vector = serde_json::json!({
+            "format": "codex-as-api-auth-encrypted-v1",
+            "alg": "AES-256-GCM",
+            "nonce": "AAECAwQFBgcICQoL",
+            "ciphertext": "PCC3brGNnXbiJfKpi8sbBeKi4ESEWXNeTAiO4HMaIoh6Ms+fzKRh6yvQEIbt6QoCzDhO73S1gfYd9kl6d5abmq9Voljp80cCfyCHX82jLIFc1b0NHQY9Ssff+uId3t+v59org8IzrWn2Q0rdIxBPXYBFEN/O9AfnMCkUV5Vy4SJlGMM2wHqGMeA"
+        });
+        let expected_plaintext = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "a.b.c",
+                "account_id": "acct-1",
+                "id_token": "d.e.f",
+                "refresh_token": "rt-1"
+            }
+        });
+        assert_eq!(decrypt_auth_document(&key, &vector).unwrap(), expected_plaintext);
+
+        std::env::set_var(ENCRYPTION_KEY_ENV, key_hex);
+        let (parsed_doc, was_encrypted) = parse_auth_document(&vector.to_string()).unwrap();
+        assert!(was_encrypted);
+        assert_eq!(parsed_doc, expected_plaintext);
+
+        let reencrypted = encrypt_auth_document(&key, &expected_plaintext).unwrap();
+        assert_eq!(reencrypted.as_object().unwrap().len(), 4);
+        assert!(!reencrypted["nonce"].as_str().unwrap().contains('='));
+        assert!(!reencrypted["ciphertext"].as_str().unwrap().contains('='));
+
+        let mut with_sidecar = vector.clone();
+        with_sidecar.as_object_mut().unwrap().insert(
+            "tokens".to_string(),
+            serde_json::json!({"access_token": "unauthenticated"}),
+        );
+        let sidecar_err = parse_auth_document(&with_sidecar.to_string())
+            .unwrap_err()
+            .to_string();
+        assert!(sidecar_err.contains("unexpected fields"), "{sidecar_err}");
+
+        for unsupported in [
+            serde_json::json!({
+                "format": "codex-as-api-auth-encrypted-v2",
+                "alg": "AES-256-GCM",
+                "nonce": "AAECAwQFBgcICQoL",
+                "ciphertext": "YWJj"
+            }),
+            serde_json::json!({"format": 2}),
+        ] {
+            let err_with_key = parse_auth_document(&unsupported.to_string())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_with_key.contains("encrypted auth file has an unsupported format"),
+                "{err_with_key}"
+            );
+            std::env::remove_var(ENCRYPTION_KEY_ENV);
+            let err_without_key = parse_auth_document(&unsupported.to_string())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_without_key.contains("encrypted auth file has an unsupported format"),
+                "{err_without_key}"
+            );
+            std::env::set_var(ENCRYPTION_KEY_ENV, key_hex);
+        }
+
+    }
+
+    #[test]
+    fn load_token_data_migrates_plaintext_under_lock_without_clobbering_concurrent_update() {
+        let _guard = EncryptionKeyEnvGuard::lock();
+        let key_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        std::env::set_var(ENCRYPTION_KEY_ENV, key_hex);
+
+        let dir = std::env::temp_dir().join(format!("auth-migrate-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auth.json");
+        let make_jwt = |marker: &str| {
+            format!(
+                "h.{}.s",
+                URL_SAFE_NO_PAD.encode(format!(
+                    r#"{{"https://api.openai.com/auth":{{"chatgpt_account_id":"acct-1"}},"jti":"{marker}"}}"#
+                ))
+            )
+        };
+        let jwt_v1 = make_jwt("v1");
+        let plaintext_v1 = serde_json::to_vec_pretty(&serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": jwt_v1,
+                "id_token": jwt_v1,
+                "refresh_token": "refresh-v1-secret",
+                "account_id": "acct-1"
+            }
+        }))
+        .unwrap();
+        fs::write(&path, &plaintext_v1).unwrap();
+
+        // local_auth_status must be strictly read-only and NOT migrate disk.
+        assert_eq!(local_auth_status(path.to_str()), "authenticated");
+        assert_eq!(fs::read(&path).unwrap(), plaintext_v1);
+
+        // Single-caller migration encrypts plaintext in place.
+        let migrated = load_token_data(path.to_str()).unwrap();
+        assert_eq!(migrated.refresh_token, "refresh-v1-secret");
+        let on_disk_after = fs::read_to_string(&path).unwrap();
+        assert!(!on_disk_after.contains("refresh-v1-secret"));
+        let envelope: Value = serde_json::from_str(&on_disk_after).unwrap();
+        assert_eq!(envelope["format"], AUTH_ENCRYPTION_FORMAT);
+        assert_eq!(envelope.as_object().unwrap().len(), 4);
+
+        // Concurrent race: if plaintext was observed before acquiring refresh_lock, but another
+        // writer encrypted rotated credentials while holding refresh_lock, load_token_data must
+        // not clobber the newer encrypted file with the stale plaintext document.
+        fs::write(&path, &plaintext_v1).unwrap();
+        let store_lock = refresh_lock(&path).unwrap();
+        let held = store_lock.lock().unwrap();
+        let path_for_thread = path.clone();
+        let handle = std::thread::spawn(move || {
+            TEST_ENCRYPTION_ENV_BYPASS.with(|cell| cell.set(true));
+            let res = load_token_data(path_for_thread.to_str());
+            TEST_ENCRYPTION_ENV_BYPASS.with(|cell| cell.set(false));
+            res.unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let jwt_v2 = make_jwt("v2");
+        let doc_v2 = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": jwt_v2,
+                "id_token": jwt_v2,
+                "refresh_token": "refresh-v2-rotated",
+                "account_id": "acct-1"
+            }
+        });
+        write_auth_json(&path, &doc_v2).unwrap();
+        let encrypted_v2_bytes = fs::read(&path).unwrap();
+        drop(held);
+
+        let loaded = handle.join().unwrap();
+        assert_eq!(loaded.refresh_token, "refresh-v2-rotated");
+        assert_eq!(fs::read(&path).unwrap(), encrypted_v2_bytes);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_auth_status_and_startup_validation_handle_missing_wrong_and_malformed_keys() {
+        let _guard = EncryptionKeyEnvGuard::lock();
+        let prev_refresh = std::env::var_os(REFRESH_URL_OVERRIDE_ENV);
+        std::env::remove_var(REFRESH_URL_OVERRIDE_ENV);
+
+        let key_a = "11".repeat(32);
+        let key_b = "22".repeat(32);
+        let malformed_secret = "malformed-secret-key-material-never-leak";
+
+        std::env::remove_var(ENCRYPTION_KEY_ENV);
+        assert!(validate_auth_environment().is_ok());
+        std::env::set_var(ENCRYPTION_KEY_ENV, &key_a);
+        assert!(validate_auth_environment().is_ok());
+        std::env::set_var(ENCRYPTION_KEY_ENV, malformed_secret);
+        let env_err = validate_auth_environment().unwrap_err();
+        assert!(env_err.contains(ENCRYPTION_KEY_ENV));
+        assert!(!env_err.contains(malformed_secret));
+
+        let dir = std::env::temp_dir().join(format!("auth-status-key-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auth.json");
+        let jwt = format!(
+            "h.{}.s",
+            URL_SAFE_NO_PAD
+                .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-1"}}"#)
+        );
+        let plaintext = serde_json::to_vec(&serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": jwt,
+                "id_token": jwt,
+                "refresh_token": "plain-refresh-token"
+            }
+        }))
+        .unwrap();
+        fs::write(&path, &plaintext).unwrap();
+
+        // Plaintext store + malformed key -> reauthentication_required, disk stays plaintext.
+        std::env::set_var(ENCRYPTION_KEY_ENV, malformed_secret);
+        assert_eq!(local_auth_status(path.to_str()), "reauthentication_required");
+        assert_eq!(fs::read(&path).unwrap(), plaintext);
+
+        // Plaintext store + valid key -> authenticated, disk STILL stays plaintext (read-only!).
+        std::env::set_var(ENCRYPTION_KEY_ENV, &key_a);
+        assert_eq!(local_auth_status(path.to_str()), "authenticated");
+        assert_eq!(fs::read(&path).unwrap(), plaintext);
+
+        // Migrate via write_auth_json, then test valid / missing / wrong / malformed keys.
+        let tokens = serde_json::json!({
+            "access_token": jwt,
+            "id_token": jwt,
+            "refresh_token": "encrypted-refresh-token"
+        });
+        with_login_store_lock(&path, |store| store.commit(&tokens)).unwrap();
+        let encrypted_disk = fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&encrypted_disk).contains("encrypted-refresh-token"));
+        assert_eq!(local_auth_status(path.to_str()), "authenticated");
+
+        std::env::remove_var(ENCRYPTION_KEY_ENV);
+        assert_eq!(local_auth_status(path.to_str()), "reauthentication_required");
+        std::env::set_var(ENCRYPTION_KEY_ENV, &key_b);
+        assert_eq!(local_auth_status(path.to_str()), "reauthentication_required");
+        std::env::set_var(ENCRYPTION_KEY_ENV, malformed_secret);
+        assert_eq!(local_auth_status(path.to_str()), "reauthentication_required");
+        assert_eq!(fs::read(&path).unwrap(), encrypted_disk);
+
+        restore_env(REFRESH_URL_OVERRIDE_ENV, prev_refresh);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn login_store_commit_and_persist_refresh_payload_encrypt_when_key_is_set() {
+        let _guard = EncryptionKeyEnvGuard::lock();
+        std::env::set_var(ENCRYPTION_KEY_ENV, "33".repeat(32));
+
+        let dir = std::env::temp_dir().join(format!("auth-commit-refresh-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auth.json");
+        let make_jwt = |tag: &str| {
+            format!(
+                "h.{}.s",
+                URL_SAFE_NO_PAD.encode(format!(
+                    r#"{{"https://api.openai.com/auth":{{"chatgpt_account_id":"acct-1"}},"sub":"{tag}"}}"#
+                ))
+            )
+        };
+        let initial_jwt = make_jwt("initial");
+        let initial_tokens = serde_json::json!({
+            "access_token": initial_jwt,
+            "id_token": initial_jwt,
+            "refresh_token": "initial-refresh-secret"
+        });
+        with_login_store_lock(&path, |store| store.commit(&initial_tokens)).unwrap();
+        let committed_raw = fs::read_to_string(&path).unwrap();
+        assert!(!committed_raw.contains("initial-refresh-secret"));
+        assert!(!committed_raw.contains(&initial_jwt));
+        let committed_env: Value = serde_json::from_str(&committed_raw).unwrap();
+        assert_eq!(committed_env["format"], AUTH_ENCRYPTION_FORMAT);
+
+        let current = load_token_data(path.to_str()).unwrap();
+        assert_eq!(current.refresh_token, "initial-refresh-secret");
+        assert!(current.login_generation.is_some());
+
+        let refreshed_jwt = make_jwt("refreshed");
+        let refresh_payload = serde_json::json!({
+            "access_token": refreshed_jwt,
+            "id_token": refreshed_jwt,
+            "refresh_token": "rotated-refresh-secret"
+        });
+        let updated = persist_refresh_payload(&current, &refresh_payload, &refreshed_jwt).unwrap();
+        assert_eq!(updated.access_token, refreshed_jwt);
+        assert_eq!(updated.refresh_token, "rotated-refresh-secret");
+        assert_eq!(updated.login_generation, current.login_generation);
+        let refreshed_raw = fs::read_to_string(&path).unwrap();
+        assert!(!refreshed_raw.contains("rotated-refresh-secret"));
+        assert!(!refreshed_raw.contains(&refreshed_jwt));
+        let (decrypted_doc, is_enc) = read_auth_document(&path).unwrap();
+        assert!(is_enc);
+        assert!(decrypted_doc.get("last_refresh").and_then(Value::as_str).is_some());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

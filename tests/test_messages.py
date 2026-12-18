@@ -243,3 +243,21 @@ def test_message_and_assistant_response_reasoning_items_validation():
     with pytest.raises(TypeError) as resp_type_err:
         AssistantResponse(content="hi", finish_reason="stop", reasoning_items=["bad"])  # type: ignore[list-item]
     assert "must contain dict values" in str(resp_type_err.value)
+
+
+def test_usage_reasoning_tokens_validation():
+    from codex_as_api.messages import Usage
+
+    default_usage = Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30)
+    assert default_usage.reasoning_tokens is None
+
+    zero_usage = Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30, reasoning_tokens=0)
+    assert zero_usage.reasoning_tokens == 0
+
+    pos_usage = Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30, reasoning_tokens=12)
+    assert pos_usage.reasoning_tokens == 12
+
+    for invalid in (-1, True, False, 1.5, "4"):
+        with pytest.raises(ValueError) as caught:
+            Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30, reasoning_tokens=invalid)  # type: ignore[arg-type]
+        assert "Usage.reasoning_tokens" in str(caught.value)

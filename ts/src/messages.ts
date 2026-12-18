@@ -54,6 +54,7 @@ export interface Usage {
   total_tokens: number;
   cached_tokens?: number;
   cache_write_tokens?: number;
+  reasoning_tokens?: number;
 }
 
 export type FinishReason = "stop" | "tool_calls" | null;

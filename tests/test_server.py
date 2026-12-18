@@ -300,7 +300,12 @@ def test_models_returns_live_safe_metadata(client):
     assert model["supports_reasoning_summary_parameter"] is True
     assert model["default_reasoning_summary"] == "auto"
     assert model["comp_hash"] is None
-    assert "created" not in model
+    assert isinstance(model["created"], int)
+    assert model["supports_reasoning"] is True
+    assert model["reasoning"] == {
+        "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+        "default_effort": "low",
+    }
     assert "base_instructions" not in model
 
 
@@ -354,6 +359,9 @@ def test_models_preserves_official_optional_catalog_semantics(
     assert model["description"] is None
     assert model["supported_reasoning_levels"] == []
     assert model["default_reasoning_level"] is None
+    assert model["supports_reasoning"] is False
+    assert model["reasoning"] == {"supported_efforts": [], "default_effort": None}
+    assert isinstance(model["created"], int)
     assert model["default_verbosity"] is None
     assert model["context_window"] is None
     assert model["max_context_window"] is None
@@ -7161,3 +7169,344 @@ def test_web_search_open_page_and_find_in_page_across_endpoints(client, monkeypa
     )
     assert chat_res.status_code == 502
     assert chat_res.json()["error"]["type"] == "upstream_protocol_error"
+
+
+def test_auth_status_endpoint_validates_decryption_without_migrating_disk(monkeypatch, tmp_path, auth_json_factory):
+    from fastapi.testclient import TestClient
+
+    import codex_as_api.server as server_mod
+
+    key_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    auth_path = auth_json_factory(account_id="acc-status-ro", refresh_token="rt-status-ro")
+    original_bytes = auth_path.read_bytes()
+    monkeypatch.setenv("CODEX_AS_API_ADMIN_KEY", "admin-secret")
+    monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", key_hex)
+    monkeypatch.setattr(server_mod, "AUTH_PATH", str(auth_path))
+
+    test_client = TestClient(server_mod.app, raise_server_exceptions=False)
+    headers = {"Authorization": "Bearer admin-secret"}
+    resp = test_client.get("/auth/status", headers=headers)
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "authenticated"}
+    # /auth/status MUST NOT migrate plaintext auth.json on disk!
+    assert auth_path.read_bytes() == original_bytes
+
+    # Malformed encryption key must report reauthentication_required even on plaintext auth file
+    monkeypatch.setenv("CODEX_AS_API_ENCRYPTION_KEY", "bad-key")
+    bad_resp = test_client.get("/auth/status", headers=headers)
+    assert bad_resp.status_code == 200
+    assert bad_resp.json() == {"status": "reauthentication_required"}
+    assert "bad-key" not in bad_resp.text
+    assert auth_path.read_bytes() == original_bytes
+
+
+def test_model_by_id_endpoint_percent_encoded_slash_and_catalog_errors(
+    client,
+    monkeypatch,
+    model_catalog_document,
+    recording_backend: RecordingBackend,
+):
+    from fastapi.testclient import TestClient
+
+    import codex_as_api.server as server_mod
+
+    # Verify no fake audio models appear in GET /v1/models
+    list_resp = client.get("/v1/models")
+    assert list_resp.status_code == 200
+    listed_ids = {m["id"] for m in list_resp.json()["data"]}
+    assert listed_ids.isdisjoint({"whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"})
+
+    # Exact slug match
+    one_resp = client.get("/v1/models/gpt-5.6-sol")
+    assert one_resp.status_code == 200
+    one_body = one_resp.json()
+    assert one_body["id"] == "gpt-5.6-sol"
+    assert one_body["object"] == "model"
+    assert isinstance(one_body["created"], int)
+    assert one_body["supports_reasoning"] is True
+    assert one_body["reasoning"]["default_effort"] == "low"
+
+    # Unknown slug -> 404 exact OpenAI model_not_found schema
+    missing_resp = client.get("/v1/models/does-not-exist")
+    assert missing_resp.status_code == 404
+    assert missing_resp.json() == {
+        "error": {
+            "message": "The model `does-not-exist` does not exist",
+            "type": "invalid_request_error",
+            "param": None,
+            "code": "model_not_found",
+        }
+    }
+
+    # Single-segment percent-encoded %2F matches decoded slug, while unencoded /v1/models/a/b and /v1/models/ do not!
+    slash_row = dict(model_catalog_document["models"][0], slug="org/custom-model", display_name="org/custom-model")
+    now = time.time()
+    slash_snapshot = parse_model_catalog(
+        {"models": [slash_row]},
+        key=("account", "https://example.test/codex", "0.164.0"),
+        etag='"slash"',
+        fetched_at=now,
+        expires_at=now + 300,
+    )
+    catalog_calls = 0
+
+    class SlashCatalogProvider:
+        def get_model_catalog(self):
+            nonlocal catalog_calls
+            catalog_calls += 1
+            return slash_snapshot
+
+    monkeypatch.setattr(server_mod, "_provider", SlashCatalogProvider())
+    tc = TestClient(server_mod.app, raise_server_exceptions=False)
+    enc_hit = tc.get("/v1/models/org%2Fcustom-model")
+    assert enc_hit.status_code == 200
+    assert enc_hit.json()["id"] == "org/custom-model"
+    assert catalog_calls == 1
+
+    enc_miss = tc.get("/v1/models/org%2Fother")
+    assert enc_miss.status_code == 404
+    assert enc_miss.json()["error"]["message"] == "The model `org/other` does not exist"
+    assert catalog_calls == 2
+
+    for unrouted in ("/v1/models/org/custom-model", "/v1/models/"):
+        unrouted_resp = tc.get(unrouted)
+        assert unrouted_resp.status_code == 404
+        assert "error" not in unrouted_resp.json()
+    assert catalog_calls == 2
+
+    # Catalog fetch runs FIRST so 401 and 503 are preserved even for unknown model IDs
+    class FailingAuthProvider:
+        def get_model_catalog(self):
+            raise ChatGPTOAuthMissingError("missing")
+
+    monkeypatch.setattr(server_mod, "_provider", FailingAuthProvider())
+    assert tc.get("/v1/models/unknown").status_code == 401
+
+    class FailingCatalogProvider:
+        def get_model_catalog(self):
+            raise ChatGPTOAuthCatalogUnavailableError("catalog down")
+
+    monkeypatch.setattr(server_mod, "_provider", FailingCatalogProvider())
+    assert tc.get("/v1/models/unknown").status_code == 503
+
+
+def test_chat_completions_accepts_positive_max_tokens_hints_without_forwarding_and_rejects_invalid(
+    client,
+    recording_backend: RecordingBackend,
+):
+    for extra in (
+        {"max_tokens": 128},
+        {"max_completion_tokens": 256},
+        {"max_tokens": 128, "max_completion_tokens": 256},
+        {"max_tokens": None, "max_completion_tokens": None},
+    ):
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-5.6-sol",
+                "messages": [{"role": "user", "content": "hi"}],
+                **extra,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        sent = recording_backend.requests.get_nowait()["body"]
+        assert "max_tokens" not in sent
+        assert "max_completion_tokens" not in sent
+        assert "max_output_tokens" not in sent
+
+    for bad_extra, expected_substr in (
+        ({"max_tokens": 0}, "max_tokens must be a positive integer when provided"),
+        ({"max_tokens": -3}, "max_tokens must be a positive integer when provided"),
+        ({"max_completion_tokens": 0}, "max_completion_tokens must be a positive integer when provided"),
+        ({"max_completion_tokens": -1}, "max_completion_tokens must be a positive integer when provided"),
+        ({"max_tokens": 100, "max_completion_tokens": 0}, "max_completion_tokens must be a positive integer"),
+        ({"max_tokens": 0, "max_completion_tokens": 100}, "max_tokens must be a positive integer"),
+        ({"max_tokens": True}, "max_tokens"),
+        ({"max_completion_tokens": False}, "max_completion_tokens"),
+        ({"max_tokens": 1.5}, "max_tokens"),
+        ({"max_completion_tokens": "64"}, "max_completion_tokens"),
+    ):
+        bad_resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "gpt-5.6-sol",
+                "messages": [{"role": "user", "content": "hi"}],
+                **bad_extra,
+            },
+        )
+        assert bad_resp.status_code == 400, bad_resp.text
+        assert bad_resp.json()["error"]["type"] == "invalid_request_error"
+        assert expected_substr in bad_resp.json()["error"]["message"]
+    assert recording_backend.requests.empty()
+
+
+def test_chat_completions_emits_reasoning_tokens_in_streaming_and_non_streaming(monkeypatch, model_catalog_snapshot):
+    from fastapi.testclient import TestClient
+
+    import codex_as_api.server as server_mod
+    from codex_as_api.provider import PreparedChatRequest
+
+    capability = model_catalog_snapshot.models[0]
+    prepared = PreparedChatRequest(
+        payload={"model": capability.slug},
+        replay_input=(),
+        snapshot=model_catalog_snapshot,
+        capability=capability,
+    )
+
+    class ReasoningUsageProvider:
+        def resolve_model(self, model=None, *, snapshot=None):
+            del model, snapshot
+            return model_catalog_snapshot, capability
+
+        def preflight_chat(self, *_args, **kwargs):
+            assert kwargs.get("max_tokens") is None
+            return prepared
+
+        def chat(self, *_args, **kwargs):
+            assert kwargs.get("max_tokens") is None
+            return AssistantResponse(
+                content="done",
+                finish_reason="stop",
+                response_id="resp_1",
+                usage=Usage(
+                    prompt_tokens=10,
+                    completion_tokens=25,
+                    total_tokens=35,
+                    cached_tokens=4,
+                    reasoning_tokens=15,
+                ),
+            )
+
+        def chat_stream(self, *_args, **kwargs):
+            assert kwargs.get("max_tokens") is None
+            yield {"type": "content", "text": "done"}
+            yield {
+                "type": "finish",
+                "finish_reason": "stop",
+                "response_id": "resp_stream_1",
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 25,
+                    "total_tokens": 35,
+                    "input_tokens_details": {"cached_tokens": 4},
+                    "output_tokens_details": {"reasoning_tokens": 15},
+                },
+            }
+
+    monkeypatch.setattr(server_mod, "_provider", ReasoningUsageProvider())
+    tc = TestClient(server_mod.app, raise_server_exceptions=False)
+
+    non_stream = tc.post(
+        "/v1/chat/completions",
+        json={"model": capability.slug, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert non_stream.status_code == 200
+    assert non_stream.json()["usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 25,
+        "total_tokens": 35,
+        "prompt_tokens_details": {"cached_tokens": 4},
+        "completion_tokens_details": {"reasoning_tokens": 15},
+    }
+
+    stream_resp = tc.post(
+        "/v1/chat/completions",
+        json={
+            "model": capability.slug,
+            "max_completion_tokens": 64,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert stream_resp.status_code == 200
+    chunks = [
+        json.loads(line[len("data: ") :])
+        for line in stream_resp.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    usage_chunks = [c for c in chunks if "usage" in c]
+    assert len(usage_chunks) == 1
+    assert usage_chunks[0]["usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 25,
+        "total_tokens": 35,
+        "prompt_tokens_details": {"cached_tokens": 4},
+        "completion_tokens_details": {"reasoning_tokens": 15},
+    }
+
+
+def test_browser_extension_cors_and_strict_auth_route_isolation(client, monkeypatch):
+    monkeypatch.setenv("CODEX_AS_API_ADMIN_KEY", "admin-cors-key")
+
+    for ext_origin in (
+        "chrome-extension://abcdefghijklmnop",
+        "moz-extension://12345678-1234-1234-1234-123456789abc",
+        "safari-web-extension://com.example.extension_1-2",
+    ):
+        # OPTIONS preflight with validated custom Access-Control-Request-Headers
+        pre = client.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": ext_origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Authorization, Content-Type, X-OpenAI-Subagent",
+            },
+        )
+        assert pre.status_code == 204
+        assert pre.content == b""
+        assert pre.headers["vary"] == "Origin"
+        assert pre.headers["access-control-allow-origin"] == ext_origin
+        assert pre.headers["access-control-allow-methods"] == "GET, POST, OPTIONS"
+        assert pre.headers["access-control-allow-headers"] == "Authorization, Content-Type, X-OpenAI-Subagent"
+        assert pre.headers["access-control-max-age"] == "600"
+
+        # OPTIONS preflight without or with malformed Access-Control-Request-Headers falls back cleanly
+        for fallback_headers in ({}, {"Access-Control-Request-Headers": "bad header; injection"}):
+            pre_default = client.options(
+                "/v1/models",
+                headers={"Origin": ext_origin, **fallback_headers},
+            )
+            assert pre_default.status_code == 204
+            assert pre_default.headers["access-control-allow-headers"] == "authorization, content-type"
+
+        # Non-OPTIONS API request attaches Vary, Allow-Origin, Expose-Headers
+        get_resp = client.get("/v1/models", headers={"Origin": ext_origin})
+        assert get_resp.status_code == 200
+        assert get_resp.headers["vary"] == "Origin"
+        assert get_resp.headers["access-control-allow-origin"] == ext_origin
+        assert get_resp.headers["access-control-expose-headers"] == "Retry-After, retry-after-ms"
+
+    # Absent or non-extension Origin leaves response completely untouched (ZERO Access-Control-* headers)
+    for rejected_origin in (
+        None,
+        "https://evil.example",
+        "http://localhost:3000",
+        "null",
+        "chrome-extension://",
+        "chrome-extension://abcdef/path",
+        "chrome-extension://abcdef:8080",
+        "CHROME-EXTENSION://abcdef",
+    ):
+        hdrs = {} if rejected_origin is None else {"Origin": rejected_origin}
+        res = client.get("/v1/models", headers=hdrs)
+        assert not any(k.lower().startswith("access-control-") for k in res.headers)
+        opt = client.options("/v1/models", headers=hdrs)
+        assert opt.status_code != 204
+        assert not any(k.lower().startswith("access-control-") for k in opt.headers)
+
+    # /auth and /auth/* MUST NEVER emit Access-Control-* headers even for valid extension Origin!
+    for auth_method, auth_path in (
+        ("OPTIONS", "/auth/status"),
+        ("GET", "/auth/status"),
+        ("OPTIONS", "/auth"),
+        ("POST", "/auth/login"),
+    ):
+        for auth_hdrs in (
+            {"Origin": "chrome-extension://abcdefghijklmnop"},
+            {"Origin": "chrome-extension://abcdefghijklmnop", "Authorization": "Bearer admin-cors-key"},
+        ):
+            auth_res = client.request(auth_method, auth_path, headers=auth_hdrs)
+            assert auth_res.status_code in {401, 403}
+            assert not any(k.lower().startswith("access-control-") for k in auth_res.headers)

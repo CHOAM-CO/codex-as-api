@@ -84,6 +84,7 @@ class Usage:
     total_tokens: int
     cached_tokens: int | None = None
     cache_write_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
     def __post_init__(self) -> None:
         for field, value in (
@@ -102,11 +103,16 @@ class Usage:
             not isinstance(self.cached_tokens, int) or isinstance(self.cached_tokens, bool) or self.cached_tokens < 0
         ):
             raise ValueError("Usage.cached_tokens must be a non-negative integer or None")
+        if self.reasoning_tokens is not None and (
+            not isinstance(self.reasoning_tokens, int)
+            or isinstance(self.reasoning_tokens, bool)
+            or self.reasoning_tokens < 0
+        ):
+            raise ValueError("Usage.reasoning_tokens must be a non-negative integer or None")
         if not isinstance(self.total_tokens, int) or isinstance(self.total_tokens, bool) or self.total_tokens < 0:
             raise ValueError("Usage.total_tokens must be a non-negative integer")
         if self.total_tokens != self.prompt_tokens + self.completion_tokens:
             raise ValueError("Usage.total_tokens must equal prompt_tokens plus completion_tokens")
-
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class AssistantResponse:

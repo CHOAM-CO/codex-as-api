@@ -5181,3 +5181,48 @@ def test_create_responses_stream_ignores_annotation_added_and_unknown_events(mon
         "response.output_text.delta",
         "response.completed",
     ]
+
+
+def test_usage_from_response_parses_and_validates_output_tokens_details_reasoning_tokens():
+    from codex_as_api.provider import _usage_from_response
+
+    base = {"input_tokens": 10, "output_tokens": 25, "total_tokens": 35}
+    assert _usage_from_response(base).reasoning_tokens is None
+    assert _usage_from_response({**base, "output_tokens_details": None}).reasoning_tokens is None
+    assert _usage_from_response({**base, "output_tokens_details": {}}).reasoning_tokens is None
+    assert (
+        _usage_from_response({**base, "output_tokens_details": {"reasoning_tokens": None}}).reasoning_tokens is None
+    )
+    assert _usage_from_response({**base, "output_tokens_details": {"reasoning_tokens": 0}}).reasoning_tokens == 0
+    assert _usage_from_response({**base, "output_tokens_details": {"reasoning_tokens": 17}}).reasoning_tokens == 17
+
+    for bad_details in ("bad", 123, [], True):
+        with pytest.raises(ChatGPTOAuthProtocolError) as caught:
+            _usage_from_response({**base, "output_tokens_details": bad_details})
+        assert "output_tokens_details" in str(caught.value)
+
+    for bad_reasoning in (-1, True, False, 1.5, "17"):
+        with pytest.raises(ChatGPTOAuthProtocolError) as caught:
+            _usage_from_response({**base, "output_tokens_details": {"reasoning_tokens": bad_reasoning}})
+        assert "reasoning_tokens" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("https://chatgpt.com/backend-api/codex", "https://chatgpt.com/backend-api/transcribe"),
+        ("https://chatgpt.com/backend-api/codex/", "https://chatgpt.com/backend-api/transcribe"),
+        ("https://chatgpt.com/backend-api", "https://chatgpt.com/backend-api/transcribe"),
+        ("https://chatgpt.com", "https://chatgpt.com/backend-api/transcribe"),
+        ("https://chatgpt.com/", "https://chatgpt.com/backend-api/transcribe"),
+        ("https://chat.openai.com", "https://chat.openai.com/backend-api/transcribe"),
+        ("https://chat.openai.com/backend-api/codex", "https://chat.openai.com/backend-api/transcribe"),
+        ("http://127.0.0.1:18081/backend-api/codex", "http://127.0.0.1:18081/backend-api/transcribe"),
+        ("http://127.0.0.1:18081/codex", "http://127.0.0.1:18081/transcribe"),
+        ("http://127.0.0.1:18081", "http://127.0.0.1:18081/transcribe"),
+    ],
+)
+def test_derive_transcribe_url_matches_codex_cli_rules(base_url, expected):
+    from codex_as_api.provider import _derive_transcribe_url
+
+    assert _derive_transcribe_url(base_url) == expected

@@ -630,7 +630,7 @@ def _health_error_message(exc: BaseException) -> str:
 app = FastAPI(
     title="codex-as-api",
     description="Local OpenAI-compatible API server backed by ChatGPT/Codex OAuth.",
-    version="1.0.7",
+    version="1.1.0",
     redirect_slashes=False,
 )
 

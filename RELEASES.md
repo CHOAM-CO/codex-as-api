@@ -1,5 +1,14 @@
 # Release Notes
 
+## v1.1.0
+
+### Official Codex CLI audio transcription, encrypted OAuth store, and OpenAI client compatibility (Python, TypeScript, and Rust)
+
+- Add `POST /v1/audio/transcriptions` backed directly by the official ChatGPT / Codex backend transcription endpoint (`POST /backend-api/transcribe`) across Python, TypeScript, and Rust without external binary dependencies (`ffmpeg`) or third-party multipart dependencies. Supports Codex CLI's five native audio formats (`wav`, `mp3`, `m4a`, `webm`, `ogg`, up to 50 MiB), `json` and `text` response formats, optional `model` compatibility hints (`gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1`), 2-attempt `401` refresh, disabled redirects (`502`), and 64 KiB bounded upstream JSON responses while failing loud on unsupported fields/formats and keeping `GET /v1/models` free of synthetic audio models.
+- Add interoperable optional AES-256-GCM credential-store encryption (`CODEX_AS_API_ENCRYPTION_KEY`, 32-byte 64-char hex or base64/base64url) across Python, TypeScript, and Rust (`codex-as-api-auth-encrypted-v1` envelope, AAD `codex-as-api-auth-v1`, lock-safe plaintext migration on read, read-only `GET /auth/status`, startup key validation, and fail-closed error handling without leaking key material).
+- Improve OpenAI-compatible client support across all three runtimes: accept positive-integer (and `null`) `max_tokens` / `max_completion_tokens` compatibility hints on `POST /v1/chat/completions` without forwarding them; expose `created`, `reasoning.supported_efforts`, `reasoning.default_effort`, and `supports_reasoning` in `GET /v1/models` plus `GET /v1/models/{id}` (`404 model_not_found`); return `completion_tokens_details.reasoning_tokens` in streaming and non-streaming usage; and enable strict browser-extension-only CORS (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`) mirroring validated `Access-Control-Request-Headers` and exposing `Retry-After` / `retry-after-ms` while keeping `/auth/*` management endpoints and non-extension origins strictly isolated.
+- Document outbound HTTP proxy environment variable behavior (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`) accurately across Rust, Python, and TypeScript (`NODE_USE_ENV_PROXY=1` + `CODEX_AS_API_TRANSPORT=http`).
+
 ## v1.0.7
 
 ### Automatic Responses WebSocket reconnect on 60-minute connection limit (TypeScript)

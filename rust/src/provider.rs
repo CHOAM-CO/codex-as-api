@@ -2,8 +2,8 @@ use crate::auth::{self, AuthError, ChatGPTTokenData};
 use crate::messages::{AssistantResponse, Message, MessageRole, ToolCall, ToolSchema, Usage};
 use crate::model_capabilities::{
     apply_model_capability_fields, build_codex_client_metadata, resolve_codex_metadata_enabled,
-    should_enable_parallel_tool_calls, use_responses_lite, LITE_HEADER_NAME, LITE_HEADER_VALUE,
-    SESSION_ID_KEY, THREAD_ID_KEY,
+    should_enable_parallel_tool_calls, use_responses_lite, ClientMetadata, LITE_HEADER_NAME,
+    LITE_HEADER_VALUE, SESSION_ID_KEY, THREAD_ID_KEY,
 };
 use crate::model_catalog::{
     CatalogError, CatalogKey, ModelCatalogCache, ModelCatalogSnapshot, ModelInfo,
@@ -12,17 +12,16 @@ use crate::model_catalog::{
 use crate::protocol::{
     reasoning_from_response_items, reasoning_parts_from_response_items, response_failure_message,
 };
-use crate::reasoning_signature::{
-    is_reasoning_model_compatible, validate_replayable_reasoning_item,
-};
+use crate::reasoning_signature::is_reasoning_model_compatible;
 use crate::strict_json;
 use futures::StreamExt;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::OnceLock;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 pub const CHATGPT_OAUTH_DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 // The pinned Codex provider applies a 300-second idle timeout to each stream read rather than a
@@ -57,6 +56,9 @@ const CODEX_UPSTREAM_CONTRACT_JSON: &str =
 #[cfg(test)]
 static CODEX_COMPATIBILITY_VERSION: OnceLock<String> = OnceLock::new();
 const RESPONSE_CHAIN_CAPACITY: usize = 256;
+const RESPONSE_CHAIN_MAX_BYTES: usize = 64 * 1024 * 1024;
+// str::trim_ascii excludes vertical tab.
+pub(crate) const ASCII_WHITESPACE: [char; 6] = [' ', '\t', '\n', '\r', '\x0b', '\x0c'];
 
 fn has_malformed_percent_escape(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -137,40 +139,65 @@ fn optional_header_text<'a>(
         .filter(|value| !value.is_empty())
 }
 
+fn validate_session_identifier(value: &str, field: &str) -> Result<(), ProviderError> {
+    if value.trim_matches(' ').is_empty() {
+        return Err(ProviderError::InvalidRequest(format!(
+            "{field} must be a non-empty string when provided"
+        )));
+    }
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        return Err(ProviderError::InvalidRequest(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_prompt_cache_key(
     explicit: Option<&str>,
-    client_metadata: Option<&HashMap<String, String>>,
+    client_metadata: Option<&ClientMetadata>,
 ) -> Result<Option<String>, ProviderError> {
     if let Some(key) = explicit {
-        if key.trim().is_empty() {
-            return Err(ProviderError::InvalidRequest(
-                "prompt_cache_key must be a non-empty string when provided".to_string(),
-            ));
-        }
+        validate_session_identifier(key, "prompt_cache_key")?;
         return Ok(Some(key.to_string()));
     }
 
     Ok(client_metadata
         .and_then(|metadata| metadata.get(SESSION_ID_KEY))
-        .filter(|session_id| !session_id.trim().is_empty())
-        .cloned())
+        .and_then(Value::as_str)
+        .map(str::to_owned))
 }
 
 fn validate_client_metadata_reserved_keys(
-    client_metadata: Option<&HashMap<String, String>>,
+    client_metadata: Option<&ClientMetadata>,
 ) -> Result<(), ProviderError> {
     let Some(metadata) = client_metadata else {
         return Ok(());
     };
     for key in [SESSION_ID_KEY, THREAD_ID_KEY] {
-        if metadata
-            .get(key)
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            return Err(ProviderError::InvalidRequest(format!(
-                "client_metadata.{key} must be a non-empty string when provided"
-            )));
+        if let Some(value) = metadata.get(key).and_then(Value::as_str) {
+            validate_session_identifier(value, &format!("client_metadata.{key}"))?;
         }
+    }
+    Ok(())
+}
+
+fn set_session_fields(
+    payload: &mut Value,
+    prompt_cache_key: Option<&str>,
+    client_metadata: Option<&ClientMetadata>,
+    codex_metadata: Option<bool>,
+    auth_path: Option<&str>,
+) -> Result<(), ProviderError> {
+    if let Some(key) = resolve_prompt_cache_key(prompt_cache_key, client_metadata)? {
+        payload["prompt_cache_key"] = Value::String(key);
+    }
+    if resolve_codex_metadata_enabled(codex_metadata).map_err(ProviderError::Request)? {
+        let merged = build_codex_client_metadata(auth_path, client_metadata)
+            .map_err(ProviderError::InvalidRequest)?;
+        payload["client_metadata"] = Value::Object(merged);
+    } else if let Some(metadata) = client_metadata {
+        payload["client_metadata"] = Value::Object(metadata.clone());
     }
     Ok(())
 }
@@ -522,7 +549,7 @@ mod live_catalog_tests {
 
         let mut block = vec!["data: {\"type\":\"response.future_telemetry\"}".to_string()];
         let mut delivered = 0;
-        assert!(!emit_sse_block(&mut block, &[], &mut |_event| {
+        assert!(!emit_sse_block(&mut block, &[], &mut |_event, _| {
             delivered += 1;
             Ok(())
         })
@@ -707,7 +734,7 @@ mod live_catalog_tests {
             "data: {\"type\":\"response.output_text.annotation.added\",\"annotation\":{\"type\":\"url_citation\",\"url\":\"https://example.test\"}}".to_string(),
         ];
         let mut delivered = 0;
-        assert!(!emit_sse_block(&mut block, &[], &mut |_event| {
+        assert!(!emit_sse_block(&mut block, &[], &mut |_event, _| {
             delivered += 1;
             Ok(())
         })
@@ -960,7 +987,7 @@ pub enum ProviderError {
     UpstreamHttp {
         status: u16,
         message: String,
-        retry_after: Option<reqwest::header::HeaderValue>,
+        retry_after: Option<auth::RetryAfter>,
     },
     #[error("{0}")]
     UpstreamTransport(String),
@@ -1005,11 +1032,107 @@ enum ResponsesEndpointKind {
     Compact,
 }
 
+#[derive(Default)]
+struct ReasoningEntry {
+    live_chains: usize,
+    in_flight: usize,
+    source: Arc<str>,
+}
+
+// The model is the immutable wire snapshot. Only the pin is consumed on commit.
+#[derive(Debug)]
+struct VerifiedSource {
+    model: Arc<str>,
+    pin: Mutex<Option<SourcePin>>,
+}
+
+#[derive(Debug)]
+struct SourcePin {
+    store: Weak<Mutex<ResponseChainStoreInner>>,
+    key: (String, String),
+}
+
+impl Drop for VerifiedSource {
+    fn drop(&mut self) {
+        if let Some(pin) = self.pin.get_mut().unwrap() {
+            if let Some(store) = pin.store.upgrade() {
+                store.lock().unwrap().finish(&pin.key);
+            }
+        }
+    }
+}
+
+type VerifiedSources = HashMap<String, VerifiedSource>;
+
+fn reasoning_encrypted(item: &Value) -> Option<&str> {
+    if item["type"] != "reasoning" {
+        return None;
+    }
+    item["encrypted_content"].as_str().filter(|s| !s.is_empty())
+}
+
+fn reasoning_keys(items: &[Value]) -> HashSet<&str> {
+    items.iter().filter_map(reasoning_encrypted).collect()
+}
+
+#[derive(Debug, Default)]
+struct ReplayInput {
+    items: Vec<Value>,
+    verified_sources: VerifiedSources,
+    provenance_only: bool,
+}
+
+impl ReplayInput {
+    fn new(items: Vec<Value>, reasoning_source: impl Fn(&str) -> Option<Arc<str>>) -> Self {
+        let mut verified_sources = HashMap::new();
+        for encrypted in reasoning_keys(&items) {
+            if let Some(source) = reasoning_source(encrypted) {
+                verified_sources.insert(
+                    encrypted.to_owned(),
+                    VerifiedSource {
+                        model: source,
+                        pin: Mutex::new(None),
+                    },
+                );
+            }
+        }
+        Self {
+            items,
+            verified_sources,
+            provenance_only: false,
+        }
+    }
+
+    fn wire_input(&self, target_model: &str) -> Vec<Value> {
+        let compatible: HashMap<_, _> = self
+            .verified_sources
+            .iter()
+            .map(|(encrypted, source)| {
+                (
+                    encrypted.as_str(),
+                    is_reasoning_model_compatible(&source.model, target_model),
+                )
+            })
+            .collect();
+        let mut wire = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            if item["type"] != "reasoning" {
+                wire.push(item.clone());
+            } else if replay_reasoning(item, target_model, &compatible) {
+                let mut item = item.clone();
+                item.as_object_mut().unwrap().shift_remove("model");
+                wire.push(item);
+            }
+        }
+        wire
+    }
+}
+
 #[derive(Debug)]
 struct FinalizedResponsesRequest {
     payload: Value,
     use_responses_lite: bool,
-    conversation_input: Vec<Value>,
+    replay_input: ReplayInput,
     account_id: String,
     client_version: String,
     comp_hash: Option<String>,
@@ -1019,9 +1142,54 @@ pub struct PreparedChatStream {
     request: FinalizedResponsesRequest,
     extra_headers: HashMap<String, String>,
     cancellation: Option<Arc<AtomicBool>>,
+    delivery: Option<tokio::sync::oneshot::Sender<PendingCommit>>,
 }
 
 impl PreparedChatStream {
+    pub fn provenance_only(mut self) -> Self {
+        self.request.replay_input.provenance_only = true;
+        self
+    }
+
+    pub fn defer_commit(&mut self) -> tokio::sync::oneshot::Receiver<PendingCommit> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.delivery = Some(sender);
+        receiver
+    }
+
+    fn finish(
+        self,
+        store: &ResponseChainStore,
+        id: String,
+        output: Vec<Value>,
+        model: String,
+    ) -> Result<(), ProviderError> {
+        let FinalizedResponsesRequest {
+            account_id,
+            replay_input,
+            comp_hash,
+            ..
+        } = self.request;
+        let store = store.clone();
+        let commit = move || {
+            store.commit_for_model(
+                &account_id,
+                &id,
+                &replay_input,
+                output,
+                comp_hash.as_deref(),
+                &model,
+                self.cancellation.as_deref(),
+            )
+        };
+        match self.delivery {
+            Some(sender) => sender
+                .send(Box::new(commit))
+                .map_err(|_| ProviderError::Request("downstream client disconnected".into())),
+            None => commit(),
+        }
+    }
+
     pub fn cancel_when(mut self, cancellation: Arc<AtomicBool>) -> Self {
         self.cancellation = Some(cancellation);
         self
@@ -1046,74 +1214,158 @@ struct ChatStreamState {
     saw_text_delta: bool,
     saw_reasoning_summary_delta: bool,
     saw_reasoning_raw_delta: bool,
-    saw_completed: bool,
-    completed_response_id: Option<String>,
-    pending_finish: Option<Value>,
+    pending_finish: Option<(String, Value)>,
 }
 
 #[derive(Default)]
 struct ResponseChainStoreInner {
     chains: HashMap<(String, String), ResponseChain>,
+    history_bytes: usize,
     lru: VecDeque<(String, String)>,
+    reasoning: HashMap<(String, String), ReasoningEntry>,
 }
 
-#[derive(Clone)]
+impl ResponseChainStoreInner {
+    fn reasoning_source(&self, account_id: &str, encrypted: &str) -> Option<&Arc<str>> {
+        self.reasoning
+            .get(&(account_id.to_owned(), encrypted.to_owned()))
+            .filter(|entry| entry.live_chains > 0)
+            .map(|entry| &entry.source)
+    }
+
+    fn finish(&mut self, key: &(String, String)) {
+        let entry = self.reasoning.get_mut(key).unwrap();
+        entry.in_flight -= 1;
+        if entry.live_chains == 0 && entry.in_flight == 0 {
+            self.reasoning.remove(key);
+        }
+    }
+
+    fn release(&mut self, chain: ResponseChain) {
+        self.history_bytes -= chain.history_bytes;
+        for key in chain.provenance {
+            let entry = self.reasoning.get_mut(&key).unwrap();
+            entry.live_chains -= 1;
+            if entry.live_chains == 0 && entry.in_flight == 0 {
+                self.reasoning.remove(&key);
+            }
+        }
+    }
+}
+
+fn history_size(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => items.iter().map(history_size).sum(),
+        Value::Object(fields) => fields.iter().map(|(k, v)| k.len() + history_size(v)).sum(),
+        _ => 0,
+    }
+}
+
 struct ResponseChain {
-    history: Vec<Value>,
+    history: Option<Vec<Value>>,
+    history_bytes: usize,
+    provenance: HashSet<(String, String)>,
     comp_hash: Option<String>,
 }
 
+pub type PendingCommit = Box<dyn FnOnce() -> Result<(), ProviderError> + Send>;
+
+#[derive(Clone)]
 struct ResponseChainStore {
     capacity: usize,
-    inner: Mutex<ResponseChainStoreInner>,
+    inner: Arc<Mutex<ResponseChainStoreInner>>,
 }
 
 impl ResponseChainStore {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            inner: Mutex::new(ResponseChainStoreInner::default()),
+            inner: Arc::default(),
         }
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, ResponseChainStoreInner>, ProviderError> {
+        self.inner.lock().map_err(|_| {
+            ProviderError::Request("response chain store lock is poisoned".to_string())
+        })
+    }
+
+    #[cfg(test)]
+    fn reasoning_model(
+        &self,
+        account_id: &str,
+        encrypted: &str,
+    ) -> Result<Option<String>, ProviderError> {
+        Ok(self
+            .lock()?
+            .reasoning_source(account_id, encrypted)
+            .map(|source| source.to_string()))
     }
 
     #[cfg(test)]
     fn resolve(&self, account_id: &str, response_id: &str) -> Result<Vec<Value>, ProviderError> {
-        self.resolve_for_model(account_id, response_id, None)
+        Ok(self
+            .replay_input(account_id, Some(response_id), None, vec![])?
+            .items)
     }
 
-    fn resolve_for_model(
+    fn replay_input(
         &self,
         account_id: &str,
-        response_id: &str,
+        previous_response_id: Option<&str>,
         current_comp_hash: Option<&str>,
-    ) -> Result<Vec<Value>, ProviderError> {
-        if response_id.trim().is_empty() {
-            return Err(ProviderError::InvalidRequest(
-                "previous_response_id must be a non-empty string".to_string(),
-            ));
+        mut items: Vec<Value>,
+    ) -> Result<ReplayInput, ProviderError> {
+        let mut inner = self.lock()?;
+        let key = previous_response_id.map(|id| (account_id.to_string(), id.to_string()));
+        if let Some(key) = &key {
+            let response_id = key.1.as_str();
+            if response_id.is_empty() || response_id.trim_matches(ASCII_WHITESPACE) != response_id {
+                return Err(ProviderError::InvalidRequest(
+                    "previous_response_id must be a non-empty trimmed string".to_string(),
+                ));
+            }
+            let Some(ResponseChain {
+                history: Some(previous),
+                comp_hash,
+                ..
+            }) = inner.chains.get(key)
+            else {
+                return Err(ProviderError::InvalidRequest(
+                    "previous_response_id is unknown or has been evicted".to_string(),
+                ));
+            };
+            if comp_hash.is_some()
+                && current_comp_hash.is_some()
+                && comp_hash.as_deref() != current_comp_hash
+            {
+                return Err(ProviderError::InvalidRequest(
+                    "previous_response_id requires compaction because the model compatibility hash changed"
+                        .to_string(),
+                ));
+            }
+            let mut history = Vec::with_capacity(previous.len() + items.len());
+            history.extend_from_slice(previous);
+            history.append(&mut items);
+            items = history;
         }
-
-        let mut inner = self.inner.lock().map_err(|_| {
-            ProviderError::Request("response chain store lock is poisoned".to_string())
-        })?;
-        let key = (account_id.to_string(), response_id.to_string());
-        let chain = inner.chains.get(&key).cloned().ok_or_else(|| {
-            ProviderError::InvalidRequest(
-                "previous_response_id is unknown or has been evicted".to_string(),
-            )
-        })?;
-        if chain.comp_hash.as_deref().is_some()
-            && current_comp_hash.is_some()
-            && chain.comp_hash.as_deref() != current_comp_hash
-        {
-            return Err(ProviderError::InvalidRequest(
-                "previous_response_id requires compaction because the model compatibility hash changed"
-                    .to_string(),
-            ));
+        let mut input = ReplayInput::new(items, |encrypted| {
+            inner.reasoning_source(account_id, encrypted).cloned()
+        });
+        for (encrypted, source) in &mut input.verified_sources {
+            let key = (account_id.to_owned(), encrypted.clone());
+            inner.reasoning.get_mut(&key).unwrap().in_flight += 1;
+            *source.pin.get_mut().unwrap() = Some(SourcePin {
+                store: Arc::downgrade(&self.inner),
+                key,
+            });
         }
-        inner.lru.retain(|candidate| candidate != &key);
-        inner.lru.push_back(key);
-        Ok(chain.history)
+        if let Some(key) = key {
+            inner.lru.retain(|candidate| candidate != &key);
+            inner.lru.push_back(key);
+        }
+        Ok(input)
     }
 
     #[cfg(test)]
@@ -1127,46 +1379,109 @@ impl ResponseChainStore {
         self.commit_for_model(
             account_id,
             response_id,
-            conversation_input,
-            response_output,
+            &ReplayInput {
+                items: conversation_input.to_vec(),
+                ..Default::default()
+            },
+            response_output.to_vec(),
+            None,
+            "test-model",
             None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_for_model(
         &self,
         account_id: &str,
         response_id: &str,
-        conversation_input: &[Value],
-        response_output: &[Value],
+        input: &ReplayInput,
+        response_output: Vec<Value>,
         comp_hash: Option<&str>,
+        completed_model: &str,
+        cancellation: Option<&AtomicBool>,
     ) -> Result<(), ProviderError> {
         if response_id.is_empty() || self.capacity == 0 {
             return Ok(());
         }
 
-        let mut history = Vec::with_capacity(conversation_input.len() + response_output.len());
-        history.extend_from_slice(conversation_input);
-        history.extend_from_slice(response_output);
-
-        let mut inner = self.inner.lock().map_err(|_| {
-            ProviderError::Request("response chain store lock is poisoned".to_string())
-        })?;
+        let input_keys = reasoning_keys(&input.items);
+        let mut output_sources = HashMap::new();
+        // Only completed output can replace a model. Other requests' pins are not evidence.
+        for item in &response_output {
+            if let Some(encrypted) = reasoning_encrypted(item) {
+                let key = (account_id.to_owned(), encrypted.to_owned());
+                output_sources.insert(
+                    key,
+                    Arc::from(item["model"].as_str().unwrap_or(completed_model)),
+                );
+            }
+        }
+        let mut provenance: HashSet<_> = output_sources.keys().cloned().collect();
+        let history = (!input.provenance_only).then(|| {
+            let mut history = Vec::with_capacity(input.items.len() + response_output.len());
+            history.extend_from_slice(&input.items);
+            history.extend(response_output);
+            history
+        });
+        let history_bytes = history.iter().flatten().map(history_size).sum();
+        let mut inner = self.lock()?;
+        check_sse_active(cancellation)?;
+        for encrypted in input_keys {
+            let key = (account_id.to_owned(), encrypted.to_owned());
+            if input.verified_sources.contains_key(encrypted)
+                || inner
+                    .reasoning
+                    .get(&key)
+                    .is_some_and(|entry| entry.live_chains > 0)
+            {
+                provenance.insert(key);
+            }
+        }
+        for (key, model) in output_sources {
+            inner.reasoning.entry(key).or_default().source = model;
+        }
+        for key in &provenance {
+            inner.reasoning.get_mut(key).unwrap().live_chains += 1;
+        }
         let key = (account_id.to_string(), response_id.to_string());
         inner.lru.retain(|candidate| candidate != &key);
-        inner.chains.insert(
+        let previous = inner.chains.insert(
             key.clone(),
             ResponseChain {
                 history,
+                history_bytes,
+                provenance,
                 comp_hash: comp_hash.map(str::to_string),
             },
         );
+        if let Some(previous) = previous {
+            inner.release(previous);
+        }
+        inner.history_bytes += history_bytes;
         inner.lru.push_back(key);
-        while inner.chains.len() > self.capacity {
-            let Some(evicted_id) = inner.lru.pop_front() else {
+        if inner.chains.len() > self.capacity {
+            let evicted = inner.lru.pop_front().unwrap();
+            let chain = inner.chains.remove(&evicted).unwrap();
+            inner.release(chain);
+        }
+        while !input.provenance_only && inner.history_bytes > RESPONSE_CHAIN_MAX_BYTES {
+            let oldest = inner
+                .lru
+                .iter()
+                .position(|id| inner.chains[id].history.is_some())
+                .unwrap();
+            if oldest + 1 == inner.lru.len() {
                 break;
-            };
-            inner.chains.remove(&evicted_id);
+            }
+            let evicted = inner.lru.remove(oldest).unwrap();
+            let chain = inner.chains.remove(&evicted).unwrap();
+            inner.release(chain);
+        }
+        for source in input.verified_sources.values() {
+            if let Some(pin) = source.pin.lock().unwrap().take() {
+                inner.finish(&pin.key);
+            }
         }
         Ok(())
     }
@@ -1351,19 +1666,29 @@ impl ChatGPTOAuthProvider {
         Self::with_catalog_options(model, base_url, auth_json_path, timeout, None, catalog_ttl)
     }
 
-    pub fn model_catalog_snapshot(&self) -> Result<Arc<ModelCatalogSnapshot>, ProviderError> {
-        let token = auth::token_for_request(self.auth_json_path.as_deref())?;
+    pub async fn model_catalog_snapshot(&self) -> Result<Arc<ModelCatalogSnapshot>, ProviderError> {
+        let path = self.auth_json_path.clone();
+        let token = tokio::task::spawn_blocking(move || auth::token_for_request(path.as_deref()))
+            .await
+            .map_err(|error| {
+                ProviderError::Request(format!("blocking provider task failed: {error}"))
+            })??;
         let client_version = self
             .version_resolver
-            .resolve_blocking()
+            .resolve()
+            .await
             .map_err(provider_error_from_version_error)?;
         let key = CatalogKey {
             account_id: token.account_id.clone(),
             base_url: self.base_url.clone(),
-            client_version: client_version.clone(),
+            client_version,
         };
         self.model_catalog
-            .snapshot(key, || self.fetch_models(token, &client_version))
+            .load(
+                key.clone(),
+                Self::fetch_models(token, key, self.catalog_timeout),
+            )
+            .await
             .map_err(|error| match error {
                 CatalogError::Invalid(message) => ProviderError::CatalogUnavailable(format!(
                     "model catalog response is invalid: {message}"
@@ -1389,7 +1714,10 @@ impl ChatGPTOAuthProvider {
             })
     }
 
-    pub fn resolve_model(&self, requested: Option<&str>) -> Result<ResolvedModel, ProviderError> {
+    pub async fn resolve_model(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<ResolvedModel, ProviderError> {
         if requested
             .is_some_and(|requested| requested.trim().is_empty() || requested != requested.trim())
         {
@@ -1397,7 +1725,7 @@ impl ChatGPTOAuthProvider {
                 "model must be a non-empty string".to_string(),
             ));
         }
-        let snapshot = self.model_catalog_snapshot()?;
+        let snapshot = self.model_catalog_snapshot().await?;
         Self::resolve_model_from_snapshot(snapshot, requested)
     }
 
@@ -1451,23 +1779,23 @@ impl ChatGPTOAuthProvider {
         })
     }
 
-    pub fn configured_or_default_model(&self) -> Result<ResolvedModel, ProviderError> {
-        let snapshot = self.model_catalog_snapshot()?;
+    pub async fn configured_or_default_model(&self) -> Result<ResolvedModel, ProviderError> {
+        let snapshot = self.model_catalog_snapshot().await?;
         self.configured_or_default_model_from_snapshot(snapshot)
     }
 
-    fn fetch_models(
-        &self,
+    async fn fetch_models(
         initial_token: ChatGPTTokenData,
-        client_version: &str,
+        key: CatalogKey,
+        timeout: std::time::Duration,
     ) -> Result<(Vec<u8>, Option<String>), CatalogError> {
-        let initial_account_id = initial_token.account_id.clone();
+        let client_version = &key.client_version;
         let mut token = initial_token;
         for attempt in 0..2 {
             let headers = headers_for_token(&token, client_version)
                 .map_err(|error| CatalogError::Request(error.to_string()))?;
-            let url = format!("{}/models?client_version={client_version}", self.base_url);
-            let client = reqwest::blocking::Client::builder()
+            let url = format!("{}/models?client_version={client_version}", key.base_url);
+            let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|error| CatalogError::Request(error.to_string()))?;
@@ -1476,8 +1804,8 @@ impl ChatGPTOAuthProvider {
                 builder = builder.header(name.as_str(), value.as_str());
             }
             builder = builder.header(reqwest::header::ACCEPT, "application/json");
-            builder = builder.timeout(self.catalog_timeout);
-            let response = builder.send().map_err(|error| {
+            builder = builder.timeout(timeout);
+            let response = builder.send().await.map_err(|error| {
                 CatalogError::Request(auth::redact_text(
                     &error.to_string(),
                     &[
@@ -1490,14 +1818,19 @@ impl ChatGPTOAuthProvider {
             })?;
             let status = response.status();
             if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+                drop(response);
                 token =
-                    auth::refresh_after_unauthorized(&token).map_err(catalog_error_from_refresh)?;
-                ensure_catalog_account_unchanged(&initial_account_id, &token.account_id)?;
+                    tokio::task::spawn_blocking(move || auth::refresh_after_unauthorized(&token))
+                        .await
+                        .map_err(|error| CatalogError::Internal(error.to_string()))?
+                        .map_err(catalog_error_from_refresh)?;
+                ensure_catalog_account_unchanged(&key.account_id, &token.account_id)?;
                 continue;
             }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 let body = response
                     .text()
+                    .await
                     .map_err(|error| CatalogError::UpstreamHttp {
                         status: 401,
                         retry_after: None,
@@ -1521,11 +1854,8 @@ impl ChatGPTOAuthProvider {
                 });
             }
             if !status.is_success() {
-                let retry_after = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .cloned();
-                let body = response.text().map_err(|error| {
+                let retry_after = auth::RetryAfter::from_headers(response.headers());
+                let body = response.text().await.map_err(|error| {
                     CatalogError::UpstreamHttp {
                         status: status.as_u16(),
                         retry_after: retry_after.clone(),
@@ -1556,6 +1886,7 @@ impl ChatGPTOAuthProvider {
             let etag = optional_header_text(response.headers(), "etag").map(str::to_string);
             let bytes = response
                 .bytes()
+                .await
                 .map_err(|error| CatalogError::Request(error.to_string()))?;
             return Ok((bytes.to_vec(), etag));
         }
@@ -1769,7 +2100,7 @@ impl ChatGPTOAuthProvider {
         tool_choice: Option<&Value>,
         service_tier: Option<&str>,
         text: Option<&Value>,
-        client_metadata: Option<&HashMap<String, String>>,
+        client_metadata: Option<&ClientMetadata>,
         codex_metadata: Option<bool>,
         responses_lite: Option<&Value>,
         parallel_tool_calls: Option<bool>,
@@ -1820,6 +2151,7 @@ impl ChatGPTOAuthProvider {
             request,
             extra_headers,
             cancellation: None,
+            delivery: None,
         })
     }
 
@@ -1831,11 +2163,9 @@ impl ChatGPTOAuthProvider {
     where
         F: FnMut(Value) -> Result<(), ProviderError>,
     {
-        let conversation_input = prepared.request.conversation_input.clone();
         let account_id = prepared.request.account_id.clone();
         let client_version = prepared.request.client_version.clone();
-        let comp_hash = prepared.request.comp_hash.clone();
-        let model_slug = prepared
+        let mut model_slug = prepared
             .request
             .payload
             .get("model")
@@ -1850,17 +2180,9 @@ impl ChatGPTOAuthProvider {
             Some(&prepared.extra_headers),
             &account_id,
             &client_version,
-            prepared.cancellation,
-            |event| {
-                let typ = event
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        ProviderError::UpstreamProtocol(
-                            "ChatGPT OAuth event requires a string type".to_string(),
-                        )
-                    })?;
-                match typ {
+            prepared.cancellation.clone(),
+            |mut event| {
+                match event["type"].as_str().unwrap() {
                     "response.output_item.added" => {
                         if let Some(item) = event.get("item") {
                             if item.get("type").and_then(Value::as_str) == Some("reasoning") {
@@ -2103,11 +2425,6 @@ impl ChatGPTOAuthProvider {
                             emit(raw_event)?;
                         }
                     }
-                    "response.failed" => {
-                        return Err(ProviderError::UpstreamTransport(response_failure_message(
-                            &event, "failed",
-                        )));
-                    }
                     "response.incomplete" => {
                         return Err(ProviderError::UpstreamTransport(response_failure_message(
                             &event,
@@ -2121,44 +2438,13 @@ impl ChatGPTOAuthProvider {
                                     .to_string(),
                             ));
                         }
-                        state.saw_completed = true;
-                        let response = event
-                            .get("response")
-                            .and_then(Value::as_object)
-                            .ok_or_else(|| {
-                                ProviderError::UpstreamProtocol(
-                                    "response.completed requires a response object".to_string(),
-                                )
-                            })?;
-                        let response_id = response
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty())
-                            .ok_or_else(|| {
-                                ProviderError::UpstreamProtocol(
-                                    "response.completed requires a non-empty response id"
-                                        .to_string(),
-                                )
-                            })?
-                            .to_string();
-                        state.completed_response_id = Some(response_id.clone());
-                        let usage_val = match response.get("usage") {
-                            None | Some(Value::Null) => None,
-                            Some(value) => {
-                                parse_usage(value)?;
-                                Some(value.clone())
-                            }
-                        };
-                        let end_turn = match response.get("end_turn") {
-                            None | Some(Value::Null) => None,
-                            Some(Value::Bool(value)) => Some(*value),
-                            Some(_) => {
-                                return Err(ProviderError::UpstreamProtocol(
-                                    "response.completed response.end_turn must be a boolean or null"
-                                        .to_string(),
-                                ));
-                            }
-                        };
+                        // emit_sse_block already validated the completed response.
+                        let response = event["response"].as_object_mut().unwrap();
+                        let response_id = response["id"].as_str().unwrap().to_owned();
+                        if let Some(model) = response.get("model").and_then(Value::as_str) {
+                            model.clone_into(&mut model_slug);
+                        }
+                        let end_turn = response.get("end_turn").and_then(Value::as_bool);
                         let final_text = text_from_response_items(&state.final_output)?;
                         if state.saw_text_delta {
                             if state.text_parts.join("") != final_text {
@@ -2220,13 +2506,10 @@ impl ChatGPTOAuthProvider {
                             "reasoning_content": if reasoning_joined.is_empty() { Value::Null } else { Value::String(reasoning_joined) },
                             "response_id": response_id,
                         });
-                        if let Some(usage) = usage_val {
-                            finish
-                                .as_object_mut()
-                                .expect("finish literal must be an object")
-                                .insert("usage".to_string(), usage);
+                        if let Some(usage) = response.shift_remove("usage").filter(|v| !v.is_null()) {
+                            finish["usage"] = usage;
                         }
-                        state.pending_finish = Some(finish);
+                        state.pending_finish = Some((response_id, finish));
                     }
                     _ => {}
                 }
@@ -2234,28 +2517,19 @@ impl ChatGPTOAuthProvider {
             },
         )?;
 
-        if !state.saw_completed {
-            return Err(ProviderError::UpstreamProtocol(
-                "ChatGPT OAuth response stream ended before response.completed".to_string(),
-            ));
-        }
-
-        if let Some(response_id) = state.completed_response_id {
-            self.response_chains.commit_for_model(
-                &account_id,
-                &response_id,
-                &conversation_input,
-                &state.final_output,
-                comp_hash.as_deref(),
-            )?;
-        }
-        emit(state.pending_finish.ok_or_else(|| {
+        let (response_id, finish) = state.pending_finish.ok_or_else(|| {
             ProviderError::UpstreamProtocol(
-                "response.completed did not produce a finish event".to_string(),
+                "ChatGPT OAuth response stream ended before response.completed".to_string(),
             )
-        })?)?;
-
-        Ok(())
+        })?;
+        check_sse_active(prepared.cancellation.as_deref())?;
+        emit(finish)?;
+        prepared.finish(
+            &self.response_chains,
+            response_id,
+            state.final_output,
+            model_slug,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2310,6 +2584,7 @@ impl ChatGPTOAuthProvider {
         let merged_text = merge_text_verbosity(None, controls.verbosity.as_deref())?;
         let request = finalize_responses_request_with_reasoning_controls(
             payload,
+            HashMap::new(),
             &resolved,
             responses_lite,
             merged_text.as_ref(),
@@ -2373,6 +2648,7 @@ impl ChatGPTOAuthProvider {
         let merged_text = merge_text_verbosity(None, controls.verbosity.as_deref())?;
         let request = finalize_responses_request_with_reasoning_controls(
             payload,
+            HashMap::new(),
             &resolved,
             responses_lite,
             merged_text.as_ref(),
@@ -2401,7 +2677,7 @@ impl ChatGPTOAuthProvider {
         responses_lite: Option<&Value>,
         controls: &CompactControls,
     ) -> Result<String, ProviderError> {
-        let (base_instructions, mut input_items) =
+        let (base_instructions, input_items) =
             split_instructions_and_input_for_model(messages, Some(&resolved.model.slug))?;
         let tools_payload: Vec<Value> = match tools {
             Some(tools) => tools
@@ -2410,18 +2686,15 @@ impl ChatGPTOAuthProvider {
                 .collect::<Result<_, _>>()?,
             None => Vec::new(),
         };
-        if let Some(previous_response_id) = &controls.previous_response_id {
-            let mut history = self.response_chains.resolve_for_model(
-                &resolved.snapshot.key.account_id,
-                previous_response_id,
-                resolved.model.comp_hash.as_deref(),
-            )?;
-            history.append(&mut input_items);
-            input_items = history;
-        }
+        let input = self.response_chains.replay_input(
+            &resolved.snapshot.key.account_id,
+            controls.previous_response_id.as_deref(),
+            resolved.model.comp_hash.as_deref(),
+            input_items,
+        )?;
         let mut payload = json!({
             "model": resolved.model.slug,
-            "input": input_items,
+            "input": input.items,
             "tools": tools_payload,
             "parallel_tool_calls": false,
         });
@@ -2433,16 +2706,8 @@ impl ChatGPTOAuthProvider {
         }
 
         set_reasoning_payload(payload.as_object_mut().unwrap(), reasoning_effort)?;
-        if let Some(key) = &controls.prompt_cache_key {
-            if key.is_empty() {
-                return Err(ProviderError::InvalidRequest(
-                    "prompt_cache_key must be a non-empty string".to_string(),
-                ));
-            }
-            payload
-                .as_object_mut()
-                .unwrap()
-                .insert("prompt_cache_key".to_string(), Value::String(key.clone()));
+        if let Some(key) = resolve_prompt_cache_key(controls.prompt_cache_key.as_deref(), None)? {
+            payload["prompt_cache_key"] = Value::String(key);
         }
         let generation_controls = GenerationControls {
             prompt_cache_options: controls.prompt_cache_options.clone(),
@@ -2459,6 +2724,7 @@ impl ChatGPTOAuthProvider {
             merge_text_verbosity(controls.text.as_ref(), controls.verbosity.as_deref())?;
         let request = finalize_responses_request_with_reasoning_controls(
             payload,
+            input.verified_sources,
             &resolved,
             responses_lite,
             merged_text.as_ref(),
@@ -2506,7 +2772,7 @@ impl ChatGPTOAuthProvider {
         resolved: ResolvedModel,
         service_tier: Option<&str>,
         text: Option<&Value>,
-        client_metadata: Option<&HashMap<String, String>>,
+        client_metadata: Option<&ClientMetadata>,
         codex_metadata: Option<bool>,
         responses_lite: Option<&Value>,
         include: Option<&[String]>,
@@ -2514,34 +2780,28 @@ impl ChatGPTOAuthProvider {
     ) -> Result<PreparedChatStream, ProviderError> {
         validate_normalized_tool_choice(tool_choice)?;
         validate_client_metadata_reserved_keys(client_metadata)?;
-        let mut input_items = normalize_native_responses_input(
-            input,
-            Some(&resolved.model.slug),
-            previous_response_id.is_some(),
+        let input = self.response_chains.replay_input(
+            &resolved.snapshot.key.account_id,
+            previous_response_id,
+            resolved.model.comp_hash.as_deref(),
+            normalize_native_responses_input(input, previous_response_id.is_some())?,
         )?;
         let tools_array = normalize_native_responses_tools(tools)?;
-
-        if let Some(previous_response_id) = previous_response_id {
-            let mut history = self.response_chains.resolve_for_model(
-                &resolved.snapshot.key.account_id,
-                previous_response_id,
-                resolved.model.comp_hash.as_deref(),
-            )?;
-            history.append(&mut input_items);
-            input_items = history;
-        }
 
         let lite = use_responses_lite(&resolved.model, responses_lite)
             .map_err(ProviderError::InvalidRequest)?;
         let parallel_tool_calls = should_enable_parallel_tool_calls(parallel_tool_calls, lite)
             .map_err(ProviderError::InvalidRequest)?;
-        let include_values: Vec<Value> = include
-            .map(|items| items.iter().cloned().map(Value::String).collect())
-            .unwrap_or_default();
+        let mut seen = HashSet::new();
+        let include_values: Vec<_> = include
+            .unwrap_or_default()
+            .iter()
+            .filter(|item| seen.insert(*item))
+            .collect();
 
         let mut payload = json!({
             "model": resolved.model.slug,
-            "input": input_items,
+            "input": input.items,
             "tools": tools_array,
             "tool_choice": tool_choice.cloned().unwrap_or(json!("auto")),
             "parallel_tool_calls": parallel_tool_calls,
@@ -2570,35 +2830,13 @@ impl ChatGPTOAuthProvider {
                 include_arr.push(Value::String("web_search_call.action.sources".to_string()));
             }
         }
-        if let Some(key) = resolve_prompt_cache_key(prompt_cache_key, client_metadata)? {
-            payload
-                .as_object_mut()
-                .unwrap()
-                .insert("prompt_cache_key".to_string(), Value::String(key));
-        }
-        if let Some(cm) = client_metadata {
-            let map: serde_json::Map<String, Value> = cm
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                .collect();
-            payload
-                .as_object_mut()
-                .unwrap()
-                .insert("client_metadata".to_string(), Value::Object(map));
-        }
-        if resolve_codex_metadata_enabled(codex_metadata).map_err(ProviderError::Request)? {
-            let merged =
-                build_codex_client_metadata(self.auth_json_path.as_deref(), client_metadata)
-                    .map_err(ProviderError::InvalidRequest)?;
-            let map: serde_json::Map<String, Value> = merged
-                .into_iter()
-                .map(|(k, v)| (k, Value::String(v)))
-                .collect();
-            payload
-                .as_object_mut()
-                .unwrap()
-                .insert("client_metadata".to_string(), Value::Object(map));
-        }
+        set_session_fields(
+            &mut payload,
+            prompt_cache_key,
+            client_metadata,
+            codex_metadata,
+            self.auth_json_path.as_deref(),
+        )?;
 
         set_reasoning_payload_with_options(
             payload.as_object_mut().unwrap(),
@@ -2613,6 +2851,7 @@ impl ChatGPTOAuthProvider {
         let merged_text = merge_text_verbosity(text, controls.verbosity.as_deref())?;
         let request = finalize_responses_request_with_reasoning_controls(
             payload,
+            input.verified_sources,
             &resolved,
             responses_lite,
             merged_text.as_ref(),
@@ -2647,6 +2886,7 @@ impl ChatGPTOAuthProvider {
             request,
             extra_headers,
             cancellation: None,
+            delivery: None,
         })
     }
 
@@ -2658,10 +2898,8 @@ impl ChatGPTOAuthProvider {
     where
         F: FnMut(Value) -> Result<(), ProviderError>,
     {
-        let conversation_input = prepared.request.conversation_input.clone();
         let account_id = prepared.request.account_id.clone();
         let client_version = prepared.request.client_version.clone();
-        let comp_hash = prepared.request.comp_hash.clone();
         let model_slug = prepared
             .request
             .payload
@@ -2669,8 +2907,8 @@ impl ChatGPTOAuthProvider {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let mut final_output: Vec<Value> = Vec::new();
-        let mut saw_completed = false;
+        let mut done = BTreeMap::new();
+        let mut completion = None;
 
         self.request_sse_each(
             "/responses",
@@ -2678,28 +2916,18 @@ impl ChatGPTOAuthProvider {
             Some(&prepared.extra_headers),
             &account_id,
             &client_version,
-            prepared.cancellation,
+            prepared.cancellation.clone(),
             |mut event| {
-                let typ = event
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        ProviderError::UpstreamProtocol(
-                            "ChatGPT OAuth event requires a string type".to_string(),
-                        )
-                    })?
-                    .to_string();
-                match typ.as_str() {
+                match event["type"].as_str().unwrap() {
                     "response.output_item.done" => {
-                        if let Some(item) = event.get("item").filter(|v| v.is_object()) {
-                            final_output.push(item.clone());
+                        let index = event["output_index"]
+                            .as_f64()
+                            .map_or(done.len(), |n| n as usize);
+                        if done.insert(index, event["item"].clone()).is_some() {
+                            return Err(ProviderError::UpstreamProtocol(
+                                "response.output_item.done has duplicate output_index".to_string(),
+                            ));
                         }
-                        emit(event)?;
-                    }
-                    "response.failed" => {
-                        return Err(ProviderError::UpstreamTransport(response_failure_message(
-                            &event, "failed",
-                        )));
                     }
                     "response.incomplete" => {
                         return Err(ProviderError::UpstreamTransport(response_failure_message(
@@ -2708,91 +2936,71 @@ impl ChatGPTOAuthProvider {
                         )));
                     }
                     "response.completed" => {
-                        saw_completed = true;
-                        let response = event
-                            .get("response")
-                            .and_then(Value::as_object)
-                            .ok_or_else(|| {
+                        // emit_sse_block has already validated the response envelope and done items.
+                        let response = event["response"].as_object_mut().unwrap();
+                        if let Some(output) = response.get("output") {
+                            let output = output.as_array().ok_or_else(|| {
                                 ProviderError::UpstreamProtocol(
-                                    "response.completed requires a response object".to_string(),
-                                )
-                            })?;
-                        let response_id = response
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty())
-                            .ok_or_else(|| {
-                                ProviderError::UpstreamProtocol(
-                                    "response.completed requires a non-empty response id"
+                                    "response.completed response.output must be an array"
                                         .to_string(),
                                 )
-                            })?
-                            .to_string();
-                        if let Some(usage_val) = response.get("usage").filter(|v| !v.is_null()) {
-                            parse_usage(usage_val)?;
-                        }
-                        let response_output = response
-                            .get("output")
-                            .and_then(Value::as_array)
-                            .filter(|arr| !arr.is_empty())
-                            .cloned();
-                        let completed_output =
-                            response_output.unwrap_or_else(|| final_output.clone());
-                        let chain_output = if final_output.is_empty() {
-                            &completed_output
+                            })?;
+                            for item in output {
+                                validate_response_output_item(item)?;
+                            }
                         } else {
-                            &final_output
-                        };
-                        self.response_chains.commit_for_model(
-                            &account_id,
-                            &response_id,
-                            &conversation_input,
-                            chain_output,
-                            comp_hash.as_deref(),
-                        )?;
-                        if let Some(resp_obj) =
-                            event.get_mut("response").and_then(Value::as_object_mut)
-                        {
-                            if !resp_obj.contains_key("object") {
-                                resp_obj.insert(
-                                    "object".to_string(),
-                                    Value::String("response".to_string()),
-                                );
+                            if done.keys().copied().ne(0..done.len()) {
+                                return Err(ProviderError::UpstreamProtocol(
+                                    "response.output_item.done has a gap in output_index"
+                                        .to_string(),
+                                ));
                             }
-                            if !resp_obj.contains_key("status") {
-                                resp_obj.insert(
-                                    "status".to_string(),
-                                    Value::String("completed".to_string()),
-                                );
-                            }
-                            if !resp_obj.contains_key("model") {
-                                resp_obj
-                                    .insert("model".to_string(), Value::String(model_slug.clone()));
-                            }
-                            let needs_output = resp_obj
-                                .get("output")
-                                .and_then(Value::as_array)
-                                .is_none_or(Vec::is_empty);
-                            if needs_output {
-                                resp_obj
-                                    .insert("output".to_string(), Value::Array(completed_output));
+                            let output = std::mem::take(&mut done).into_values().collect();
+                            response.insert("output".to_string(), Value::Array(output));
+                        }
+                        let mut committed_output = response["output"].as_array().unwrap().clone();
+                        for (&index, item) in &done {
+                            let mismatch = || {
+                                ProviderError::UpstreamProtocol(format!(
+                                    "response.output disagrees with output_item.done at index {index}"
+                                ))
+                            };
+                            let completed = committed_output.get_mut(index).ok_or_else(mismatch)?;
+                            for (key, value) in item.as_object().unwrap() {
+                                match completed.get(key) {
+                                    Some(actual) if json_equal(actual, value) => {}
+                                    None if item["type"] == "reasoning" && key == "model" => {
+                                        completed[key] = value.clone();
+                                    }
+                                    _ => return Err(mismatch()),
+                                }
                             }
                         }
-                        emit(event)?;
+                        for (key, default) in [
+                            ("object", "response"),
+                            ("status", "completed"),
+                            ("model", model_slug.as_str()),
+                        ] {
+                            if response.get(key).is_none_or(Value::is_null) {
+                                response.insert(key.to_owned(), Value::String(default.to_owned()));
+                            }
+                        }
+                        let id = response["id"].as_str().unwrap().to_owned();
+                        let model = response["model"].as_str().unwrap().to_owned();
+                        check_sse_active(prepared.cancellation.as_deref())?;
+                        completion = Some((id, committed_output, model));
                     }
-                    _ => {
-                        emit(event)?;
-                    }
+                    _ => {}
                 }
-                Ok(())
+                emit(event)
             },
         )?;
-        if !saw_completed {
-            return Err(ProviderError::UpstreamProtocol(
+        let (id, output, model) = completion.ok_or_else(|| {
+            ProviderError::UpstreamProtocol(
                 "ChatGPT OAuth response stream ended before response.completed".to_string(),
-            ));
-        }
-        Ok(())
+            )
+        })?;
+        prepared.finish(&self.response_chains, id, output, model)
     }
 
     pub fn create_native_response(
@@ -2837,24 +3045,16 @@ impl ChatGPTOAuthProvider {
         responses_lite: Option<&Value>,
         controls: &CompactControls,
     ) -> Result<Value, ProviderError> {
-        let mut input_items = normalize_native_responses_input(
-            input,
-            Some(&resolved.model.slug),
-            controls.previous_response_id.is_some(),
+        let input = self.response_chains.replay_input(
+            &resolved.snapshot.key.account_id,
+            controls.previous_response_id.as_deref(),
+            resolved.model.comp_hash.as_deref(),
+            normalize_native_responses_input(input, controls.previous_response_id.is_some())?,
         )?;
-        if let Some(previous_response_id) = controls.previous_response_id.as_deref() {
-            let mut history = self.response_chains.resolve_for_model(
-                &resolved.snapshot.key.account_id,
-                previous_response_id,
-                resolved.model.comp_hash.as_deref(),
-            )?;
-            history.append(&mut input_items);
-            input_items = history;
-        }
         let tools_array = normalize_native_responses_tools(tools)?;
         let mut payload = json!({
             "model": resolved.model.slug,
-            "input": input_items,
+            "input": input.items,
             "tools": tools_array,
             "parallel_tool_calls": parallel_tool_calls == Some(true),
         });
@@ -2865,16 +3065,8 @@ impl ChatGPTOAuthProvider {
                 .insert("instructions".to_string(), Value::String(inst.to_string()));
         }
         set_reasoning_payload(payload.as_object_mut().unwrap(), reasoning_effort)?;
-        if let Some(key) = &controls.prompt_cache_key {
-            if key.is_empty() {
-                return Err(ProviderError::InvalidRequest(
-                    "prompt_cache_key must be a non-empty string".to_string(),
-                ));
-            }
-            payload
-                .as_object_mut()
-                .unwrap()
-                .insert("prompt_cache_key".to_string(), Value::String(key.clone()));
+        if let Some(key) = resolve_prompt_cache_key(controls.prompt_cache_key.as_deref(), None)? {
+            payload["prompt_cache_key"] = Value::String(key);
         }
         let generation_controls = GenerationControls {
             prompt_cache_options: controls.prompt_cache_options.clone(),
@@ -2891,6 +3083,7 @@ impl ChatGPTOAuthProvider {
             merge_text_verbosity(controls.text.as_ref(), controls.verbosity.as_deref())?;
         let request = finalize_responses_request_with_reasoning_controls(
             payload,
+            input.verified_sources,
             &resolved,
             responses_lite,
             merged_text.as_ref(),
@@ -2962,11 +3155,6 @@ impl ChatGPTOAuthProvider {
                         }
                     }
                 }
-                "response.failed" => {
-                    return Err(ProviderError::UpstreamTransport(response_failure_message(
-                        event, "failed",
-                    )));
-                }
                 "response.incomplete" => {
                     return Err(ProviderError::UpstreamTransport(response_failure_message(
                         event,
@@ -3002,7 +3190,7 @@ impl ChatGPTOAuthProvider {
         tool_choice: Option<&Value>,
         service_tier: Option<&str>,
         text: Option<&Value>,
-        client_metadata: Option<&HashMap<String, String>>,
+        client_metadata: Option<&ClientMetadata>,
         codex_metadata: Option<bool>,
         responses_lite: Option<&Value>,
         parallel_tool_calls: Option<bool>,
@@ -3011,7 +3199,7 @@ impl ChatGPTOAuthProvider {
         validate_private_request_controls(None, max_tokens, stop)?;
         validate_normalized_tool_choice(tool_choice)?;
         validate_client_metadata_reserved_keys(client_metadata)?;
-        let (instructions, mut input_items) =
+        let (instructions, input_items) =
             split_instructions_and_input_with_options(messages, Some(&resolved.model.slug), true)?;
 
         let tools_array: Vec<Value> = match tools {
@@ -3021,15 +3209,12 @@ impl ChatGPTOAuthProvider {
                 .collect::<Result<_, _>>()?,
             None => vec![],
         };
-        if let Some(previous_response_id) = previous_response_id {
-            let mut history = self.response_chains.resolve_for_model(
-                &resolved.snapshot.key.account_id,
-                previous_response_id,
-                resolved.model.comp_hash.as_deref(),
-            )?;
-            history.append(&mut input_items);
-            input_items = history;
-        }
+        let input = self.response_chains.replay_input(
+            &resolved.snapshot.key.account_id,
+            previous_response_id,
+            resolved.model.comp_hash.as_deref(),
+            input_items,
+        )?;
 
         let lite = use_responses_lite(&resolved.model, responses_lite)
             .map_err(ProviderError::InvalidRequest)?;
@@ -3038,7 +3223,7 @@ impl ChatGPTOAuthProvider {
 
         let mut payload = json!({
             "model": resolved.model.slug,
-            "input": input_items,
+            "input": input.items,
             "tools": tools_array,
             "tool_choice": tool_choice.cloned().unwrap_or(json!("auto")),
             "parallel_tool_calls": parallel_tool_calls,
@@ -3062,35 +3247,13 @@ impl ChatGPTOAuthProvider {
             );
         }
 
-        if let Some(key) = resolve_prompt_cache_key(prompt_cache_key, client_metadata)? {
-            payload
-                .as_object_mut()
-                .unwrap()
-                .insert("prompt_cache_key".to_string(), Value::String(key));
-        }
-        if let Some(cm) = client_metadata {
-            let map: serde_json::Map<String, Value> = cm
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                .collect();
-            payload
-                .as_object_mut()
-                .unwrap()
-                .insert("client_metadata".to_string(), Value::Object(map));
-        }
-        if resolve_codex_metadata_enabled(codex_metadata).map_err(ProviderError::Request)? {
-            let merged =
-                build_codex_client_metadata(self.auth_json_path.as_deref(), client_metadata)
-                    .map_err(ProviderError::InvalidRequest)?;
-            let map: serde_json::Map<String, Value> = merged
-                .into_iter()
-                .map(|(k, v)| (k, Value::String(v)))
-                .collect();
-            payload
-                .as_object_mut()
-                .unwrap()
-                .insert("client_metadata".to_string(), Value::Object(map));
-        }
+        set_session_fields(
+            &mut payload,
+            prompt_cache_key,
+            client_metadata,
+            codex_metadata,
+            self.auth_json_path.as_deref(),
+        )?;
 
         set_reasoning_payload_with_options(
             payload.as_object_mut().unwrap(),
@@ -3103,8 +3266,9 @@ impl ChatGPTOAuthProvider {
             controls,
         )?;
         let merged_text = merge_text_verbosity(text, controls.verbosity.as_deref())?;
-        finalize_responses_request_with_reasoning_controls(
+        let request = finalize_responses_request_with_reasoning_controls(
             payload,
+            input.verified_sources,
             resolved,
             responses_lite,
             merged_text.as_ref(),
@@ -3112,7 +3276,8 @@ impl ChatGPTOAuthProvider {
             ResponsesEndpointKind::Standard,
             controls.reasoning_summary.as_deref(),
             controls.allow_disabled_reasoning_fallback,
-        )
+        )?;
+        Ok(request)
     }
 
     fn headers(
@@ -3246,6 +3411,7 @@ impl ChatGPTOAuthProvider {
             .enable_all()
             .build()
             .map_err(|error| ProviderError::Request(error.to_string()))?;
+        let mut terminal_event = None;
         runtime.block_on(async {
             for attempt in 0..2 {
                 let auth_json_path = self.auth_json_path.clone();
@@ -3318,7 +3484,7 @@ impl ChatGPTOAuthProvider {
                     continue;
                 }
                 if !status.is_success() {
-                    let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
+                    let retry_after = auth::RetryAfter::from_headers(response.headers());
                     let body_text = tokio::select! {
                         body = tokio::time::timeout(self.timeout, response.text()) => body,
                         () = wait_for_cancellation(cancellation.clone()) => {
@@ -3359,7 +3525,17 @@ impl ChatGPTOAuthProvider {
 
                 self.observe_models_etag(&token, response.headers(), client_version)?;
                 let mut bytes_stream = response.bytes_stream();
-                let mut raw_buffer = Vec::<u8>::new();
+                // A single read can hold multiple events, including response.completed.
+                let mut on_event = |event, terminal| {
+                    if terminal {
+                        terminal_event = Some(event);
+                        return Ok(());
+                    }
+                    check_sse_active(cancellation.as_deref())?;
+                    on_event(event)
+                };
+                let mut raw_buffer = SseLines::default();
+                let mut first_line = true;
                 let mut block = Vec::<String>::new();
                 loop {
                     let next = tokio::select! {
@@ -3375,48 +3551,34 @@ impl ChatGPTOAuthProvider {
                                 "ChatGPT OAuth SSE stream exceeded its idle timeout".to_string(),
                             )
                         })?;
-                    let Some(chunk) = next else {
-                        if !raw_buffer.is_empty()
-                            && consume_sse_line(
-                                &raw_buffer,
-                                &mut block,
-                                &token_values,
-                                &mut on_event,
-                            )?
-                        {
-                            return Ok(());
-                        }
-                        if !block.is_empty()
-                            && emit_sse_block(&mut block, &token_values, &mut on_event)?
-                        {
-                            return Ok(());
-                        }
-                        return Ok(());
-                    };
-                    let chunk = chunk.map_err(|error| {
+                    let chunk = next.transpose().map_err(|error| {
                         ProviderError::UpstreamTransport(format!(
                             "ChatGPT OAuth SSE read failed: {}",
                             auth::redact_text(&error.to_string(), &token_values)
                         ))
                     })?;
-                    raw_buffer.extend_from_slice(&chunk);
-                    while let Some(newline) = raw_buffer.iter().position(|byte| *byte == b'\n') {
-                        let mut remainder = raw_buffer.split_off(newline + 1);
-                        std::mem::swap(&mut raw_buffer, &mut remainder);
-                        remainder.truncate(newline);
-                        if consume_sse_line(
-                            &remainder,
-                            &mut block,
-                            &token_values,
-                            &mut on_event,
-                        )? {
-                            return Ok(());
-                        }
+                    // EOF terminates both a pending line and the last event block.
+                    if consume_sse_chunk(&mut raw_buffer, chunk.as_deref().unwrap_or(b"\n"), |line| {
+                        consume_sse_line(line, &mut first_line, &mut block, &token_values, &mut on_event)
+                    })? {
+                        return Ok(());
+                    }
+                    if chunk.is_none() {
+                        emit_sse_block(&mut block, &token_values, &mut on_event)?;
+                        return Ok(());
                     }
                 }
             }
             unreachable!("ChatGPT OAuth request retry state")
-        })
+        })?;
+        // Hyper drives the connection on this runtime. Close it before a terminal
+        // callback can block on the response chain store or downstream writes.
+        drop(runtime);
+        if let Some(event) = terminal_event {
+            check_sse_active(cancellation.as_deref())?;
+            on_event(event)?;
+        }
+        Ok(())
     }
 
     fn request_json(
@@ -3469,10 +3631,7 @@ impl ChatGPTOAuthProvider {
                         continue;
                     }
                     if !status.is_success() {
-                        let retry_after = response
-                            .headers()
-                            .get(reqwest::header::RETRY_AFTER)
-                            .cloned();
+                        let retry_after = auth::RetryAfter::from_headers(response.headers());
                         let body_text = response.text().map_err(|error| {
                             ProviderError::UpstreamHttp {
                                 status: status.as_u16(),
@@ -3585,10 +3744,7 @@ impl ChatGPTOAuthProvider {
                         continue;
                     }
                     if !status.is_success() {
-                        let retry_after = response
-                            .headers()
-                            .get(reqwest::header::RETRY_AFTER)
-                            .cloned();
+                        let retry_after = auth::RetryAfter::from_headers(response.headers());
                         let mut error_bytes = Vec::new();
                         (&mut response)
                             .take(MAX_TRANSCRIBE_RESPONSE_BYTES as u64)
@@ -3669,6 +3825,15 @@ impl ChatGPTOAuthProvider {
     }
 }
 
+fn check_sse_active(cancellation: Option<&AtomicBool>) -> Result<(), ProviderError> {
+    if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(ProviderError::Request(
+            "SSE downstream client disconnected".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn wait_for_cancellation(cancellation: Option<Arc<AtomicBool>>) {
     let Some(cancellation) = cancellation else {
         std::future::pending::<()>().await;
@@ -3684,29 +3849,26 @@ async fn wait_for_cancellation(cancellation: Option<Arc<AtomicBool>>) {
 /// Codex backend does not reuse its prompt cache from `prompt_cache_key` alone:
 /// measured 2026-10-27, an identical 7k-token prefix read 0 cached tokens on every
 /// request without these headers and 7,296 with them.
-pub(crate) fn codex_session_headers(payload: &Value) -> HashMap<String, String> {
-    fn non_empty(value: Option<&Value>) -> Option<String> {
-        value
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-            .map(str::to_string)
+fn codex_session_headers(payload: &Value) -> HashMap<String, String> {
+    fn header_value(value: Option<&Value>) -> Option<String> {
+        let value = value?.as_str()?;
+        let trimmed = value.trim_matches(' ');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if value.is_ascii() && value == trimmed {
+            return Some(value.to_string());
+        }
+        let digest = Sha256::digest(format!("codex-as-api:session-header:{value}"));
+        Some(format!("{digest:x}"))
     }
-    let metadata = payload
-        .get("client_metadata")
-        .filter(|value| value.is_object());
-    let session_id = non_empty(metadata.and_then(|m| m.get("session_id")))
-        .or_else(|| non_empty(payload.get("prompt_cache_key")));
+    let metadata = &payload["client_metadata"];
+    let session_id = header_value(metadata.get(SESSION_ID_KEY))
+        .or_else(|| header_value(payload.get("prompt_cache_key")));
     let Some(session_id) = session_id else {
         return HashMap::new();
     };
-    let thread_id =
-        non_empty(metadata.and_then(|m| m.get("thread_id"))).unwrap_or_else(|| session_id.clone());
-    if [&session_id, &thread_id]
-        .iter()
-        .any(|value| value.contains('\r') || value.contains('\n'))
-    {
-        return HashMap::new();
-    }
+    let thread_id = header_value(metadata.get(THREAD_ID_KEY)).unwrap_or_else(|| session_id.clone());
     HashMap::from([
         ("session-id".to_string(), session_id),
         ("thread-id".to_string(), thread_id.clone()),
@@ -3923,7 +4085,10 @@ fn inspection_text_from_response_items(items: &[Value]) -> Result<String, Provid
 fn decode_sse_block(lines: &[String]) -> Result<Option<Value>, ProviderError> {
     let data_lines: Vec<&str> = lines
         .iter()
-        .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+        .filter_map(|line| {
+            line.strip_prefix("data:")
+                .map(|s| s.trim_matches(ASCII_WHITESPACE))
+        })
         .collect();
 
     if data_lines.is_empty() {
@@ -3955,7 +4120,7 @@ fn emit_sse_block<F>(
     on_event: &mut F,
 ) -> Result<bool, ProviderError>
 where
-    F: FnMut(Value) -> Result<(), ProviderError>,
+    F: FnMut(Value, bool) -> Result<(), ProviderError>,
 {
     let Some(event) = decode_sse_block(block)? else {
         block.clear();
@@ -3972,25 +4137,60 @@ where
         return Ok(false);
     }
     let terminal = is_terminal_response_event(&event);
-    on_event(event)?;
+    on_event(event, terminal)?;
     Ok(terminal)
+}
+
+#[derive(Default)]
+struct SseLines {
+    pending: Vec<u8>,
+    skip_lf: bool,
+}
+
+fn consume_sse_chunk(
+    lines: &mut SseLines,
+    chunk: &[u8],
+    mut on_line: impl FnMut(&[u8]) -> Result<bool, ProviderError>,
+) -> Result<bool, ProviderError> {
+    for &byte in chunk {
+        if lines.skip_lf {
+            lines.skip_lf = false;
+            if byte == b'\n' {
+                continue;
+            }
+        }
+        if matches!(byte, b'\r' | b'\n') {
+            lines.skip_lf = byte == b'\r';
+            if on_line(&lines.pending)? {
+                return Ok(true);
+            }
+            lines.pending.clear();
+        } else {
+            lines.pending.push(byte);
+        }
+    }
+    Ok(false)
 }
 
 fn consume_sse_line<F>(
     raw_line: &[u8],
+    first_line: &mut bool,
     block: &mut Vec<String>,
     token_values: &[&str],
     on_event: &mut F,
 ) -> Result<bool, ProviderError>
 where
-    F: FnMut(Value) -> Result<(), ProviderError>,
+    F: FnMut(Value, bool) -> Result<(), ProviderError>,
 {
-    let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-    let line = std::str::from_utf8(raw_line).map_err(|_| {
+    let mut line = std::str::from_utf8(raw_line).map_err(|_| {
         ProviderError::UpstreamProtocol(
             "ChatGPT OAuth SSE stream contains invalid UTF-8".to_string(),
         )
     })?;
+    if *first_line {
+        line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        *first_line = false;
+    }
     if line.is_empty() {
         return emit_sse_block(block, token_values, on_event);
     }
@@ -4013,7 +4213,7 @@ fn classify_sse_line_read_error(error: std::io::Error, secrets: &[&str]) -> Prov
 fn is_terminal_response_event(event: &Value) -> bool {
     matches!(
         event.get("type").and_then(Value::as_str),
-        Some("response.completed" | "response.failed" | "response.incomplete")
+        Some("response.completed" | "response.incomplete")
     )
 }
 
@@ -4088,6 +4288,63 @@ fn is_unsupported_response_event_type(event_type: &str) -> bool {
     )
 }
 
+fn non_negative_safe_integer(value: &Value) -> Option<i64> {
+    value
+        .as_number()
+        .and_then(strict_json::as_js_safe_integer)
+        .filter(|n| *n >= 0)
+}
+
+fn is_trimmed_string(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s.trim_matches(ASCII_WHITESPACE) == s)
+}
+
+fn event_retry_after(scopes: [&Value; 4]) -> Option<auth::RetryAfter> {
+    scopes
+        .into_iter()
+        .map(|scope| &scope["headers"])
+        .filter_map(Value::as_object)
+        .flatten()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("retry-after"))
+        .find_map(|(_, value)| match value {
+            Value::String(text) => auth::RetryAfter::parse(text),
+            _ => auth::RetryAfter::parse(&non_negative_safe_integer(value)?.to_string()),
+        })
+}
+
+fn response_failure(event: &Value, reason: &str) -> ProviderError {
+    let response = &event["response"];
+    let event_error = &event["error"];
+    let response_error = &response["error"];
+    let status = [
+        &event["status"],
+        &event["status_code"],
+        &event_error["status"],
+        &event_error["status_code"],
+        &response_error["status"],
+        &response_error["status_code"],
+        response
+            .get("status")
+            .filter(|value| value.is_number())
+            .unwrap_or(&response["status_code"]),
+    ]
+    .into_iter()
+    .find(|s| !s.is_null())
+    .and_then(non_negative_safe_integer);
+    let message = response_failure_message(event, reason);
+    if let Some(status @ 400..=599) = status {
+        ProviderError::UpstreamHttp {
+            status: status as u16,
+            message,
+            retry_after: event_retry_after([event_error, response_error, response, event]),
+        }
+    } else {
+        ProviderError::UpstreamTransport(message)
+    }
+}
+
 fn validate_response_event(event: &Value) -> Result<(), ProviderError> {
     let event_type = event.get("type").and_then(Value::as_str).ok_or_else(|| {
         ProviderError::UpstreamProtocol(
@@ -4095,9 +4352,7 @@ fn validate_response_event(event: &Value) -> Result<(), ProviderError> {
         )
     })?;
     if event_type == "error" {
-        return Err(ProviderError::UpstreamTransport(response_failure_message(
-            event, "error",
-        )));
+        return Err(response_failure(event, "error"));
     }
     if is_unsupported_response_event_type(event_type) {
         return Err(ProviderError::UpstreamProtocol(
@@ -4106,6 +4361,51 @@ fn validate_response_event(event: &Value) -> Result<(), ProviderError> {
     }
     if !is_known_response_event_type(event_type) {
         return Ok(());
+    }
+    for key in [
+        "sequence_number",
+        "output_index",
+        "content_index",
+        "summary_index",
+        "partial_image_index",
+    ] {
+        if event
+            .get(key)
+            .is_some_and(|value| non_negative_safe_integer(value).is_none())
+        {
+            return Err(ProviderError::UpstreamProtocol(format!(
+                "{event_type} has invalid {key}"
+            )));
+        }
+    }
+    if event_type == "response.reasoning_summary_text.done" {
+        if event["item_id"]
+            .as_str()
+            .is_none_or(|id| id.trim_matches(ASCII_WHITESPACE).is_empty())
+            || !event["text"].is_string()
+            || event.get("summary_index").is_none()
+        {
+            return Err(ProviderError::UpstreamProtocol(
+                "response.reasoning_summary_text.done requires non-blank item_id, string text and integer summary_index".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    if !event["item_id"].is_null() && event["item_id"].as_str().is_none_or(str::is_empty) {
+        return Err(ProviderError::UpstreamProtocol(format!(
+            "{event_type} item_id must be a non-empty string when provided"
+        )));
+    }
+    if matches!(event_type, "response.in_progress" | "response.queued")
+        && !event["response"].is_null()
+        && !event["response"].is_object()
+    {
+        return Err(ProviderError::UpstreamProtocol(format!(
+            "{event_type} response must be an object when provided"
+        )));
+    }
+    if event_type == "response.failed" {
+        return Err(response_failure(event, "failed"));
     }
     if event_type == "response.created" {
         if !event.get("response").is_some_and(Value::is_object) {
@@ -4143,7 +4443,7 @@ fn validate_response_event(event: &Value) -> Result<(), ProviderError> {
     ) {
         let part = event
             .get("part")
-            .and_then(Value::as_object)
+            .filter(|part| part.is_object())
             .ok_or_else(|| {
                 ProviderError::UpstreamProtocol(format!("{event_type} must contain an object part"))
             })?;
@@ -4152,63 +4452,77 @@ fn validate_response_event(event: &Value) -> Result<(), ProviderError> {
                 "{event_type} has an unsupported semantic part type"
             )));
         }
-        if !part.get("text").is_some_and(Value::is_string) {
-            return Err(ProviderError::UpstreamProtocol(format!(
-                "{event_type} output_text part requires a text string"
-            )));
-        }
-        if part
-            .get("annotations")
-            .is_some_and(|value| !value.is_array())
-        {
-            return Err(ProviderError::UpstreamProtocol(format!(
-                "{event_type} output_text annotations must be an array"
-            )));
-        }
-        if part.get("logprobs").is_some_and(|value| !value.is_array()) {
-            return Err(ProviderError::UpstreamProtocol(format!(
-                "{event_type} output_text logprobs must be an array"
-            )));
-        }
-        return Ok(());
+        return validate_output_text(part).map_err(|reason| {
+            ProviderError::UpstreamProtocol(format!("{event_type} output_text {reason}"))
+        });
     }
-    if event_type == "response.output_text.delta"
-        && !event.get("delta").is_some_and(Value::is_string)
+    if matches!(
+        event_type,
+        "response.output_text.delta" | "response.function_call_arguments.delta"
+    ) && !event["delta"].is_string()
     {
         return Err(ProviderError::UpstreamProtocol(format!(
             "{event_type} requires a string delta"
         )));
     }
+    if matches!(
+        event_type,
+        "response.output_text.done" | "response.reasoning_text.done"
+    ) && !event["text"].is_string()
+    {
+        return Err(ProviderError::UpstreamProtocol(format!(
+            "{event_type} requires a string text"
+        )));
+    }
+    if matches!(
+        event_type,
+        "response.output_text.delta" | "response.output_text.done"
+    ) && !event["logprobs"].is_null()
+        && !event["logprobs"].is_array()
+    {
+        return Err(ProviderError::UpstreamProtocol(format!(
+            "{event_type} logprobs must be an array when provided"
+        )));
+    }
+    if event_type == "response.function_call_arguments.done" {
+        if !event["arguments"].is_null() && !event["arguments"].is_string() {
+            return Err(ProviderError::UpstreamProtocol(format!(
+                "{event_type} arguments must be a string when provided"
+            )));
+        }
+        if !event["name"].is_null() && event["name"].as_str().is_none_or(str::is_empty) {
+            return Err(ProviderError::UpstreamProtocol(format!(
+                "{event_type} name must be a non-empty string when provided"
+            )));
+        }
+    }
+    if event_type == "response.image_generation_call.partial_image"
+        && !event["partial_image_b64"].is_null()
+        && !event["partial_image_b64"].is_string()
+    {
+        return Err(ProviderError::UpstreamProtocol(format!(
+            "{event_type} partial_image_b64 must be a string when provided"
+        )));
+    }
     if event_type == "response.reasoning_summary_text.delta"
         && (event.get("delta").is_none_or(|value| !value.is_string())
-            || !event.get("summary_index").is_some_and(Value::is_i64))
+            || event.get("summary_index").is_none())
     {
         return Err(ProviderError::UpstreamProtocol(
             "response.reasoning_summary_text.delta requires a string delta and integer summary_index"
                 .to_string(),
         ));
     }
-    if event_type == "response.reasoning_summary_text.done"
-        && (event.get("item_id").is_none_or(|value| !value.is_string())
-            || !event.get("text").is_some_and(Value::is_string)
-            || !event.get("summary_index").is_some_and(Value::is_i64))
-    {
-        return Err(ProviderError::UpstreamProtocol(
-            "response.reasoning_summary_text.done requires string item_id/text and integer summary_index"
-                .to_string(),
-        ));
-    }
     if event_type == "response.reasoning_text.delta"
         && (event.get("delta").is_none_or(|value| !value.is_string())
-            || !event.get("content_index").is_some_and(Value::is_i64))
+            || event.get("content_index").is_none())
     {
         return Err(ProviderError::UpstreamProtocol(
             "response.reasoning_text.delta requires a string delta and integer content_index"
                 .to_string(),
         ));
     }
-    if event_type == "response.reasoning_summary_part.added"
-        && !event.get("summary_index").is_some_and(Value::is_i64)
+    if event_type == "response.reasoning_summary_part.added" && event.get("summary_index").is_none()
     {
         return Err(ProviderError::UpstreamProtocol(
             "response.reasoning_summary_part.added requires integer summary_index".to_string(),
@@ -4216,16 +4530,11 @@ fn validate_response_event(event: &Value) -> Result<(), ProviderError> {
     }
     if matches!(
         event_type,
-        "response.reasoning_summary_text.delta"
-            | "response.reasoning_text.delta"
-            | "response.reasoning_summary_part.added"
-    ) && event
-        .get("item_id")
-        .is_some_and(|value| !value.is_null() && value.as_str().is_none_or(str::is_empty))
-    {
-        return Err(ProviderError::UpstreamProtocol(format!(
-            "{event_type} item_id must be a non-empty string when provided"
-        )));
+        "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done"
+    ) {
+        if let Some(part) = event.get("part") {
+            validate_response_output_item(&json!({"type":"reasoning", "summary":[part]}))?;
+        }
     }
     if event_type != "response.completed" {
         return Ok(());
@@ -4238,13 +4547,48 @@ fn validate_response_event(event: &Value) -> Result<(), ProviderError> {
                 "ChatGPT OAuth response.completed requires a response object".to_string(),
             )
         })?;
+    if !response.get("id").is_some_and(is_trimmed_string) {
+        return Err(ProviderError::UpstreamProtocol(
+            "ChatGPT OAuth response.completed requires a non-empty response id without surrounding whitespace".to_string(),
+        ));
+    }
     if response
-        .get("id")
-        .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
+        .get("object")
+        .is_some_and(|value| !value.is_null() && value != "response")
     {
         return Err(ProviderError::UpstreamProtocol(
-            "ChatGPT OAuth response.completed requires a non-empty response id".to_string(),
+            "response.completed response.object must be 'response' when provided".to_string(),
+        ));
+    }
+    if response
+        .get("model")
+        .is_some_and(|value| !value.is_null() && !is_trimmed_string(value))
+    {
+        return Err(ProviderError::UpstreamProtocol(
+            "response.completed response.model must be a non-empty trimmed string".to_string(),
+        ));
+    }
+    if response
+        .get("status")
+        .is_some_and(|status| status != "completed")
+    {
+        return Err(ProviderError::UpstreamProtocol(
+            "response.completed response.status must be 'completed' when provided".to_string(),
+        ));
+    }
+    for field in ["error", "incomplete_details"] {
+        if response.get(field).is_some_and(|value| !value.is_null()) {
+            return Err(ProviderError::UpstreamProtocol(format!(
+                "response.completed response.{field} must be null when provided"
+            )));
+        }
+    }
+    if response
+        .get("output_text")
+        .is_some_and(|value| !value.is_null() && !value.is_string())
+    {
+        return Err(ProviderError::UpstreamProtocol(
+            "response.completed response.output_text must be a string or null".to_string(),
         ));
     }
     if let Some(usage) = response.get("usage").filter(|usage| !usage.is_null()) {
@@ -4311,7 +4655,15 @@ fn validate_added_response_output_item(item: &Value) -> Result<(), ProviderError
                     )));
                 };
                 let value_field = match object.get("type").and_then(Value::as_str) {
-                    Some("input_text" | "output_text") => "text",
+                    Some("output_text") => {
+                        validate_output_text(part).map_err(|reason| {
+                            ProviderError::UpstreamProtocol(format!(
+                                "response.output_item.added message content[{index}] {reason}"
+                            ))
+                        })?;
+                        continue;
+                    }
+                    Some("input_text") => "text",
                     Some("input_image") => "image_url",
                     Some("input_audio") => "audio_url",
                     _ => {
@@ -4428,6 +4780,41 @@ fn validate_added_response_output_item(item: &Value) -> Result<(), ProviderError
     Ok(())
 }
 
+fn json_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|other| json_equal(v, other)))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| json_equal(a, b))
+        }
+        (Value::Number(a), Value::Number(b)) if a.is_f64() != b.is_f64() => {
+            // Compare integral floats without rounding large integers to f64.
+            let (float, int) = if a.is_f64() { (a, b) } else { (b, a) };
+            let value = float.as_f64().unwrap();
+            value.fract() == 0.0 && int.as_i128() == Some(value as i128)
+        }
+        _ => left == right,
+    }
+}
+
+fn validate_output_text(part: &Value) -> Result<(), String> {
+    if !part["text"].is_string() {
+        return Err("requires string text".to_string());
+    }
+    if part.get("prompt_cache_breakpoint").is_some() {
+        return Err("cannot contain prompt_cache_breakpoint".to_string());
+    }
+    for field in ["annotations", "logprobs"] {
+        if !part[field].is_null() && !part[field].is_array() {
+            return Err(format!("{field} must be an array or null"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_response_output_item(item: &Value) -> Result<(), ProviderError> {
     let item_type = item.get("type").and_then(Value::as_str).ok_or_else(|| {
         ProviderError::UpstreamProtocol("response output item requires a string type".to_string())
@@ -4473,20 +4860,16 @@ fn validate_response_output_item(item: &Value) -> Result<(), ProviderError> {
                         "response message content item {index} requires a string type"
                     ))
                 })?;
-                match part_type {
-                    "output_text" => {
-                        if !object.get("text").is_some_and(Value::is_string) {
-                            return Err(ProviderError::UpstreamProtocol(format!(
-                                "response message content item {index} requires string text"
-                            )));
-                        }
-                    }
-                    _ => {
-                        return Err(ProviderError::UpstreamProtocol(format!(
-                            "response message content item {index} has an unsupported type"
-                        )));
-                    }
+                if part_type != "output_text" {
+                    return Err(ProviderError::UpstreamProtocol(format!(
+                        "response message content item {index} has an unsupported type"
+                    )));
                 }
+                validate_output_text(part).map_err(|reason| {
+                    ProviderError::UpstreamProtocol(format!(
+                        "response message content item {index} {reason}"
+                    ))
+                })?;
             }
         }
         "reasoning" => {
@@ -4523,7 +4906,30 @@ fn validate_response_item_optional_fields(
         Ok(())
     };
 
+    let parts = ["content", "summary", "output"]
+        .into_iter()
+        .filter_map(|field| item[field].as_array())
+        .flatten();
+    if std::iter::once(item)
+        .chain(parts)
+        .any(|value| !value["prompt_cache_breakpoint"].is_null())
+    {
+        return Err(ProviderError::UpstreamProtocol(format!(
+            "{item_type} cannot contain prompt_cache_breakpoint"
+        )));
+    }
     nullable_string("id")?;
+    if matches!(item_type, "message" | "function_call_output")
+        && !item["status"].is_null()
+        && !matches!(
+            item["status"].as_str(),
+            Some("in_progress" | "completed" | "incomplete")
+        )
+    {
+        return Err(ProviderError::UpstreamProtocol(format!(
+            "{item_type} status must be in_progress, completed, incomplete, or null"
+        )));
+    }
     if let Some(metadata) = item
         .get("internal_chat_message_metadata_passthrough")
         .filter(|value| !value.is_null())
@@ -4562,7 +4968,16 @@ fn validate_response_item_optional_fields(
             }
         },
         "reasoning" => {
+            nullable_string("status")?;
             nullable_string("encrypted_content")?;
+            if item
+                .get("model")
+                .is_some_and(|model| !is_trimmed_string(model))
+            {
+                return Err(ProviderError::UpstreamProtocol(
+                    "reasoning model must be a non-empty trimmed string".to_string(),
+                ));
+            }
             if item
                 .get("id")
                 .and_then(Value::as_str)
@@ -4574,6 +4989,7 @@ fn validate_response_item_optional_fields(
             }
         }
         "function_call" => {
+            nullable_string("status")?;
             nullable_string("namespace")?;
             if let Some(encrypted_args) = item
                 .get("encrypted_function_args")
@@ -4841,12 +5257,12 @@ fn message_item(
                         .get("prompt_cache_breakpoint")
                         .is_some_and(Value::is_null)
                     {
-                        object.remove("prompt_cache_breakpoint");
+                        object.shift_remove("prompt_cache_breakpoint");
                     }
                     if object.get("type").and_then(Value::as_str) == Some("input_image")
                         && object.get("detail").is_some_and(Value::is_null)
                     {
-                        object.remove("detail");
+                        object.shift_remove("detail");
                     }
                 }
                 normalized
@@ -4921,6 +5337,7 @@ fn finalize_responses_request(
 ) -> Result<FinalizedResponsesRequest, ProviderError> {
     finalize_responses_request_with_reasoning_controls(
         payload,
+        HashMap::new(),
         resolved,
         responses_lite,
         text,
@@ -4934,6 +5351,7 @@ fn finalize_responses_request(
 #[allow(clippy::too_many_arguments)]
 fn finalize_responses_request_with_reasoning_controls(
     mut payload: Value,
+    verified_sources: VerifiedSources,
     resolved: &ResolvedModel,
     responses_lite: Option<&Value>,
     text: Option<&Value>,
@@ -4989,7 +5407,7 @@ fn finalize_responses_request_with_reasoning_controls(
                     .get_mut("reasoning")
                     .and_then(Value::as_object_mut)
                 {
-                    reasoning.remove("mode");
+                    reasoning.shift_remove("mode");
                 }
             }
             _ => {
@@ -4999,11 +5417,16 @@ fn finalize_responses_request_with_reasoning_controls(
             }
         }
     }
-    let conversation_input = payload_object
-        .get("input")
-        .and_then(Value::as_array)
-        .cloned()
+    let wire_input = payload_object
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
         .ok_or_else(|| ProviderError::InvalidRequest("Responses input must be an array".into()))?;
+    let replay_input = ReplayInput {
+        items: std::mem::take(wire_input),
+        verified_sources,
+        provenance_only: false,
+    };
+    *wire_input = replay_input.wire_input(&model.slug);
     payload_object.insert("model".to_string(), Value::String(model.slug.clone()));
     apply_model_capability_fields(payload_object, model, text, service_tier)
         .map_err(ProviderError::InvalidRequest)?;
@@ -5073,7 +5496,7 @@ fn finalize_responses_request_with_reasoning_controls(
         .get_mut("reasoning")
         .and_then(Value::as_object_mut)
     {
-        reasoning.remove("summary");
+        reasoning.shift_remove("summary");
     }
 
     match endpoint {
@@ -5090,9 +5513,10 @@ fn finalize_responses_request_with_reasoning_controls(
             {
                 include_items.push(json!("reasoning.encrypted_content"));
             }
+            include_items.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
         }
         ResponsesEndpointKind::Compact => {
-            payload_object.remove("include");
+            payload_object.shift_remove("include");
         }
         ResponsesEndpointKind::ImageGenerationWithoutReasoning => {}
     }
@@ -5125,7 +5549,7 @@ fn finalize_responses_request_with_reasoning_controls(
                 }
             }
             ResponsesEndpointKind::Compact => {
-                payload_object.remove("tool_choice");
+                payload_object.shift_remove("tool_choice");
             }
         }
         apply_responses_lite_payload(payload_object)?;
@@ -5134,7 +5558,7 @@ fn finalize_responses_request_with_reasoning_controls(
     Ok(FinalizedResponsesRequest {
         payload,
         use_responses_lite: lite,
-        conversation_input,
+        replay_input,
         account_id: resolved.snapshot.key.account_id.clone(),
         client_version: resolved.snapshot.key.client_version.clone(),
         comp_hash: resolved.model.comp_hash.clone(),
@@ -5319,10 +5743,12 @@ where
         let Some(message) = item.as_object() else {
             continue;
         };
-        if message.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let Some(content) = message.get("content").and_then(Value::as_array) else {
+        let parts = match message.get("type").and_then(Value::as_str) {
+            Some("message") => message.get("content"),
+            Some("function_call_output") => message.get("output"),
+            _ => continue,
+        };
+        let Some(content) = parts.and_then(Value::as_array) else {
             continue;
         };
         if content.iter().any(|part| {
@@ -5365,7 +5791,7 @@ fn apply_responses_lite_payload(
         )));
     }
 
-    let instructions = match payload.remove("instructions") {
+    let instructions = match payload.shift_remove("instructions") {
         None => String::new(),
         Some(Value::String(instructions)) => instructions,
         Some(_) => {
@@ -5374,16 +5800,24 @@ fn apply_responses_lite_payload(
             ));
         }
     };
-    payload.remove("tools");
+    payload.shift_remove("tools");
     payload.insert("parallel_tool_calls".to_string(), Value::Bool(false));
     let input = payload
-        .remove("input")
+        .shift_remove("input")
         .and_then(|v| v.as_array().cloned())
         .ok_or_else(|| {
             ProviderError::Request(
                 "internal Responses Lite payload requires an input array".to_string(),
             )
         })?;
+    if input
+        .iter()
+        .any(|item| item["type"] == "image_generation_call")
+    {
+        return Err(ProviderError::InvalidRequest(
+            "Responses Lite cannot replay image_generation_call".to_string(),
+        ));
+    }
     let mut items = vec![json!({
         "type": "additional_tools",
         "role": "developer",
@@ -5955,97 +6389,80 @@ fn web_search_query_from_action(
     ))
 }
 
-fn normalize_native_message_part(
-    part: &Value,
-    default_part_type: &str,
+fn normalize_native_parts(
+    parts: &mut [Value],
     index: usize,
-    part_idx: usize,
-) -> Result<Value, ProviderError> {
-    let part_obj = part.as_object().ok_or_else(|| {
-        ProviderError::InvalidRequest(format!(
-            "input[{index}].content[{part_idx}] must be an object"
-        ))
-    })?;
-    let part_type = part_obj.get("type").and_then(Value::as_str);
-    match part_type {
-        Some("input_text" | "output_text" | "text") => {
-            if part_obj.get("text").and_then(Value::as_str).is_none() {
-                return Err(ProviderError::InvalidRequest(format!(
-                    "input[{index}].content[{part_idx}].text must be a string"
-                )));
+    default_text_type: Option<&str>,
+) -> Result<(), ProviderError> {
+    let field = if default_text_type.is_some() {
+        "content"
+    } else {
+        "output"
+    };
+    for (part_idx, part) in parts.iter_mut().enumerate() {
+        let invalid = |reason: &str| {
+            ProviderError::InvalidRequest(format!("input[{index}].{field}[{part_idx}] {reason}"))
+        };
+        if part["type"] == "text" {
+            if let Some(kind) = default_text_type {
+                part["type"] = Value::String(kind.to_string());
             }
-            let mut normalized_part = part_obj.clone();
-            if part_type == Some("text") {
-                normalized_part.insert(
-                    "type".to_string(),
-                    Value::String(default_part_type.to_string()),
-                );
-            }
-            Ok(Value::Object(normalized_part))
         }
-        Some("input_image") => {
-            let image_url = part_obj
-                .get("image_url")
-                .and_then(Value::as_str)
-                .filter(|url| !url.trim().is_empty())
-                .ok_or_else(|| {
-                    ProviderError::InvalidRequest(format!(
-                        "input[{index}].content[{part_idx}].image_url must be a non-empty string"
-                    ))
-                })?;
-            let mut normalized_part = serde_json::Map::from_iter([
-                ("type".to_string(), Value::String("input_image".to_string())),
-                (
-                    "image_url".to_string(),
-                    Value::String(image_url.to_string()),
-                ),
-            ]);
-            if let Some(detail) = part_obj.get("detail").filter(|v| !v.is_null()) {
-                let Some(detail_str) = detail
-                    .as_str()
-                    .filter(|d| matches!(*d, "auto" | "low" | "high" | "original"))
-                else {
-                    return Err(ProviderError::InvalidRequest(
-                        "image detail must be one of: auto, low, high, original".to_string(),
-                    ));
-                };
-                normalized_part.insert("detail".to_string(), Value::String(detail_str.to_string()));
-            }
-            Ok(Value::Object(normalized_part))
+        if part["type"] == "output_text" {
+            validate_output_text(part).map_err(|reason| invalid(&reason))?;
+            continue;
         }
-        Some("input_audio") => {
-            if part_obj.get("audio_url").and_then(Value::as_str).is_none() {
-                return Err(ProviderError::InvalidRequest(format!(
-                    "input[{index}].content[{part_idx}].audio_url must be a string"
-                )));
+        match part.get("type").and_then(Value::as_str) {
+            Some("input_text") => {
+                if !part.get("text").is_some_and(Value::is_string) {
+                    return Err(invalid("requires string text"));
+                }
             }
-            Ok(Value::Object(part_obj.clone()))
+            Some("input_image") => {
+                if part
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .is_none_or(|url| url.trim_matches(ASCII_WHITESPACE).is_empty())
+                {
+                    return Err(invalid("requires a non-empty string image_url"));
+                }
+                if let Some(detail) = part.get("detail").filter(|v| !v.is_null()) {
+                    if !matches!(detail.as_str(), Some("auto" | "low" | "high" | "original")) {
+                        return Err(invalid(
+                            "image detail must be one of: auto, low, high, original",
+                        ));
+                    }
+                }
+            }
+            Some("input_audio") => {
+                if part
+                    .get("audio_url")
+                    .and_then(Value::as_str)
+                    .is_none_or(|url| url.trim_matches(ASCII_WHITESPACE).is_empty())
+                {
+                    return Err(invalid("requires a non-empty string audio_url"));
+                }
+            }
+            _ => return Err(invalid("has an unsupported type")),
         }
-        _ => Err(ProviderError::InvalidRequest(format!(
-            "input[{index}].content[{part_idx}].type is not supported"
-        ))),
     }
+    Ok(())
 }
 
-fn copy_optional_non_empty_string_fields(
-    source: &serde_json::Map<String, Value>,
-    target: &mut serde_json::Map<String, Value>,
-    fields: &[&str],
-) {
-    for field in fields {
-        if let Some(val) = source
-            .get(*field)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            target.insert((*field).to_string(), Value::String(val.to_string()));
-        }
+fn replay_reasoning(item: &Value, target_model: &str, compatible: &HashMap<&str, bool>) -> bool {
+    let Some(encrypted) = item["encrypted_content"].as_str().filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if let Some(&verified) = compatible.get(encrypted) {
+        return verified;
     }
+    item["model"]
+        .as_str()
+        .is_none_or(|model| is_reasoning_model_compatible(model, target_model))
 }
 
 fn normalize_native_responses_input(
     input: &Value,
-    target_model: Option<&str>,
     allow_empty: bool,
 ) -> Result<Vec<Value>, ProviderError> {
     if let Some(s) = input.as_str() {
@@ -6083,8 +6500,13 @@ fn normalize_native_responses_input(
             )));
         };
 
+        // Reuse the output contract without projecting hosted calls to chat events.
+        let invalid_replay = |err: ProviderError| {
+            ProviderError::InvalidRequest(format!("input[{index}] is invalid: {err}"))
+        };
         match item_type {
             "message" => {
+                validate_response_item_optional_fields(item, item_type).map_err(invalid_replay)?;
                 let role = obj
                     .get("role")
                     .and_then(Value::as_str)
@@ -6094,136 +6516,55 @@ fn normalize_native_responses_input(
                             "input[{index}].role must be one of: user, assistant, system, developer"
                         ))
                     })?;
-                let content = obj.get("content").ok_or_else(|| {
-                    ProviderError::InvalidRequest(format!(
-                        "input[{index}].content must be a string or array"
-                    ))
-                })?;
-                let default_part_type = if role == "assistant" {
+                let mut message = item.clone();
+                message["type"] = json!("message");
+                if role == "system" {
+                    message["role"] = json!("developer");
+                }
+                let kind = if role == "assistant" {
                     "output_text"
                 } else {
                     "input_text"
                 };
-                let normalized_content = if let Some(text) = content.as_str() {
-                    vec![json!({"type": default_part_type, "text": text})]
-                } else if let Some(parts) = content.as_array() {
-                    let mut out_parts = Vec::with_capacity(parts.len());
-                    for (part_idx, part) in parts.iter().enumerate() {
-                        out_parts.push(normalize_native_message_part(
-                            part,
-                            default_part_type,
-                            index,
-                            part_idx,
-                        )?);
+                match message.get_mut("content") {
+                    Some(Value::String(text)) => {
+                        message["content"] = json!([{"type": kind, "text": text}]);
                     }
-                    out_parts
-                } else {
-                    return Err(ProviderError::InvalidRequest(format!(
-                        "input[{index}].content must be a string or array"
-                    )));
-                };
-                let mut msg = serde_json::Map::from_iter([
-                    ("type".to_string(), Value::String("message".to_string())),
-                    ("role".to_string(), Value::String(role.to_string())),
-                    ("content".to_string(), Value::Array(normalized_content)),
-                ]);
-                copy_optional_non_empty_string_fields(obj, &mut msg, &["id", "status", "phase"]);
-                normalized.push(Value::Object(msg));
+                    Some(Value::Array(parts)) => normalize_native_parts(parts, index, Some(kind))?,
+                    _ => {
+                        return Err(ProviderError::InvalidRequest(format!(
+                            "input[{index}].content must be a string or array"
+                        )))
+                    }
+                }
+                normalized.push(message);
             }
-            "function_call" => {
-                let call_id = obj
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
-                let arguments = obj.get("arguments").and_then(Value::as_str);
-                let (Some(call_id), Some(name), Some(arguments)) = (call_id, name, arguments)
-                else {
-                    return Err(ProviderError::InvalidRequest(format!(
-                        "input[{index}] function_call requires string call_id, name, and arguments"
-                    )));
-                };
-                let mut call_item = serde_json::Map::from_iter([
-                    (
-                        "type".to_string(),
-                        Value::String("function_call".to_string()),
-                    ),
-                    ("call_id".to_string(), Value::String(call_id.to_string())),
-                    ("name".to_string(), Value::String(name.to_string())),
-                    (
-                        "arguments".to_string(),
-                        Value::String(arguments.to_string()),
-                    ),
-                ]);
-                copy_optional_non_empty_string_fields(obj, &mut call_item, &["id", "status"]);
-                normalized.push(Value::Object(call_item));
+            "function_call" | "web_search_call" | "image_generation_call" | "reasoning" => {
+                validate_response_output_item(item).map_err(invalid_replay)?;
+                normalized.push(item.clone());
             }
             "function_call_output" => {
-                let call_id = obj
+                validate_response_item_optional_fields(item, item_type).map_err(invalid_replay)?;
+                if obj
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        ProviderError::InvalidRequest(format!(
-                            "input[{index}] function_call_output requires string call_id"
-                        ))
-                    })?;
-                let output = obj
-                    .get("output")
-                    .filter(|v| v.is_string() || v.is_array())
-                    .ok_or_else(|| {
-                        ProviderError::InvalidRequest(format!(
-                            "input[{index}] function_call_output requires string or array output"
-                        ))
-                    })?;
-                let mut output_item = serde_json::Map::from_iter([
-                    (
-                        "type".to_string(),
-                        Value::String("function_call_output".to_string()),
-                    ),
-                    ("call_id".to_string(), Value::String(call_id.to_string())),
-                    ("output".to_string(), output.clone()),
-                ]);
-                copy_optional_non_empty_string_fields(obj, &mut output_item, &["id", "status"]);
-                normalized.push(Value::Object(output_item));
-            }
-            "reasoning" => {
-                let mut rest_item = obj.clone();
-                let item_model = if let Some(raw_model) = rest_item.remove("model") {
-                    let Some(model_str) = raw_model
-                        .as_str()
-                        .filter(|s| !s.is_empty() && s.trim() == *s)
-                    else {
-                        return Err(ProviderError::InvalidRequest(format!(
-                            "input[{index}].model must be a non-empty trimmed string"
-                        )));
-                    };
-                    Some(model_str.to_string())
-                } else {
-                    None
-                };
-                rest_item.insert("type".to_string(), Value::String("reasoning".to_string()));
-                let has_encrypted = rest_item
-                    .get("encrypted_content")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty());
-                if has_encrypted {
-                    let validated = validate_replayable_reasoning_item(&Value::Object(rest_item))
-                        .map_err(ProviderError::InvalidRequest)?;
-                    if let (Some(src_model), Some(target)) = (item_model.as_deref(), target_model) {
-                        if !is_reasoning_model_compatible(src_model, target) {
-                            continue;
-                        }
-                    }
-                    normalized.push(validated);
-                } else {
-                    validate_compacted_history_item(&rest_item, index)
-                        .map_err(|err| ProviderError::InvalidRequest(err.to_string()))?;
-                    normalized.push(Value::Object(rest_item));
+                    .is_none_or(str::is_empty)
+                {
+                    return Err(ProviderError::InvalidRequest(format!(
+                        "input[{index}] function_call_output requires string call_id"
+                    )));
                 }
+                let mut result = item.clone();
+                match result.get_mut("output") {
+                    Some(Value::String(_)) => {}
+                    Some(Value::Array(parts)) => normalize_native_parts(parts, index, None)?,
+                    _ => {
+                        return Err(ProviderError::InvalidRequest(format!(
+                            "input[{index}] function_call_output requires string or array output"
+                        )))
+                    }
+                }
+                normalized.push(result);
             }
             "compaction" | "compaction_summary" | "context_compaction" | "agent_message" => {
                 validate_compacted_history_item(obj, index)
@@ -6248,7 +6589,7 @@ fn normalize_native_function_tool(
     let name = fn_source
         .get("name")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim_matches(ASCII_WHITESPACE).is_empty())
         .ok_or_else(|| {
             ProviderError::InvalidRequest(format!(
                 "tools[{index}]{label}.name must be a non-empty string"
@@ -6486,7 +6827,7 @@ fn set_reasoning_payload_with_options(
             "reasoning.mode is not supported by the Codex OAuth HTTP transport".to_string(),
         ));
     }
-    merged.remove("mode");
+    merged.shift_remove("mode");
 
     let mut nested_effort: Option<&str> = None;
     if let Some(reasoning) = reasoning {
@@ -6666,7 +7007,7 @@ fn merge_text_verbosity(
         }
     }
     if object.get("verbosity").is_some_and(Value::is_null) {
-        object.remove("verbosity");
+        object.shift_remove("verbosity");
     }
     let Some(verbosity) = verbosity else {
         return Ok(text
@@ -6707,7 +7048,10 @@ fn tool_call_from_response_item(item: &Value) -> Result<Option<ToolCall>, Provid
     let name = item
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| ProviderError::UpstreamProtocol(format!("{typ} requires a string name")))?;
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ProviderError::UpstreamProtocol(format!("{typ} requires a non-empty string name"))
+        })?;
     let argument_field = "arguments";
     let raw_args = item
         .get(argument_field)
@@ -6719,7 +7063,10 @@ fn tool_call_from_response_item(item: &Value) -> Result<Option<ToolCall>, Provid
     let call_id = item
         .get("call_id")
         .and_then(Value::as_str)
-        .ok_or_else(|| ProviderError::UpstreamProtocol(format!("{typ} requires a string call_id")))?
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ProviderError::UpstreamProtocol(format!("{typ} requires a non-empty string call_id"))
+        })?
         .to_string();
 
     Ok(Some(ToolCall {
@@ -6806,15 +7153,13 @@ pub(crate) fn parse_usage(value: &Value) -> Result<Usage, ProviderError> {
             "usage contains unsupported public alias field {field:?}"
         )));
     }
-    let required_count = |key: &str| -> Result<i64, ProviderError> {
-        obj.get(key)
-            .and_then(Value::as_i64)
-            .filter(|value| *value >= 0)
-            .ok_or_else(|| invalid(format!("usage requires non-negative {key}")))
+    let count = |fields: &Value, key: &str| {
+        non_negative_safe_integer(&fields[key])
+            .ok_or_else(|| invalid(format!("usage {key} must be a non-negative integer")))
     };
-    let prompt = required_count("input_tokens")?;
-    let completion = required_count("output_tokens")?;
-    let total = required_count("total_tokens")?;
+    let prompt = count(value, "input_tokens")?;
+    let completion = count(value, "output_tokens")?;
+    let total = count(value, "total_tokens")?;
     if prompt.checked_add(completion) != Some(total) {
         return Err(invalid(
             "usage total_tokens must equal input_tokens plus output_tokens".to_string(),
@@ -6823,45 +7168,29 @@ pub(crate) fn parse_usage(value: &Value) -> Result<Usage, ProviderError> {
 
     let (cached_tokens, cache_write_tokens) = match obj.get("input_tokens_details") {
         None | Some(Value::Null) => (None, None),
-        Some(value) => {
-            let details = value.as_object().ok_or_else(|| {
-                invalid("usage input_tokens_details must be an object or null".to_string())
-            })?;
-            let cached_tokens = details
-                .get("cached_tokens")
-                .and_then(Value::as_i64)
-                .filter(|value| *value >= 0)
-                .ok_or_else(|| {
-                    invalid("usage cached_tokens must be a non-negative integer".to_string())
-                })?;
-            let cache_write_tokens = match details.get("cache_write_tokens") {
-                None | Some(Value::Null) => None,
-                Some(value) => {
-                    Some(value.as_i64().filter(|value| *value >= 0).ok_or_else(|| {
-                        invalid(
-                            "usage cache_write_tokens must be a non-negative integer".to_string(),
-                        )
-                    })?)
-                }
-            };
-            (Some(cached_tokens), cache_write_tokens)
+        Some(details @ Value::Object(_)) => {
+            let cached = count(details, "cached_tokens")?;
+            let written = (!details["cache_write_tokens"].is_null())
+                .then(|| count(details, "cache_write_tokens"))
+                .transpose()?;
+            (Some(cached), written)
+        }
+        _ => {
+            return Err(invalid(
+                "usage input_tokens_details must be an object or null".to_string(),
+            ))
         }
     };
 
     let reasoning_tokens = match obj.get("output_tokens_details") {
         None | Some(Value::Null) => None,
-        Some(value) => {
-            let details = value.as_object().ok_or_else(|| {
-                invalid("usage output_tokens_details must be an object or null".to_string())
-            })?;
-            match details.get("reasoning_tokens") {
-                None | Some(Value::Null) => None,
-                Some(value) => {
-                    Some(value.as_i64().filter(|value| *value >= 0).ok_or_else(|| {
-                        invalid("usage reasoning_tokens must be a non-negative integer".to_string())
-                    })?)
-                }
-            }
+        Some(details @ Value::Object(_)) => (!details["reasoning_tokens"].is_null())
+            .then(|| count(details, "reasoning_tokens"))
+            .transpose()?,
+        _ => {
+            return Err(invalid(
+                "usage output_tokens_details must be an object or null".to_string(),
+            ))
         }
     };
 
@@ -6944,7 +7273,7 @@ mod tests {
         };
         let body = serde_json::to_vec(&json!({"models": rows})).unwrap();
         cache
-            .snapshot(key, || Ok((body, Some("test-etag".to_string()))))
+            .snapshot(key, move || Ok((body, Some("test-etag".to_string()))))
             .unwrap()
     }
 
@@ -7020,7 +7349,7 @@ mod tests {
             tool_choice: Option<&Value>,
             service_tier: Option<&str>,
             text: Option<&Value>,
-            client_metadata: Option<&HashMap<String, String>>,
+            client_metadata: Option<&ClientMetadata>,
             codex_metadata: Option<bool>,
             responses_lite: Option<&Value>,
             parallel_tool_calls: Option<bool>,
@@ -7041,7 +7370,7 @@ mod tests {
             tool_choice: Option<&Value>,
             service_tier: Option<&str>,
             text: Option<&Value>,
-            client_metadata: Option<&HashMap<String, String>>,
+            client_metadata: Option<&ClientMetadata>,
             codex_metadata: Option<bool>,
             responses_lite: Option<&Value>,
             parallel_tool_calls: Option<bool>,
@@ -7230,7 +7559,7 @@ mod tests {
             .collect_response_output_items(FinalizedResponsesRequest {
                 payload: json!({}),
                 use_responses_lite: false,
-                conversation_input: Vec::new(),
+                replay_input: ReplayInput::default(),
                 account_id: TEST_ACCOUNT_ID.to_string(),
                 client_version: pinned_codex_compatibility_version().to_string(),
                 comp_hash: None,
@@ -7246,7 +7575,21 @@ mod tests {
         std::fs::remove_file(auth_path).unwrap();
     }
 
-    fn response_events_error(events: Vec<Value>, nonstream: bool) -> ProviderError {
+    fn with_response_events<T>(
+        events: Vec<Value>,
+        run: impl FnOnce(&ChatGPTOAuthProvider, PreparedChatStream) -> T,
+    ) -> T {
+        let body = events
+            .into_iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
+        with_response_sse(body, run)
+    }
+
+    fn with_response_sse<T>(
+        body: String,
+        run: impl FnOnce(&ChatGPTOAuthProvider, PreparedChatStream) -> T,
+    ) -> T {
         use std::io::{Read, Write};
 
         let auth_path = std::env::temp_dir().join(format!(
@@ -7274,10 +7617,6 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0_u8; 8192];
             let _ = stream.read(&mut request).unwrap();
-            let body = events
-                .into_iter()
-                .map(|event| format!("data: {}\n\n", serde_json::to_string(&event).unwrap()))
-                .collect::<String>();
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -7299,23 +7638,30 @@ mod tests {
             request: FinalizedResponsesRequest {
                 payload: json!({}),
                 use_responses_lite: false,
-                conversation_input: Vec::new(),
+                replay_input: ReplayInput::default(),
                 account_id: TEST_ACCOUNT_ID.to_string(),
                 client_version: pinned_codex_compatibility_version().to_string(),
                 comp_hash: None,
             },
             extra_headers: HashMap::new(),
             cancellation: None,
+            delivery: None,
         };
-        let result = if nonstream {
-            provider.chat_prepared(prepared).map(|_| ())
-        } else {
-            provider.stream_prepared_chat(prepared, |_| Ok(()))
-        };
-
+        let result = run(&provider, prepared);
         server.join().unwrap();
         std::fs::remove_file(auth_path).unwrap();
-        result.unwrap_err()
+        result
+    }
+
+    fn response_events_error(events: Vec<Value>, nonstream: bool) -> ProviderError {
+        with_response_events(events, |provider, prepared| {
+            if nonstream {
+                provider.chat_prepared(prepared).map(|_| ())
+            } else {
+                provider.stream_prepared_chat(prepared, |_| Ok(()))
+            }
+        })
+        .unwrap_err()
     }
 
     fn duplicate_tool_call_response_error(nonstream: bool) -> ProviderError {
@@ -7471,43 +7817,51 @@ mod tests {
             .commit_for_model(
                 TEST_ACCOUNT_ID,
                 "resp-hashed",
-                &[json!({"type": "message", "role": "user", "content": []})],
-                &[],
+                &ReplayInput {
+                    items: vec![json!({"type": "message", "role": "user", "content": []})],
+                    ..Default::default()
+                },
+                vec![],
                 Some("family-a"),
+                "test-model",
+                None,
             )
             .unwrap();
 
         assert!(store
-            .resolve_for_model(TEST_ACCOUNT_ID, "resp-hashed", Some("family-a"))
+            .replay_input(
+                TEST_ACCOUNT_ID,
+                Some("resp-hashed"),
+                Some("family-a"),
+                vec![]
+            )
             .is_ok());
-        assert!(store
-            .resolve_for_model(TEST_ACCOUNT_ID, "resp-hashed", None)
-            .is_ok());
+        assert!(store.resolve(TEST_ACCOUNT_ID, "resp-hashed").is_ok());
         assert!(matches!(
-            store.resolve_for_model(TEST_ACCOUNT_ID, "resp-hashed", Some("family-b")),
+            store.replay_input(TEST_ACCOUNT_ID, Some("resp-hashed"), Some("family-b"), vec![]),
             Err(ProviderError::InvalidRequest(message)) if message.contains("requires compaction")
         ));
     }
 
+    fn write_auth(path: &std::path::Path, account_id: &str) {
+        std::fs::write(
+            path,
+            serde_json::to_vec(&json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": "header.e30.signature",
+                    "refresh_token": "refresh-token",
+                    "id_token": "header.e30.signature",
+                    "account_id": account_id
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn prepared_request_rejects_an_authenticated_account_switch_before_transport() {
-        fn write_auth(path: &std::path::Path, account_id: &str) {
-            std::fs::write(
-                path,
-                serde_json::to_vec(&json!({
-                    "auth_mode": "chatgpt",
-                    "tokens": {
-                        "access_token": "header.e30.signature",
-                        "refresh_token": "refresh-token",
-                        "id_token": "header.e30.signature",
-                        "account_id": account_id
-                    }
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        }
-
         let auth_path = std::env::temp_dir().join(format!(
             "codex-provider-account-switch-{}.json",
             uuid::Uuid::new_v4()
@@ -7561,6 +7915,689 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, ProviderError::Auth(_)));
         std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[test]
+    fn reasoning_provenance_is_account_scoped_and_bounded_to_committed_output() {
+        let store = ResponseChainStore::new(1);
+        let input = json!({"type":"reasoning", "encrypted_content":"input"});
+        let output = json!({"type":"reasoning", "encrypted_content":"output"});
+        let second = json!({"type":"reasoning", "encrypted_content":"second"});
+        store
+            .commit(TEST_ACCOUNT_ID, "a", &[input], &[output, second])
+            .unwrap();
+        assert_eq!(
+            store.reasoning_model(TEST_ACCOUNT_ID, "input").unwrap(),
+            None
+        );
+        assert_eq!(
+            store.reasoning_model("other-account", "output").unwrap(),
+            None
+        );
+        for encrypted in ["output", "second"] {
+            assert_eq!(
+                store
+                    .reasoning_model(TEST_ACCOUNT_ID, encrypted)
+                    .unwrap()
+                    .as_deref(),
+                Some("test-model")
+            );
+        }
+        store.commit(TEST_ACCOUNT_ID, "b", &[], &[]).unwrap();
+        for encrypted in ["output", "second"] {
+            assert_eq!(
+                store.reasoning_model(TEST_ACCOUNT_ID, encrypted).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn stripping_reasoning_model_preserves_wire_key_order() {
+        let item = json!({
+            "type": "reasoning", "model": "gpt-5.4", "id": "r",
+            "encrypted_content": "opaque", "summary": []
+        });
+        let wire = ReplayInput::new(vec![item], |_| None).wire_input("gpt-5.4");
+        assert_eq!(
+            wire[0].as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["type", "id", "encrypted_content", "summary"]
+        );
+    }
+
+    #[test]
+    fn unverified_reasoning_hint_stays_local_across_response_ids() {
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/native-responses-media.json"
+        ))
+        .unwrap();
+        let cross = &golden["cross_model"];
+        let source = cross["source"].as_str().unwrap();
+        let target = cross["target"].as_str().unwrap();
+        let case = &golden["unverified_hint"];
+        let input = json!([case["user"], cross["output"][0]]);
+        let wire = json!([case["user"], case["wire_reasoning"]]);
+        let encrypted = case["wire_reasoning"]["encrypted_content"]
+            .as_str()
+            .unwrap();
+        let store = ResponseChainStore::new(RESPONSE_CHAIN_CAPACITY);
+        let full = |items: &Value| {
+            store
+                .replay_input(
+                    "a",
+                    None,
+                    None,
+                    normalize_native_responses_input(items, false).unwrap(),
+                )
+                .unwrap()
+        };
+        let replay = |id| store.replay_input("a", Some(id), None, vec![]).unwrap();
+        let mut turn = full(&input);
+        for id in ["r1", "r2", "r3"] {
+            let request = finalize_responses_request(
+                json!({"input":turn.items, "tools":[]}),
+                source,
+                None,
+                None,
+                None,
+                ResponsesEndpointKind::Standard,
+            )
+            .unwrap();
+            assert_eq!(request.payload["input"], wire);
+            store
+                .commit_for_model("a", id, &request.replay_input, vec![], None, source, None)
+                .unwrap();
+            assert_eq!(store.reasoning_model("a", encrypted).unwrap(), None);
+            let switched = full(&input).wire_input(target);
+            assert_eq!(switched, vec![case["user"].clone()]);
+            assert_eq!(replay(id).wire_input(target), switched);
+            assert_eq!(full(&wire).wire_input(target), *wire.as_array().unwrap());
+            turn = replay(id);
+        }
+        store
+            .commit_for_model(
+                "a",
+                "verified",
+                &ReplayInput::default(),
+                vec![case["wire_reasoning"].clone()],
+                None,
+                target,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            replay("r3").wire_input(target),
+            full(&input).wire_input(target)
+        );
+        assert_eq!(replay("r3").wire_input(target).len(), 2);
+        assert_eq!(replay("r3").wire_input(source), vec![case["user"].clone()]);
+    }
+
+    #[test]
+    fn model_switch_preserves_filtered_history_for_later_replay() {
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/native-responses-media.json"
+        ))
+        .unwrap();
+        let case = &golden["multi_hop"];
+        let source = golden["cross_model"]["source"].as_str().unwrap();
+        let target = golden["cross_model"]["target"].as_str().unwrap();
+        let input = case["input"].as_array().unwrap();
+        let next = case["next"].as_array().unwrap();
+        let output = case["output"].as_array().unwrap();
+        let restored = case["restored"].as_array().unwrap();
+        for (hinted, late_verification) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let store = ResponseChainStore::new(RESPONSE_CHAIN_CAPACITY);
+            let (first, reply) = input.split_at(if hinted { input.len() } else { 1 });
+            let replay = |id, items: &[Value]| {
+                store
+                    .replay_input(
+                        "a",
+                        id,
+                        None,
+                        normalize_native_responses_input(&json!(items), id.is_some()).unwrap(),
+                    )
+                    .unwrap()
+            };
+            store
+                .commit_for_model(
+                    "a",
+                    "r1",
+                    &replay(None, first),
+                    reply.to_vec(),
+                    None,
+                    source,
+                    None,
+                )
+                .unwrap();
+            let second = replay(Some("r1"), next);
+            assert_eq!(json!(second.wire_input(target)), case["filtered"]);
+            store
+                .commit_for_model("a", "r2", &second, output.clone(), None, target, None)
+                .unwrap();
+            let model = if late_verification {
+                store
+                    .commit_for_model(
+                        "a",
+                        "verify",
+                        &ReplayInput::default(),
+                        restored[1..3].to_vec(),
+                        None,
+                        target,
+                        None,
+                    )
+                    .unwrap();
+                target
+            } else {
+                source
+            };
+            let full = [input.as_slice(), next, output].concat();
+            assert_eq!(replay(None, &full).wire_input(model), *restored);
+            assert_eq!(replay(Some("r2"), &[]).wire_input(model), *restored);
+        }
+    }
+
+    #[test]
+    fn live_reasoning_source_overrides_client_model_and_applies_to_earlier_input() {
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/native-responses-media.json"
+        ))
+        .unwrap();
+        let case = &golden["late_verification"];
+        let source = golden["cross_model"]["source"].as_str().unwrap();
+        let target = golden["cross_model"]["target"].as_str().unwrap();
+        let store = ResponseChainStore::new(RESPONSE_CHAIN_CAPACITY);
+        let replay = |items: &Value| {
+            store
+                .replay_input(
+                    "a",
+                    None,
+                    None,
+                    normalize_native_responses_input(items, false).unwrap(),
+                )
+                .unwrap()
+        };
+        let input = replay(&case["input"]);
+        assert_eq!(input.items, *case["input"].as_array().unwrap());
+        let output = case["output"].as_array().unwrap();
+        store
+            .commit_for_model("a", "first", &input, vec![], None, source, None)
+            .unwrap();
+        store
+            .commit_for_model("a", "both", &input, output.clone(), None, source, None)
+            .unwrap();
+        let expected = case["expected"].as_array().unwrap();
+        for id in ["first", "both"] {
+            assert_eq!(
+                store
+                    .replay_input("a", Some(id), None, vec![])
+                    .unwrap()
+                    .wire_input(target),
+                *expected
+            );
+        }
+        let mut both = input.items;
+        both.extend_from_slice(output);
+        let mut conflicting = expected.clone();
+        conflicting.push(case["conflicting"].clone());
+        for items in [&case["input"], &json!(both), &json!(conflicting)] {
+            assert_eq!(replay(items).wire_input(target), *expected);
+        }
+    }
+
+    #[test]
+    fn latest_verification_survives_lru_reads_and_inherited_commits() {
+        let store = ResponseChainStore::new(RESPONSE_CHAIN_CAPACITY);
+        let (source, target) = ("gpt-5.5", "gpt-5.4");
+        let user = normalize_native_responses_input(&json!("first"), false).unwrap();
+        let output = vec![json!({"type":"reasoning", "encrypted_content":"shared", "summary":[]})];
+        let input = store.replay_input("a", None, None, user.clone()).unwrap();
+        let prepare = |id| store.replay_input("a", Some(id), None, vec![]).unwrap();
+        store
+            .commit_for_model("a", "A", &input, output.clone(), None, source, None)
+            .unwrap();
+        let pending = prepare("A");
+        store
+            .commit_for_model("a", "B", &input, output.clone(), None, target, None)
+            .unwrap();
+        assert_eq!(
+            prepare("B").verified_sources["shared"].model.as_ref(),
+            target
+        );
+        let first = prepare("A").wire_input(target);
+        let second = prepare("A").wire_input(target);
+        assert_eq!(first, [user.as_slice(), output.as_slice()].concat());
+        assert_eq!(
+            serde_json::to_vec(&first).unwrap(),
+            serde_json::to_vec(&second).unwrap()
+        );
+        assert_eq!(prepare("A").wire_input(source), user);
+
+        // The child started before B completed and contributes no new verification.
+        store
+            .commit_for_model("a", "child", &pending, vec![], None, source, None)
+            .unwrap();
+        assert_eq!(
+            prepare("child").verified_sources["shared"].model.as_ref(),
+            target
+        );
+        for i in 0..RESPONSE_CHAIN_CAPACITY - 1 {
+            store.commit("a", &i.to_string(), &[], &[]).unwrap();
+        }
+        assert_eq!(
+            prepare("child").verified_sources["shared"].model.as_ref(),
+            target
+        );
+        assert_eq!(prepare("child").wire_input(target), first);
+        assert_eq!(prepare("child").wire_input(source), user);
+    }
+
+    #[test]
+    fn wire_snapshot_survives_verification_between_resolve_and_projection() {
+        let store = ResponseChainStore::new(1);
+        let output = vec![json!({"type":"reasoning", "encrypted_content":"shared", "summary":[]})];
+        let empty = ReplayInput::default();
+        store
+            .commit_for_model("a", "A", &empty, output.clone(), None, "gpt-5.5", None)
+            .unwrap();
+        let pending = store
+            .replay_input("a", Some("A"), None, output.clone())
+            .unwrap();
+        store
+            .commit_for_model("a", "B", &empty, output.clone(), None, "gpt-5.4", None)
+            .unwrap();
+        assert_eq!(
+            pending.wire_input("gpt-5.5"),
+            [output.clone(), output].concat()
+        );
+        assert!(pending.wire_input("gpt-5.4").is_empty());
+    }
+
+    #[test]
+    fn unverified_input_cannot_revive_a_pinned_source() {
+        let store = ResponseChainStore::new(1);
+        let output = vec![json!({"type":"reasoning", "encrypted_content":"shared", "summary":[]})];
+        store.commit("a", "A", &[], &output).unwrap();
+        let pending = store.replay_input("a", Some("A"), None, vec![]).unwrap();
+        store.commit("a", "other", &[], &[]).unwrap();
+        let unrelated = store.replay_input("a", None, None, output.clone()).unwrap();
+        assert!(unrelated.verified_sources.is_empty());
+        store
+            .commit_for_model("a", "B", &unrelated, vec![], None, "other-model", None)
+            .unwrap();
+        drop(pending);
+        assert!(store.reasoning_model("a", "shared").unwrap().is_none());
+        // A verification arriving after resolve but still live at commit does count.
+        let delayed = store.replay_input("a", Some("B"), None, vec![]).unwrap();
+        assert_eq!(delayed.items, output);
+        store.commit("a", "C", &[], &output).unwrap();
+        store
+            .commit_for_model("a", "child", &delayed, vec![], None, "other-model", None)
+            .unwrap();
+        assert_eq!(
+            store.reasoning_model("a", "shared").unwrap().as_deref(),
+            Some("test-model")
+        );
+    }
+
+    #[test]
+    fn preparation_failure_and_unstarted_stream_drop_release_pins() {
+        let auth_path =
+            std::env::temp_dir().join(format!("provider-pins-{}.json", uuid::Uuid::new_v4()));
+        write_auth(&auth_path, TEST_ACCOUNT_ID);
+        let provider = ChatGPTOAuthProvider::new(
+            "test-model".into(),
+            "http://127.0.0.1:1".into(),
+            Some(auth_path.to_string_lossy().into_owned()),
+            None,
+        )
+        .unwrap();
+        let store = &provider.response_chains;
+        let output = [json!({"type":"reasoning", "encrypted_content":"shared", "summary":[]})];
+        store.commit(TEST_ACCOUNT_ID, "A", &[], &output).unwrap();
+        let prepare = |tools| {
+            provider.prepare_native_responses_stream(
+                &json!([]),
+                None,
+                tools,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("A"),
+                resolved_model_for_test("test-model", false, true),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &GenerationControls::default(),
+            )
+        };
+        let pins = || {
+            store
+                .lock()
+                .unwrap()
+                .reasoning
+                .values()
+                .next()
+                .unwrap()
+                .in_flight
+        };
+        let invalid = [json!({})];
+        assert!(matches!(
+            prepare(Some(&invalid)),
+            Err(ProviderError::InvalidRequest(_))
+        ));
+        assert_eq!(pins(), 0);
+        let prepared = prepare(None).unwrap();
+        std::fs::remove_file(auth_path).unwrap();
+        assert_eq!(pins(), 1);
+        drop(prepared);
+        assert_eq!(pins(), 0);
+    }
+
+    #[test]
+    fn cancelled_request_releases_one_pin_per_distinct_source() {
+        let store = ResponseChainStore::new(1);
+        let output = vec![json!({"type":"reasoning", "encrypted_content":"shared", "summary":[]})];
+        let input = ReplayInput::default();
+        store
+            .commit_for_model("a", "A", &input, output.clone(), None, "gpt-5.5", None)
+            .unwrap();
+        let pending = store.replay_input("a", Some("A"), None, output).unwrap();
+        assert_eq!(pending.verified_sources["shared"].model.as_ref(), "gpt-5.5");
+        store.commit("a", "other", &[], &[]).unwrap();
+        assert!(store.reasoning_model("a", "shared").unwrap().is_none());
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .reasoning
+                .values()
+                .next()
+                .unwrap()
+                .in_flight,
+            1
+        );
+        drop(pending);
+        assert!(store.lock().unwrap().reasoning.is_empty());
+    }
+
+    #[test]
+    fn delayed_child_after_two_separate_evictions() {
+        let store = ResponseChainStore::new(1);
+        let output = vec![json!({"type":"reasoning", "encrypted_content":"shared", "summary":[]})];
+        let empty = ReplayInput::default();
+        let evict = || {
+            store.commit("a", "other", &[], &[]).unwrap();
+            assert!(store.reasoning_model("a", "shared").unwrap().is_none());
+        };
+        store
+            .commit_for_model("a", "A", &empty, output.clone(), None, "gpt-5.5", None)
+            .unwrap();
+        let pending = store.replay_input("a", Some("A"), None, vec![]).unwrap();
+        evict();
+        store
+            .commit_for_model("a", "B", &empty, output, None, "gpt-5.4", None)
+            .unwrap();
+        evict();
+        store
+            .commit_for_model("a", "child", &pending, vec![], None, "gpt-5.5", None)
+            .unwrap();
+        assert_eq!(
+            store.reasoning_model("a", "shared").unwrap().as_deref(),
+            Some("gpt-5.4")
+        );
+        evict();
+        assert!(store.lock().unwrap().reasoning.is_empty());
+    }
+
+    #[test]
+    fn delayed_child_keeps_latest_verification_after_both_parents_are_evicted() {
+        let store = ResponseChainStore::new(RESPONSE_CHAIN_CAPACITY);
+        let output = vec![json!({"type":"reasoning", "encrypted_content":"shared", "summary":[]})];
+        let empty = ReplayInput::default();
+        let prepare = |id| store.replay_input("a", Some(id), None, vec![]).unwrap();
+        store
+            .commit_for_model("a", "A", &empty, output.clone(), None, "gpt-5.5", None)
+            .unwrap();
+        let pending = prepare("A");
+        assert_eq!(pending.verified_sources["shared"].model.as_ref(), "gpt-5.5");
+        store
+            .commit_for_model("a", "B", &empty, output.clone(), None, "gpt-5.4", None)
+            .unwrap();
+        for i in 0..RESPONSE_CHAIN_CAPACITY {
+            store.commit("a", &i.to_string(), &[], &[]).unwrap();
+        }
+        for id in ["A", "B"] {
+            assert!(store.resolve("a", id).is_err());
+        }
+        store
+            .commit_for_model("a", "child", &pending, vec![], None, "gpt-5.5", None)
+            .unwrap();
+        let child = prepare("child");
+        assert_eq!(child.verified_sources["shared"].model.as_ref(), "gpt-5.4");
+        assert_eq!(child.wire_input("gpt-5.4"), output);
+        assert!(child.wire_input("gpt-5.5").is_empty());
+    }
+
+    #[test]
+    fn only_chains_with_provenance_keep_later_verification_after_eviction() {
+        let output = vec![json!({"type":"reasoning", "encrypted_content":"shared", "summary":[]})];
+        let input = ReplayInput::default();
+        for input_only in [true, false] {
+            let store = ResponseChainStore::new(RESPONSE_CHAIN_CAPACITY);
+            if input_only {
+                store.commit("a", "A", &output, &[]).unwrap();
+            } else {
+                store
+                    .commit_for_model("a", "A", &input, output.clone(), None, "gpt-5.5", None)
+                    .unwrap();
+            }
+            store
+                .commit_for_model("a", "B", &input, output.clone(), None, "gpt-5.4", None)
+                .unwrap();
+            store.resolve("a", "A").unwrap();
+            for i in 0..RESPONSE_CHAIN_CAPACITY - 1 {
+                store.commit("a", &i.to_string(), &[], &[]).unwrap();
+            }
+            assert!(store.resolve("a", "B").is_err());
+            let replay = store.replay_input("a", Some("A"), None, vec![]).unwrap();
+            assert_eq!(replay.wire_input("gpt-5.4"), output);
+            if input_only {
+                assert!(replay.verified_sources.is_empty());
+                assert_eq!(replay.wire_input("gpt-5.5"), output);
+            } else {
+                assert_eq!(replay.verified_sources["shared"].model.as_ref(), "gpt-5.4");
+                assert!(replay.wire_input("gpt-5.5").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_reasoning_keeps_its_verified_source_during_preparation() {
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/native-responses-media.json"
+        ))
+        .unwrap();
+        let case = &golden["chain_eviction"];
+        let source = golden["cross_model"]["source"].as_str().unwrap();
+        let target = golden["cross_model"]["target"].as_str().unwrap();
+        let store = ResponseChainStore::new(1);
+        store
+            .commit_for_model(
+                "a",
+                "parent",
+                &ReplayInput::default(),
+                case["output"].as_array().unwrap().clone(),
+                None,
+                source,
+                None,
+            )
+            .unwrap();
+        let replay = ReplayInput::new(
+            normalize_native_responses_input(&case["repeated_input"], false).unwrap(),
+            |encrypted| {
+                let source = store
+                    .lock()
+                    .unwrap()
+                    .reasoning_source("a", encrypted)
+                    .cloned();
+                store.commit("a", "race", &[], &[]).unwrap();
+                source
+            },
+        );
+        assert!(store.resolve("a", "parent").is_err());
+        assert!(replay.wire_input(target).is_empty());
+        assert_eq!(
+            replay.verified_sources[case["output"][0]["encrypted_content"].as_str().unwrap()]
+                .model
+                .as_ref(),
+            source
+        );
+    }
+
+    #[test]
+    fn child_chain_inherits_only_live_verified_reasoning() {
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/native-responses-media.json"
+        ))
+        .unwrap();
+        let case = &golden["chain_eviction"];
+        let source = golden["cross_model"]["source"].as_str().unwrap();
+        let target = golden["cross_model"]["target"].as_str().unwrap();
+        let input = case["input"].as_array().unwrap();
+        let output = case["output"].as_array().unwrap();
+        let history = [input.as_slice(), output.as_slice()].concat();
+        let other_responses = case["other_responses"].as_u64().unwrap();
+        for by_id in [true, false] {
+            let store = ResponseChainStore::new(RESPONSE_CHAIN_CAPACITY);
+            let replay = || {
+                store
+                    .replay_input("a", None, None, history.clone())
+                    .unwrap()
+            };
+            store
+                .commit_for_model(
+                    "a",
+                    "parent",
+                    &ReplayInput {
+                        items: input.clone(),
+                        ..Default::default()
+                    },
+                    output.clone(),
+                    None,
+                    source,
+                    None,
+                )
+                .unwrap();
+            let fill = || {
+                for i in 0..other_responses {
+                    store.commit("a", &i.to_string(), &[], &[]).unwrap();
+                }
+            };
+            let child = if by_id {
+                store
+                    .replay_input("a", Some("parent"), None, vec![])
+                    .unwrap()
+            } else {
+                fill();
+                let child = replay();
+                let intervening =
+                    normalize_native_responses_input(&case["intervening_input"], false).unwrap();
+                store.commit("a", "race", &intervening, &[]).unwrap();
+                assert!(store.resolve("a", "parent").is_err());
+                child
+            };
+            assert_eq!(child.items, history);
+            store
+                .commit_for_model("a", "child", &child, vec![], None, source, None)
+                .unwrap();
+            if by_id {
+                fill();
+            }
+            assert!(store.resolve("a", "parent").is_err());
+            assert_eq!(
+                store
+                    .replay_input("a", Some("child"), None, vec![])
+                    .unwrap()
+                    .wire_input(target),
+                *input
+            );
+            assert_eq!(replay().wire_input(target), *input);
+            store.commit("b", "foreign", &history, &[]).unwrap();
+            assert_eq!(
+                store
+                    .replay_input("b", Some("foreign"), None, vec![])
+                    .unwrap()
+                    .wire_input(target),
+                history
+            );
+            for i in 0..other_responses {
+                store.commit("a", &format!("new-{i}"), &[], &[]).unwrap();
+            }
+            assert!(store.resolve("a", "child").is_err());
+            assert_eq!(replay().wire_input(target), history);
+        }
+    }
+
+    #[test]
+    fn responses_image_history_byte_limit_keeps_latest_and_evicts_lru() {
+        let store = ResponseChainStore::new(256);
+        let input = ReplayInput {
+            items: vec![json!({"role": "user", "content": [{
+                "type": "input_image", "image_url": format!("data:image/png;base64,{}", "A".repeat(22 * 1024 * 1024))
+            }]})],
+            ..Default::default()
+        };
+        for id in ["a", "b", "c"] {
+            if id == "c" {
+                store.resolve("account", "a").unwrap();
+            }
+            let output = vec![json!({"type":"reasoning", "encrypted_content":id, "summary":[]})];
+            store
+                .commit_for_model("account", id, &input, output, None, "model", None)
+                .unwrap();
+        }
+        assert!(store.resolve("account", "b").is_err());
+        assert!(store.reasoning_model("account", "b").unwrap().is_none());
+        assert_eq!(store.lock().unwrap().chains.len(), 2);
+        assert!(
+            (44 * 1024 * 1024..=64 * 1024 * 1024).contains(&store.lock().unwrap().history_bytes)
+        );
+        let latest = store
+            .replay_input("account", Some("c"), None, vec![])
+            .unwrap();
+        assert_eq!(latest.items[0], input.items[0]);
+    }
+
+    #[test]
+    fn messages_keep_only_provenance_until_lru_eviction() {
+        let store = ResponseChainStore::new(2);
+        let input = ReplayInput {
+            items: vec![json!({"type":"input_image", "image_url":"A".repeat(1024 * 1024)})],
+            provenance_only: true,
+            ..Default::default()
+        };
+        let output = vec![json!({"type":"reasoning", "encrypted_content":"cipher", "summary":[]})];
+        store
+            .commit_for_model("a", "m", &input, output, None, "model", None)
+            .unwrap();
+        assert_eq!(store.lock().unwrap().history_bytes, 0);
+        assert!(store.resolve("a", "m").is_err());
+        assert_eq!(
+            store.reasoning_model("a", "cipher").unwrap().as_deref(),
+            Some("model")
+        );
+        store.commit("a", "b", &[], &[]).unwrap();
+        store.commit("a", "c", &[], &[]).unwrap();
+        assert!(store.reasoning_model("a", "cipher").unwrap().is_none());
     }
 
     #[test]
@@ -7646,7 +8683,18 @@ mod tests {
         })];
         provider
             .response_chains
-            .commit(TEST_ACCOUNT_ID, "resp-root", &root_input, &root_output)
+            .commit_for_model(
+                TEST_ACCOUNT_ID,
+                "resp-root",
+                &ReplayInput {
+                    items: root_input,
+                    ..Default::default()
+                },
+                root_output,
+                None,
+                "gpt-5.6-sol",
+                None,
+            )
             .unwrap();
         let messages = vec![
             Message::new(
@@ -7680,7 +8728,8 @@ mod tests {
             )
             .unwrap();
         let semantic_types: Vec<_> = request
-            .conversation_input
+            .replay_input
+            .items
             .iter()
             .map(|item| item["type"].as_str().unwrap())
             .collect();
@@ -7888,17 +8937,14 @@ mod tests {
     #[test]
     fn reserved_client_metadata_identity_must_not_be_blank() {
         for key in [SESSION_ID_KEY, THREAD_ID_KEY] {
-            let metadata = HashMap::from([
-                (key.to_string(), "   ".to_string()),
-                ("opaque".to_string(), String::new()),
-            ]);
+            let metadata = json!({(key): "   ", "opaque": ""});
             assert!(matches!(
-                validate_client_metadata_reserved_keys(Some(&metadata)),
+                validate_client_metadata_reserved_keys(metadata.as_object()),
                 Err(ProviderError::InvalidRequest(message)) if message.contains(key)
             ));
         }
-        let opaque = HashMap::from([("opaque".to_string(), String::new())]);
-        assert!(validate_client_metadata_reserved_keys(Some(&opaque)).is_ok());
+        let opaque = json!({"opaque": ""});
+        assert!(validate_client_metadata_reserved_keys(opaque.as_object()).is_ok());
     }
 
     #[test]
@@ -7973,8 +9019,8 @@ mod tests {
         assert_eq!(
             payload["include"],
             json!([
-                "web_search_call.action.sources",
-                "reasoning.encrypted_content"
+                "reasoning.encrypted_content",
+                "web_search_call.action.sources"
             ])
         );
     }
@@ -8929,6 +9975,7 @@ mod tests {
             let resolved = resolved_model_from_row_for_test(row);
             let request = super::finalize_responses_request_with_reasoning_controls(
                 json!({"input": [], "tools": []}),
+                HashMap::new(),
                 &resolved,
                 None,
                 None,
@@ -9279,8 +10326,8 @@ mod tests {
         assert_eq!(resolved.model.slug, "gpt-5.6");
     }
 
-    #[test]
-    fn opaque_live_slug_is_preserved_but_unusable_implicit_default_fails() {
+    #[tokio::test]
+    async fn opaque_live_slug_is_preserved_but_unusable_implicit_default_fails() {
         let snapshot = snapshot_from_rows_for_test(vec![live_model_row_for_test(" ", false, true)]);
 
         assert!(matches!(
@@ -9295,7 +10342,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            provider.resolve_model(Some(" ")),
+            provider.resolve_model(Some(" ")).await,
             Err(ProviderError::InvalidRequest(_))
         ));
     }
@@ -9560,6 +10607,417 @@ mod tests {
     }
 
     #[test]
+    fn retry_after_imf_fixdate() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/retry-after.json")).unwrap();
+        for value in cases["invalid"].as_array().unwrap() {
+            assert!(
+                auth::RetryAfter::parse(value.as_str().unwrap()).is_none(),
+                "{value}"
+            );
+        }
+        for value in cases["valid"].as_array().unwrap() {
+            let padded = format!("\t{} ", value.as_str().unwrap());
+            assert_eq!(json!(auth::RetryAfter::parse(&padded)), *value);
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_buffered_sse_before_commit() {
+        let events = vec![
+            json!({"type":"response.created","response":{"id":"aborted"}}),
+            json!({"type":"response.completed","response":{"id":"aborted","output":[
+                {"type":"reasoning","encrypted_content":"cancelled","summary":[]}
+            ]}}),
+        ];
+        with_response_events(events, |provider, prepared| {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut seen = Vec::new();
+            let result = provider.stream_prepared_native_responses(
+                prepared.cancel_when(cancelled.clone()),
+                |event| {
+                    seen.push(event["type"].clone());
+                    cancelled.store(true, Ordering::Release);
+                    Ok(())
+                },
+            );
+            assert_eq!(seen, ["response.created"]);
+            assert!(matches!(result, Err(ProviderError::Request(_))));
+            let store = &provider.response_chains;
+            assert!(store.resolve(TEST_ACCOUNT_ID, "aborted").is_err());
+            assert_eq!(
+                store.reasoning_model(TEST_ACCOUNT_ID, "cancelled").unwrap(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn cancellation_while_waiting_for_chain_lock_prevents_commit() {
+        let events = vec![
+            json!({"type":"response.created","response":{"id":"waiting"}}),
+            json!({"type":"response.completed","response":{"id":"waiting","output":[
+                {"type":"reasoning","encrypted_content":"waiting","summary":[]}
+            ]}}),
+        ];
+        let (result, stored, source) = with_response_events(events, |provider, prepared| {
+            let store = &provider.response_chains;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let result = std::thread::scope(|scope| {
+                let prepared = prepared.cancel_when(cancelled.clone());
+                let lock = store.lock().unwrap();
+                let (started, ready) = std::sync::mpsc::channel();
+                let worker = scope.spawn(move || {
+                    provider.stream_prepared_native_responses(prepared, |event| {
+                        if event["type"] == "response.created" {
+                            started.send(()).unwrap();
+                        }
+                        Ok(())
+                    })
+                });
+                ready.recv().unwrap();
+                // The completion is already buffered, but the store is held by this thread.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                cancelled.store(true, Ordering::Release);
+                drop(lock);
+                worker.join().unwrap()
+            });
+            (
+                result,
+                store.resolve(TEST_ACCOUNT_ID, "waiting").is_ok(),
+                store.reasoning_model(TEST_ACCOUNT_ID, "waiting").unwrap(),
+            )
+        });
+        assert!(!stored && source.is_none());
+        assert!(matches!(result, Err(ProviderError::Request(_))));
+    }
+
+    #[test]
+    fn cancellation_during_chain_commit_keeps_completion_and_store_consistent() {
+        let events = vec![
+            json!({"type":"response.completed","response":{"id":"race","output":[
+                {"type":"reasoning","encrypted_content":"race","summary":[]}
+            ]}}),
+        ];
+        with_response_events(events, |provider, mut prepared| {
+            prepared.request.replay_input.items = (0..8192)
+                .map(|i| json!({"type":"reasoning","encrypted_content":i.to_string()}))
+                .collect();
+            let store = &provider.response_chains;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut completed = false;
+            let result = std::thread::scope(|scope| {
+                let prepared = prepared.cancel_when(cancelled.clone());
+                let worker = scope.spawn(|| {
+                    provider.stream_prepared_native_responses(prepared, |event| {
+                        completed = event["type"] == "response.completed";
+                        Ok(())
+                    })
+                });
+                while !worker.is_finished() {
+                    if store.inner.try_lock().is_err() {
+                        // Cancel after lock acquisition, during a long history scan if it is still locked.
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        cancelled.store(true, Ordering::Release);
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                worker.join().unwrap()
+            });
+            if let Err(error) = &result {
+                assert!(
+                    matches!(error, ProviderError::Request(message) if message.contains("disconnected")),
+                    "{error}"
+                );
+            }
+            assert_eq!(result.is_ok(), completed);
+            assert_eq!(store.resolve(TEST_ACCOUNT_ID, "race").is_ok(), completed);
+            assert_eq!(
+                store
+                    .reasoning_model(TEST_ACCOUNT_ID, "race")
+                    .unwrap()
+                    .is_some(),
+                completed
+            );
+        });
+    }
+
+    #[test]
+    fn rejected_terminal_emit_does_not_commit() {
+        for terminal in ["response.completed", "finish"] {
+            let events = vec![
+                json!({"type":"response.output_item.done","item":{
+                    "type":"reasoning","encrypted_content":"rejected","summary":[]
+                }}),
+                json!({"type":"response.completed","response":{"id":"rejected"}}),
+            ];
+            with_response_events(events, |provider, prepared| {
+                let emit = |event: Value| {
+                    if event["type"] == terminal {
+                        return Err(ProviderError::Request("send failed".to_string()));
+                    }
+                    Ok(())
+                };
+                let result = if terminal == "finish" {
+                    provider.stream_prepared_chat(prepared, emit)
+                } else {
+                    provider.stream_prepared_native_responses(prepared, emit)
+                };
+                assert!(
+                    matches!(result, Err(ProviderError::Request(message)) if message == "send failed")
+                );
+                let store = provider.response_chains.lock().unwrap();
+                assert!(
+                    store.chains.is_empty() && store.reasoning.is_empty(),
+                    "{terminal}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn cancellation_during_native_completion_stops_commit_and_emit() {
+        let events = vec![
+            json!({"type":"response.output_item.done","item":{
+                "type":"reasoning","encrypted_content":"late","summary":[]
+            }}),
+            json!({"type":"response.output_item.done","item":{
+                "type":"message","role":"assistant","content":[{
+                    "type":"output_text","text":"x".repeat(16 * 1024 * 1024)
+                }]
+            }}),
+            json!({"type":"response.completed","response":{"id":"late"}}),
+        ];
+        let (result, seen, stored, source) = with_response_events(events, |provider, prepared| {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut seen = Vec::new();
+            let result = std::thread::scope(|scope| {
+                provider.stream_prepared_native_responses(
+                    prepared.cancel_when(cancelled.clone()),
+                    |event| {
+                        seen.push(event["type"].clone());
+                        if seen.len() == 2 {
+                            // The small completion is buffered; copying the assembled output takes longer.
+                            scope.spawn(|| {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                                cancelled.store(true, Ordering::Release);
+                            });
+                        }
+                        Ok(())
+                    },
+                )
+            });
+            let store = &provider.response_chains;
+            (
+                result,
+                seen,
+                store.resolve(TEST_ACCOUNT_ID, "late").is_ok(),
+                store.reasoning_model(TEST_ACCOUNT_ID, "late").unwrap(),
+            )
+        });
+        assert!(!stored && source.is_none());
+        assert_eq!(
+            seen,
+            ["response.output_item.done", "response.output_item.done"]
+        );
+        assert!(matches!(result, Err(ProviderError::Request(_))));
+    }
+
+    #[test]
+    fn cancellation_during_chat_completion_stops_commit_and_finish() {
+        let events = vec![
+            json!({"type":"response.output_item.done","item":{
+                "type":"message","role":"assistant","content":[{"type":"output_text","text":"last"}]
+            }}),
+            json!({"type":"response.completed","response":{"id":"late"}}),
+        ];
+        let (result, seen, stored) = with_response_events(events, |provider, prepared| {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut seen = Vec::new();
+            let result =
+                provider.stream_prepared_chat(prepared.cancel_when(cancelled.clone()), |event| {
+                    seen.push(event["type"].clone());
+                    cancelled.store(true, Ordering::Release);
+                    Ok(())
+                });
+            (
+                result,
+                seen,
+                provider
+                    .response_chains
+                    .resolve(TEST_ACCOUNT_ID, "late")
+                    .is_ok(),
+            )
+        });
+        assert!(!stored);
+        assert_eq!(seen, ["content"]);
+        assert!(matches!(result, Err(ProviderError::Request(_))));
+    }
+
+    #[test]
+    fn nested_failure_status_and_header_precedence() {
+        for (mut event, status, hint) in [
+            (
+                json!({"type":"error","error":{"status":429,"headers":{"Retry-After":7}}}),
+                429,
+                "7",
+            ),
+            (
+                json!({"type":"response.failed","response":{
+                    "error":{"status_code":503,"headers":{"Retry-After":"bad"}},"headers":{"retry-after":"11"}
+                }}),
+                503,
+                "11",
+            ),
+            (
+                json!({"type":"response.failed","response":{"status":503,"status_code":429}}),
+                503,
+                "13",
+            ),
+            (
+                json!({"type":"response.failed","response":{"status":"failed","status_code":429}}),
+                429,
+                "13",
+            ),
+            (
+                json!({"type":"response.failed","response":{"status_code":429}}),
+                429,
+                "13",
+            ),
+        ] {
+            event["headers"] = json!({"Retry-After":"13"});
+            let error =
+                with_response_events(vec![event], ChatGPTOAuthProvider::create_native_response)
+                    .unwrap_err();
+            let ProviderError::UpstreamHttp {
+                status: actual,
+                retry_after,
+                ..
+            } = error
+            else {
+                panic!("unexpected error: {error}");
+            };
+            assert_eq!(actual, status);
+            assert_eq!(json!(retry_after), hint);
+        }
+    }
+
+    #[test]
+    fn direct_http_retry_after_trims_only_ows() {
+        assert_eq!(json!(auth::RetryAfter::parse("\t 17 \t")), "17");
+        assert!(auth::RetryAfter::parse("17\r\n").is_none());
+    }
+
+    #[test]
+    fn sse_line_endings() {
+        for separator in ["\n\n", "\r\n\r\n", "\r\r", "\n\r\r\n"] {
+            let body = [
+                r#"data: {"type":"response.queued"}"#,
+                separator,
+                r#"data: {"type":"response.completed","#,
+                "\r\n",
+                r#"data: "response":{"id":"ok"}}"#,
+                "\r",
+            ]
+            .concat();
+            let events = with_response_sse(body, |provider, prepared| {
+                provider.request_sse(
+                    "/responses",
+                    &json!({}),
+                    None,
+                    TEST_ACCOUNT_ID,
+                    &prepared.request.client_version,
+                )
+            })
+            .unwrap();
+            assert_eq!(
+                events,
+                [
+                    json!({"type":"response.queued"}),
+                    json!({"type":"response.completed","response":{"id":"ok"}})
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn sse_dispatches_trailing_cr_and_skips_only_one_lf() {
+        let mut pending = SseLines::default();
+        let mut lines = Vec::new();
+        for (chunk, count) in [("a\r", 1), ("\nb\r", 2), ("c\r\r", 4), ("\n", 4)] {
+            consume_sse_chunk(&mut pending, chunk.as_bytes(), |line| {
+                lines.push(line.to_vec());
+                Ok(false)
+            })
+            .unwrap();
+            assert_eq!(lines.len(), count);
+        }
+        assert_eq!(lines, [b"a", b"b", b"c", b"".as_slice()]);
+    }
+
+    #[test]
+    fn sse_strips_only_the_leading_utf8_bom() {
+        let completed = r#"data: {"type":"response.completed","response":{"id":"ok"}}"#;
+        let request = |body| with_response_sse(body, ChatGPTOAuthProvider::create_native_response);
+        assert_eq!(request(format!("\u{feff}{completed}")).unwrap()["id"], "ok");
+        assert_eq!(
+            request(format!("\n\u{feff}data: invalid\n\n{completed}")).unwrap()["id"],
+            "ok"
+        );
+        assert!(matches!(
+            request(format!("\u{feff}data: invalid\n\n{completed}")),
+            Err(ProviderError::UpstreamProtocol(_))
+        ));
+    }
+
+    #[test]
+    fn sse_rejects_non_ascii_whitespace_in_data() {
+        for prefix in ['\u{a0}', '\u{feff}'] {
+            let body =
+                format!(r#"data:{prefix}{{"type":"response.completed","response":{{"id":"ok"}}}}"#);
+            assert!(matches!(
+                with_response_sse(body, ChatGPTOAuthProvider::create_native_response),
+                Err(ProviderError::UpstreamProtocol(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn sse_error_numeric_status() {
+        for (fields, expected) in [
+            (r#""status":429.0"#, Some(429)),
+            (r#""status":null,"status_code":5.03e2"#, Some(503)),
+            (
+                r#""error":{"headers":{"Retry-After":"bad"}},"response":{"error":{"status_code":429,"headers":{"Retry-After":17}},"status_code":400,"headers":{"Retry-After":23}}"#,
+                Some(429),
+            ),
+            (
+                r#""status":429.5,"response":{"error":{"status":429}}"#,
+                None,
+            ),
+            (r#""status":true"#, None),
+        ] {
+            let body =
+                format!(r#"data: {{"type":"error",{fields},"headers":{{"Retry-After":17.0}}}}"#);
+            let error =
+                with_response_sse(body, ChatGPTOAuthProvider::create_native_response).unwrap_err();
+            match error {
+                ProviderError::UpstreamHttp {
+                    status,
+                    retry_after,
+                    ..
+                } => {
+                    assert_eq!(Some(status), expected);
+                    assert_eq!(json!(retry_after), "17");
+                }
+                ProviderError::UpstreamTransport(_) => assert_eq!(expected, None, "{fields}"),
+                _ => panic!("unexpected error: {error}"),
+            }
+        }
+    }
+
+    #[test]
     fn test_decode_sse_block_valid() {
         let lines = vec!["data: {\"type\": \"response.completed\"}".to_string()];
         let event = decode_sse_block(&lines).unwrap().unwrap();
@@ -9729,7 +11187,7 @@ mod tests {
             }),
             json!({
                 "type": "response.reasoning_summary_text.done",
-                "item_id": "",
+                "item_id": "rs_1",
                 "text": "",
                 "summary_index": 0
             }),
@@ -10511,13 +11969,14 @@ mod tests {
             request: FinalizedResponsesRequest {
                 payload: json!({"model": "gpt-5.6-sol"}),
                 use_responses_lite: false,
-                conversation_input: Vec::new(),
+                replay_input: ReplayInput::default(),
                 account_id: TEST_ACCOUNT_ID.to_string(),
                 client_version: pinned_codex_compatibility_version().to_string(),
                 comp_hash: None,
             },
             extra_headers: HashMap::new(),
             cancellation: None,
+            delivery: None,
         };
 
         let mut streamed = Vec::new();
@@ -10608,8 +12067,9 @@ mod tests {
         std::fs::remove_file(auth_path).unwrap();
     }
 
-    #[test]
-    fn provider_model_catalog_uses_dynamic_version_resolver_and_fails_closed_when_unavailable() {
+    #[tokio::test]
+    async fn provider_model_catalog_uses_dynamic_version_resolver_and_fails_closed_when_unavailable(
+    ) {
         use std::io::{Read, Write};
 
         let auth_path = std::env::temp_dir().join(format!(
@@ -10650,7 +12110,7 @@ mod tests {
         .unwrap()
         .with_version_resolver(cold_fail_resolver);
         assert!(matches!(
-            failing_provider.model_catalog_snapshot(),
+            failing_provider.model_catalog_snapshot().await,
             Err(ProviderError::CatalogUnavailable(message)) if message.contains("mock npm registry offline")
         ));
 
@@ -10689,7 +12149,7 @@ mod tests {
         .unwrap()
         .with_version_resolver(dynamic_resolver);
 
-        let snapshot = provider.model_catalog_snapshot().unwrap();
+        let snapshot = provider.model_catalog_snapshot().await.unwrap();
         assert_eq!(snapshot.key.client_version, "0.165.0");
         let req_text = server.join().unwrap();
         assert!(req_text.starts_with("GET /models?client_version=0.165.0 HTTP/1.1\r\n"));
@@ -10725,13 +12185,84 @@ mod tests {
             codex_session_headers(&json!({"client_metadata": {"session_id": "s-2"}})),
             expect("s-2", "s-2")
         );
+        let leading = "c2e607dfefcd240c8da0eb926af358f652494d565004ab9df90b97aa0c1e0f8a";
+        let trailing = "d40dbf3e4a069460b5b3a13bd71a538e7e3dd92d522717d557734bbda07051fb";
+        assert_eq!(
+            codex_session_headers(&json!({"prompt_cache_key": " key"})),
+            expect(leading, leading)
+        );
+        assert_eq!(
+            codex_session_headers(&json!({
+                "client_metadata": {"session_id": "key ", "thread_id": " key"}
+            })),
+            expect(trailing, leading)
+        );
         assert!(codex_session_headers(&json!({})).is_empty());
         assert!(codex_session_headers(&json!({"prompt_cache_key": "   "})).is_empty());
-        assert!(codex_session_headers(&json!({"prompt_cache_key": "a\r\nInjected: 1"})).is_empty());
-        assert!(codex_session_headers(&json!({
-            "client_metadata": {"session_id": "s", "thread_id": "t\nx"}
-        }))
-        .is_empty());
+    }
+
+    #[test]
+    fn provider_rejects_control_characters_in_session_identifiers() {
+        assert!(matches!(
+            resolve_prompt_cache_key(Some("a\r\nInjected: 1"), None),
+            Err(ProviderError::InvalidRequest(_))
+        ));
+        for key in [SESSION_ID_KEY, THREAD_ID_KEY] {
+            let metadata = json!({(key): "a\u{7f}b"});
+            assert!(matches!(
+                validate_client_metadata_reserved_keys(metadata.as_object()),
+                Err(ProviderError::InvalidRequest(message)) if message.contains(key)
+            ));
+        }
+    }
+
+    #[test]
+    fn terminal_callback_runs_after_upstream_eof() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+
+        let auth_path =
+            std::env::temp_dir().join(format!("codex-sse-{}.json", uuid::Uuid::new_v4()));
+        write_auth(&auth_path, TEST_ACCOUNT_ID);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let provider = ChatGPTOAuthProvider::new(
+            String::new(),
+            format!("http://{}", listener.local_addr().unwrap()),
+            Some(auth_path.to_string_lossy().into_owned()),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        let (closed, eof) = std::sync::mpsc::channel();
+        let upstream = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n{}") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-end\"}}\n\n").unwrap();
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            let _ = closed.send(());
+        });
+        let mut saw_eof = false;
+        provider
+            .request_sse_each(
+                "/responses",
+                &json!({}),
+                None,
+                TEST_ACCOUNT_ID,
+                pinned_codex_compatibility_version(),
+                None,
+                |_| {
+                    saw_eof = eof.recv_timeout(Duration::from_secs(2)).is_ok();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        upstream.join().unwrap();
+        std::fs::remove_file(auth_path).unwrap();
+        assert!(saw_eof, "terminal callback held the upstream socket");
     }
 
     #[test]
@@ -10875,13 +12406,26 @@ mod tests {
     }
 
     #[test]
+    fn native_function_tool_preserves_schema_wire_order() {
+        let tools = normalize_native_responses_tools(Some(&[json!({
+            "type": "function", "name": "lookup", "description": "Lookup",
+            "parameters": {"type": "object", "properties": {"z": {}, "a": {}}}
+        })]))
+        .unwrap();
+        assert_eq!(
+            tools[0].to_string(),
+            r#"{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"z":{},"a":{}}},"strict":false,"description":"Lookup"}"#
+        );
+    }
+
+    #[test]
     fn normalize_native_responses_input_and_tools_parity() {
         assert_eq!(
-            normalize_native_responses_input(&json!([]), Some("gpt-5.6-sol"), true).unwrap(),
+            normalize_native_responses_input(&json!([]), true).unwrap(),
             Vec::<Value>::new()
         );
         assert!(matches!(
-            normalize_native_responses_input(&json!([]), Some("gpt-5.6-sol"), false),
+            normalize_native_responses_input(&json!([]), false),
             Err(ProviderError::InvalidRequest(_))
         ));
 
@@ -10901,23 +12445,30 @@ mod tests {
                 "summary": []
             }
         ]);
-        let normalized =
-            normalize_native_responses_input(&mixed_reasoning, Some("gpt-5.6-sol"), false).unwrap();
+        let normalized = normalize_native_responses_input(&mixed_reasoning, false).unwrap();
+        let request = finalize_responses_request(
+            json!({"input": normalized, "tools": []}),
+            "gpt-5.6-sol",
+            None,
+            None,
+            None,
+            ResponsesEndpointKind::Standard,
+        )
+        .unwrap();
         assert_eq!(
-            normalized,
-            vec![json!({
+            request.payload["input"],
+            json!([{
                 "type": "reasoning",
                 "id": "rs_keep",
                 "encrypted_content": "enc_keep",
                 "summary": [{"type": "summary_text", "text": "keep"}]
-            })]
+            }])
         );
 
         assert!(matches!(
             normalize_native_responses_input(
                 &json!([{"type": "reasoning", "id": "rs_bad", "model": " gpt-5.6-sol ", "encrypted_content": "enc"}]),
-                Some("gpt-5.6-sol"),
-                false
+                false,
             ),
             Err(ProviderError::InvalidRequest(_))
         ));
@@ -10961,6 +12512,153 @@ mod tests {
                 normalize_native_responses_tools(Some(&[bad_tool])),
                 Err(ProviderError::InvalidRequest(_))
             ));
+        }
+    }
+
+    #[test]
+    fn native_invalid_event_fields_and_envelopes_never_commit() {
+        let completed = json!({"type":"response.completed", "response":{"id":"rejected"}});
+        let mut invalid = vec![
+            json!({"type": "response.created", "response": {}, "item_id": ""}),
+            json!({"type": "response.queued", "sequence_number": false}),
+            json!({"type": "response.queued", "sequence_number": -1}),
+            json!({"type": "response.queued", "sequence_number": 9007199254740992_u64}),
+            json!({"type": "response.output_text.delta", "delta": "ok", "logprobs": false}),
+            json!({"type": "response.output_text.done", "text": "ok", "logprobs": {}}),
+            json!({"type": "response.function_call_arguments.done", "name": false}),
+            json!({"type": "response.function_call_arguments.done", "name": ""}),
+            json!({"type": "response.output_item.done", "item": {"type": "reasoning", "summary": []}, "item_id": 42}),
+            json!({"type": "response.content_part.added", "part": {"type": "output_text", "text": ""}, "item_id": ""}),
+            json!({"type": "response.output_text.delta", "delta": "ok", "item_id": false}),
+            json!({"type": "response.web_search_call.completed", "item_id": ""}),
+            json!({"type": "response.output_text.delta"}),
+            json!({"type": "response.function_call_arguments.delta"}),
+            json!({"type": "response.function_call_arguments.delta", "delta": 42}),
+            json!({"type": "response.reasoning_summary_text.delta", "summary_index": 0, "delta": null}),
+            json!({"type": "response.reasoning_text.delta", "content_index": 0, "delta": false}),
+            json!({"type": "response.output_text.done"}),
+            json!({"type": "response.output_text.done", "text": null}),
+            json!({"type": "response.reasoning_text.done", "text": 42}),
+            json!({"type": "response.reasoning_summary_text.done", "summary_index": 0, "item_id": "r"}),
+            json!({"type": "response.reasoning_summary_text.done", "summary_index": 0, "item_id": " ", "text": "ok"}),
+            json!({"type": "response.function_call_arguments.done", "arguments": {}}),
+            json!({"type": "response.image_generation_call.partial_image", "partial_image_b64": []}),
+            json!({"type": "response.in_progress", "response": []}),
+            json!({"type": "response.queued", "response": false}),
+            json!({"type":"response.completed", "response":{"id":"rejected"}, "item_id":""}),
+        ];
+        let mut envelopes = vec![
+            json!({"object":false}),
+            json!({"object":"chat"}),
+            json!({"model":42}),
+            json!({"model":""}),
+            json!({"status":null}),
+            json!({"error":{}}),
+            json!({"incomplete_details":{}}),
+            json!({"output_text":false}),
+        ];
+        for space in [' ', '\t', '\n', '\r', '\x0b', '\x0c'] {
+            envelopes.push(json!({"model":format!("{space}model")}));
+            envelopes.push(json!({"model":format!("model{space}")}));
+        }
+        for item in [
+            json!({"type":"reasoning", "summary":[], "status":false}),
+            json!({"type":"function_call", "call_id":"c", "name":"f", "arguments":"{}", "status":false}),
+        ] {
+            assert!(matches!(
+                normalize_native_responses_input(&json!([item]), false),
+                Err(ProviderError::InvalidRequest(message)) if message.contains("status")
+            ));
+            envelopes.push(json!({"output":[item]}));
+        }
+        for mut response in envelopes {
+            response["id"] = json!("rejected");
+            invalid.push(json!({"type":"response.completed", "response":response}));
+        }
+        for event in invalid {
+            with_response_events(
+                vec![event.clone(), completed.clone()],
+                |provider, mut prepared| {
+                    prepared.request.payload["model"] = json!("gpt-5.5");
+                    let result = provider.create_native_response(prepared);
+                    assert!(
+                        matches!(result, Err(ProviderError::UpstreamProtocol(_))),
+                        "{event}: {result:?}"
+                    );
+                    assert!(matches!(
+                        provider
+                            .response_chains
+                            .resolve(TEST_ACCOUNT_ID, "rejected"),
+                        Err(ProviderError::InvalidRequest(_))
+                    ));
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn native_optional_event_fields_and_completed_defaults() {
+        let prefix = vec![
+            json!({"type": "response.future_event", "item_id": false, "delta": 42}),
+            json!({"type": "response.reasoning_summary_part.added", "summary_index": 0}),
+            json!({"type": "response.queued", "response": null, "sequence_number": 0}),
+            json!({"type": "response.in_progress", "response": {}}),
+            json!({"type": "response.output_text.delta", "delta": "", "logprobs": []}),
+            json!({"type": "response.output_text.done", "text": "", "item_id": null, "logprobs": null}),
+            json!({"type": "response.reasoning_text.done", "text": ""}),
+            json!({"type": "response.function_call_arguments.delta", "delta": ""}),
+            json!({"type": "response.function_call_arguments.done", "arguments": null, "name": null}),
+            json!({"type": "response.function_call_arguments.done", "arguments": "{}", "name": "f"}),
+            json!({"type": "response.image_generation_call.partial_image", "partial_image_b64": null}),
+            json!({"type": "response.image_generation_call.partial_image", "partial_image_b64": "AQID"}),
+        ];
+        for (mut response, expected) in [
+            (json!({}), "gpt-5.5"),
+            (
+                json!({"object":null, "model":null, "error":null, "incomplete_details":null, "output_text":null}),
+                "gpt-5.5",
+            ),
+            (
+                json!({"object":"response", "model":"served", "status":"completed"}),
+                "served",
+            ),
+        ] {
+            response["id"] = json!("accepted");
+            let mut events = prefix.clone();
+            events.push(json!({"type":"response.completed", "response":response}));
+            let result = with_response_events(events, |provider, mut prepared| {
+                prepared.request.payload["model"] = json!("gpt-5.5");
+                provider.create_native_response(prepared)
+            })
+            .unwrap();
+            assert_eq!(result["object"], "response");
+            assert_eq!(result["model"], expected);
+            assert_eq!(result["status"], "completed");
+        }
+    }
+
+    #[test]
+    fn reasoning_without_item_model_uses_completed_model() {
+        let item = json!({"type":"reasoning", "encrypted_content":"shared", "summary":[]});
+        for chat in [false, true] {
+            let events = vec![
+                json!({"type":"response.output_item.done", "item":item}),
+                json!({"type":"response.completed", "response":{"id":"served", "model":"gpt-5.4", "output":[item]}}),
+            ];
+            with_response_events(events, |provider, mut prepared| {
+                prepared.request.payload["model"] = json!("gpt-5.5");
+                if chat {
+                    provider.stream_prepared_chat(prepared, |_| Ok(())).unwrap();
+                } else {
+                    let response = provider.create_native_response(prepared).unwrap();
+                    assert_eq!(response["model"], "gpt-5.4");
+                }
+                let source = provider
+                    .response_chains
+                    .reasoning_model(TEST_ACCOUNT_ID, "shared")
+                    .unwrap();
+                assert_eq!(source.as_deref(), Some("gpt-5.4"));
+            });
         }
     }
 

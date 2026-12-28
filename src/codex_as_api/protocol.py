@@ -124,13 +124,13 @@ def reasoning_parts_from_response_items(items: Iterable[dict[str, Any]]) -> tupl
         if not isinstance(summary, list):
             raise ChatGPTOAuthProtocolError("reasoning item summary must be an array")
         content = item.get("content", _MISSING)
-        fields: list[tuple[str, list[Any], frozenset[str], list[str]]] = [
-            ("summary", summary, frozenset({"summary_text"}), summary_parts)
+        fields: list[tuple[str, list[Any], tuple[str, ...], list[str]]] = [
+            ("summary", summary, ("summary_text",), summary_parts)
         ]
         if content is not _MISSING and content is not None:
             if not isinstance(content, list):
                 raise ChatGPTOAuthProtocolError("reasoning item content must be an array or null")
-            fields.append(("content", content, frozenset({"reasoning_text", "text"}), content_parts))
+            fields.append(("content", content, ("reasoning_text", "text"), content_parts))
         for field, value, expected_types, target in fields:
             for index, part in enumerate(value):
                 if not isinstance(part, dict) or part.get("type") not in expected_types:

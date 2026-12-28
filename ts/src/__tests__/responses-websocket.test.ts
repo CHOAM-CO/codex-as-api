@@ -1,14 +1,18 @@
 import * as assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
+import { getEventListeners, once } from "node:events";
+import { Session } from "node:inspector";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { promisify } from "node:util";
+import { inspect, promisify } from "node:util";
 import WebSocket, { WebSocketServer } from "ws";
-import { ChatGPTOAuthProvider } from "../provider.js";
+import { ChatGPTOAuthProtocolError } from "../auth.js";
+import { MessageRole } from "../messages.js";
+import { LITE_HEADER_NAME } from "../model-capabilities.js";
+import { ChatGPTOAuthProvider, normalizeNativeResponsesInput } from "../provider.js";
 import { createApp } from "../server.js";
 
 type Item = Record<string, unknown>;
@@ -63,9 +67,14 @@ function urlOf(server: Server): string {
 
 async function fixture(t: TestContext, opts: {
   transport?: "auto" | "http" | "ws";
+  media?: boolean;
+  catalogGate?: (socket: IncomingMessage["socket"]) => Promise<void>;
   timeout?: number;
   refuse?: (number | "timeout")[];
   reply?: (n: number, frame: Frame, socket: WebSocket) => Item[];
+  httpEvents?: Item[];
+  httpBody?: Buffer;
+  httpStatus?: number;
   etag?: string;
   maxBytes?: number;
 } = {}) {
@@ -78,21 +87,25 @@ async function fixture(t: TestContext, opts: {
     id_token: jwt({ "https://api.openai.com/auth": { chatgpt_account_id: "test-account" } }),
   } }));
   const frames: Frame[] = [];
+  const wire: string[] = [];
   const handshakes: IncomingHttpHeaders[] = [];
   const sockets: WebSocket[] = [];
   const posts: Item[] = [];
+  const postHeaders: IncomingHttpHeaders[] = [];
   const counts = { catalog: 0, refresh: 0 };
   const upstream = createServer(async (req, res) => {
     if (req.url?.startsWith("/codex/models?")) {
       counts.catalog++;
+      if (opts.catalogGate) await opts.catalogGate(req.socket);
       res.writeHead(200, { ETag: "catalog-one" });
-      res.end(JSON.stringify({ models: [model, "gpt-other"].map(slug => ({
+      res.end(JSON.stringify({ models: [model, "gpt-other", "gpt-5.4"].map(slug => ({
         slug, display_name: slug, description: null, default_reasoning_level: "low",
         supported_reasoning_levels: ["none", "low", "medium", "high", "xhigh"].map(effort => ({ effort, description: effort })),
         priority: 10, visibility: "list", supported_in_api: true, service_tiers: [],
         support_verbosity: true, default_verbosity: "low", supports_image_detail_original: true,
-        context_window: 272000, max_context_window: 272000, input_modalities: ["text", "image"],
-        use_responses_lite: false, comp_hash: `revision-${counts.catalog}`,
+        context_window: 272000, max_context_window: 272000,
+        input_modalities: opts.media && slug === model ? ["text", "image", "audio"] : ["text", "image"],
+        use_responses_lite: !!opts.media, comp_hash: `revision-${counts.catalog}`,
       })) }));
       return;
     }
@@ -104,9 +117,16 @@ async function fixture(t: TestContext, opts: {
       return;
     }
     assert.equal(req.url, "/codex/responses");
+    wire.push(body);
     posts.push(JSON.parse(body));
+    postHeaders.push(req.headers);
+    if (opts.httpStatus) {
+      res.writeHead(opts.httpStatus, { "Retry-After": "23" });
+      res.end("upstream rejected request");
+      return;
+    }
     res.writeHead(200, { "Content-Type": "text/event-stream" });
-    res.end(events(1).map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+    res.end(opts.httpBody ?? (opts.httpEvents ?? events(1)).map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
   });
   const wss = new WebSocketServer({ noServer: true });
   wss.on("headers", headers => {
@@ -123,7 +143,7 @@ async function fixture(t: TestContext, opts: {
       return;
     }
     if (refusal) {
-      socket.end(`HTTP/1.1 ${refusal} Refused\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      socket.end(`HTTP/1.1 ${refusal} Refused\r\nRetry-After: 23\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
       return;
     }
     wss.handleUpgrade(req, socket, head, ws => {
@@ -132,6 +152,7 @@ async function fixture(t: TestContext, opts: {
         assert.equal(binary, false);
         const raw = data.toString();
         if (t.name.startsWith("/v1/")) t.diagnostic(`response.create: ${Buffer.byteLength(raw)} bytes`);
+        wire.push(raw);
         const frame: Frame = JSON.parse(raw);
         const n = frames.push(frame);
         const output = opts.reply ? opts.reply(n, frame, ws) : events(n);
@@ -160,18 +181,18 @@ async function fixture(t: TestContext, opts: {
     await new Promise<void>(resolve => upstream.close(() => resolve()));
     rmSync(directory, { recursive: true, force: true });
   });
-  const post = async (route: string, body: Item) => {
+  const post = async (route: string, body: Item | string) => {
     const response = await fetch(`${urlOf(server)}/v1/${route}`, {
       method: "POST", headers: {
         "Content-Type": "application/json",
         ...(route === "messages" ? { "x-claude-code-session-id": "claude-session" } : {}),
-      }, body: JSON.stringify(body),
+      }, body: typeof body === "string" ? body : JSON.stringify(body),
     });
     const result = await response.text();
     assert.equal(response.status, 200, result);
     return JSON.parse(result);
   };
-  return { provider, post, frames, handshakes, sockets, posts, counts, access, refreshed, server,
+  return { provider, post, frames, wire, handshakes, sockets, posts, postHeaders, counts, access, refreshed, server,
     baseUrl: `${urlOf(upstream)}/codex`, authPath };
 }
 
@@ -225,6 +246,82 @@ it("/v1/messages: replays signed thinking, tool_use and text, sending only tool_
   assert.deepEqual(frames[2].input[0].content, [{ type: "input_text", text: "again" }]);
 });
 
+it("keeps neither the messages image nor instructions on the idle socket", async t => {
+  const { provider, post, frames } = await fixture(t);
+  const system = "unique system instructions for this turn";
+  await post("messages", {
+    model, max_tokens: 128, system, messages: [{ role: "user", content: [
+      { type: "image", source: { type: "base64", media_type: "image/png", data: image } },
+    ] }],
+  });
+  assert.ok(JSON.stringify(frames[0].input).includes(image));
+  assert.equal(frames[0].instructions, system);
+  const retained = inspect(provider, { depth: null, maxStringLength: null });
+  assert.ok(!retained.includes(image));
+  assert.ok(!retained.includes(system));
+});
+
+it("sends full input instead of continuing a messages-only ID on responses", async t => {
+  const { post, server, frames, handshakes } = await fixture(t);
+  const opts = { model, prompt_cache_key: "shared" };
+  await post("messages", { ...opts, max_tokens: 128, messages: [{ role: "user", content: "hello" }] });
+  const rejected = await sendNative(server, { ...opts, previous_response_id: "resp_1", input: "next" });
+  assert.equal(rejected.status, 400);
+  assert.match(await rejected.text(), /unknown or has been evicted/);
+  const input = [...frames[0].input, message("hello 1"), ...frames[0].input];
+  await post("responses", { ...opts, input });
+  assert.equal(handshakes.length, 1);
+  assert.equal(frames[1].previous_response_id, undefined);
+  assert.deepEqual(frames[1].input, input);
+});
+
+it("sends full input when messages borrows a chat socket", async t => {
+  const { post, frames, handshakes } = await fixture(t);
+  const opts = { model, prompt_cache_key: "shared" };
+  const user = { role: "user", content: "hello" };
+  await post("chat/completions", { ...opts, messages: [user] });
+  await post("messages", { ...opts, max_tokens: 128, messages: [user, { role: "assistant", content: "hello 1" }, user] });
+  assert.equal(handshakes.length, 1);
+  assert.equal(frames[1].previous_response_id, undefined);
+  assert.equal(frames[1].input.length, 3);
+});
+
+it("sends full messages input after eviction on a warm socket", async t => {
+  const { post, frames, handshakes } = await fixture(t);
+  const user = { role: "user", content: "hello" };
+  const opts = { model, prompt_cache_key: "warm", max_tokens: 128, messages: [user] };
+  const { content } = await post("messages", opts);
+  for (let i = 0; i < 256; i++) await post("messages", { ...opts, prompt_cache_key: "other" });
+  await post("messages", { ...opts, messages: [user, { role: "assistant", content }, user] });
+  assert.equal(handshakes.length, 2);
+  const frame = frames.at(-1)!;
+  assert.equal(frame.previous_response_id, undefined);
+  assert.deepEqual(frame.input, [
+    ...frames[0].input,
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "hello 1" }] },
+    ...frames[0].input,
+  ]);
+});
+
+for (const invalidation of ["eviction", "compatibility hash change"]) {
+  it(`sends full input after ${invalidation} even on a warm socket`, async t => {
+    const evicted = invalidation === "eviction";
+    const { provider, frames, server, post } = await fixture(t, { etag: evicted ? undefined : "catalog-two" });
+    const opts = { model, prompt_cache_key: "warm" };
+    const { id, output } = await post("responses", { ...opts, input: "hello" });
+    if (evicted) {
+      for (let i = 0; i < 256; i++) await provider.createResponse({ model, promptCacheKey: "other", input: "other" });
+    }
+    const rejected = await sendNative(server, { ...opts, previous_response_id: id, input: "next" });
+    assert.equal(rejected.status, 400);
+    assert.match(await rejected.text(), evicted ? /evicted/ : /requires compaction/);
+    const input = [...frames[0].input, ...output, ...frames[0].input];
+    await post("responses", { ...opts, input });
+    assert.equal(frames.at(-1)!.previous_response_id, undefined);
+    assert.deepEqual(frames.at(-1)!.input, input);
+  });
+}
+
 it("/v1/chat/completions: a single socket carries three image-chat turns", async t => {
   const { post, frames, handshakes } = await fixture(t);
   const messages: Item[] = [{ role: "user", content: [{ type: "image_url", image_url: { url: imageUrl } }] }];
@@ -251,6 +348,22 @@ it("/v1/responses: explicit IDs expand locally but use deltas on the Lite socket
   assert.equal((frames[0].client_metadata as Item).ws_request_header_x_openai_internal_codex_responses_lite, "true");
   assert.deepEqual(frames[1].input[0].content, [{ type: "input_text", text: "next 2" }]);
 });
+
+for (const api of ["responses", "chat"]) {
+  it(`does not substitute an identical idle branch for an explicit ${api} response ID`, async t => {
+    const { provider, frames } = await fixture(t, { reply: n => events(n, [message("same")]) });
+    const send = async (previousResponseId?: string) => {
+      const opts = { model, promptCacheKey: "branch", previousResponseId };
+      if (api === "responses") await provider.createResponse({ ...opts, input: "hello" });
+      else await provider.chat([{ role: MessageRole.USER, content: "hello" }], opts);
+    };
+    await send();
+    await send();
+    await send("resp_1");
+    assert.equal(frames[2].previous_response_id, undefined);
+    assert.deepEqual(frames[2].input, [...frames[0].input, message("same"), ...frames[0].input]);
+  });
+}
 
 it("keeps the parent socket warm across a child thread in the same session", async t => {
   const { provider, frames, handshakes } = await fixture(t);
@@ -286,9 +399,331 @@ it("requires exact input, assistant text, encrypted reasoning, tool arguments, a
     await provider.createResponse({ ...request, input, ...change });
     const frame = frames.at(-1)!;
     assert.equal(frame.previous_response_id, undefined);
-    assert.ok(frame.input.length >= (change.input ?? input).length);
+    if (change.model) {
+      assert.deepEqual(frame.input, normalizeNativeResponsesInput([first, message("old"), call, follow]));
+    } else {
+      assert.ok(frame.input.length >= (change.input ?? input).length);
+    }
   }
 });
+
+for (const transport of ["http", "ws"] as const) {
+  it(`preserves numeric schema key order on ${transport} and compares the exact prefix`, async t => {
+    const { post, wire, frames, handshakes } = await fixture(t, { transport });
+    const original = '{"z":{},"10":{},"2":{},"a":{}}';
+    const changed = '{"z":{},"2":{},"10":{},"a":{}}';
+    const send = (properties: string, previous_response_id?: string) => post("responses", JSON.stringify({
+      model, prompt_cache_key: "ordered", input: "hello", previous_response_id,
+      tools: [{ type: "function", name: "lookup", parameters: { type: "object", properties: {} } }],
+    }).replace('"properties":{}', `"properties":${properties}`));
+    const first = await send(original);
+    const second = await send(changed, first.id);
+    if (transport === "ws") {
+      await send(changed, second.id);
+      assert.equal(handshakes.length, 1);
+      assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, undefined, second.id]);
+      assert.equal(frames[1].input.length, 3);
+    }
+    assert.ok(wire[0].includes(original));
+    assert.ok(wire[1].includes(changed));
+  });
+
+  it(`preserves numeric output key order in ${transport} JSON, SSE and replay`, async t => {
+    const metadata = '{"z":0,"10":1,"2":2,"a":3}';
+    const output = [{ ...message("ok"), internal_chat_message_metadata_passthrough: "META" }];
+    const frames = events(1, output).map(event => JSON.stringify(event).replace('"META"', metadata));
+    const { server, wire } = await fixture(t, {
+      transport, httpBody: Buffer.from(frames.map(frame => `data: ${frame}\n\n`).join("")),
+      reply: (_n, _frame, socket) => {
+        for (const frame of frames) socket.send(frame);
+        return [];
+      },
+    });
+    const first = await sendNative(server, { model, input: "hello", prompt_cache_key: "first" });
+    const json = await first.text();
+    assert.equal(first.status, 200, json);
+    const second = await sendNative(server, {
+      model, input: "next", previous_response_id: "resp_1", prompt_cache_key: "second", stream: true,
+    });
+    const sse = await second.text();
+    assert.equal(second.status, 200, sse);
+    assert.ok(json.includes(metadata), json);
+    assert.ok(sse.includes(metadata), sse);
+    assert.ok(wire[1].includes(metadata), wire[1]);
+  });
+
+  for (const consumer of ["createResponse", "for await", "await next"]) {
+    it(`keeps ${transport} ${consumer} alive across GC during a pending read`, { timeout: 2500 }, async t => {
+      let ready!: () => void;
+      const waiting = new Promise<void>(resolve => { ready = resolve; });
+      const { provider, sockets } = await fixture(t, {
+        transport, reply: () => { ready(); return []; },
+      });
+      const prepared = await provider.prepareModel(model);
+      const store = provider["responseChains"];
+      store.commit(prepared, "parent", store.resolve([], undefined, prepared), [reasoning]);
+      const entry = [...store["reasoning"].values()][0];
+      let source!: ReadableStreamDefaultController<Uint8Array>;
+      if (transport === "http") {
+        const body = new ReadableStream<Uint8Array>({ start(c) { source = c; } });
+        t.mock.method(globalThis, "fetch", async () => { ready(); return new Response(body); });
+      }
+      const options = { model, input: "hello", promptCacheKey: "gc", previousResponseId: "parent" };
+      async function consume() {
+        if (consumer === "createResponse") return (await provider.createResponse(options)).id;
+        const stream = await provider.createResponsesStream(options);
+        if (consumer === "await next") return (await stream.next()).value.response.id;
+        for await (const event of stream) return (event.response as Item).id;
+      }
+      const result = consume();
+      await waiting;
+      const session = new Session();
+      session.connect();
+      t.after(() => session.disconnect());
+      for (let i = 0; i < 4; i++) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        session.post("HeapProfiler.collectGarbage");
+      }
+      assert.equal(entry.inFlight, 1);
+      const done = JSON.stringify(events(1, []).at(-1));
+      if (transport === "http") source.enqueue(Buffer.from(`data: ${done}\n\n`));
+      else sockets[0].send(done);
+      assert.equal(await result, "resp_1");
+      assert.equal(entry.inFlight, 0);
+      assert.equal(entry.liveChains, 2);
+    });
+  }
+
+  for (const action of ["abort", "return", "throw", "drop paused", "drop pending", "keep pending"]) {
+    it(`releases a started ${transport} stream on ${action} while its AbortSignal stays alive`, async t => {
+      const created = events(1)[0];
+      const { provider, sockets } = await fixture(t, { transport, reply: () => [created], timeout: 30000 });
+      const prepared = await provider.prepareModel(model);
+      const store = provider["responseChains"];
+      store.commit(prepared, "parent", store.resolve([], undefined, prepared), [reasoning]);
+      const entry = [...store["reasoning"].values()][0];
+      const controller = new AbortController();
+      const { signal } = controller;
+      const active = provider["sockets"]["active"];
+      let body: ReadableStream | undefined;
+      if (transport === "http") {
+        body = new ReadableStream({
+          start(c) { c.enqueue(Buffer.from(`data: ${JSON.stringify(created)}\n\n`)); },
+        });
+        t.mock.method(globalThis, "fetch", async () => new Response(body));
+      }
+      const start = async () => {
+        const stream = await provider.createResponsesStream({
+          model, input: "hello", promptCacheKey: "session", previousResponseId: "parent", signal,
+        });
+        assert.equal((await stream.next()).value.type, "response.created");
+        assert.equal(entry.inFlight, 1);
+        assert.ok(body?.locked || active.size);
+        if (action === "abort" || action === "return" || action === "throw") return { stream };
+        if (action === "keep pending") return { pending: stream.next() };
+        if (action === "drop pending") void stream.next();
+      };
+      const retained = await start();
+      const closed = transport === "ws" ? once(sockets[0], "close") : undefined;
+      const state = () => [entry.inFlight, getEventListeners(signal, "abort").length, active.size, body?.locked ?? false];
+      if (retained?.stream && action !== "abort") {
+        const { stream } = retained;
+        const pending = assert.rejects(stream.next(), { name: "AbortError" });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const error = new Error("stop");
+        const stop = action === "return" ? stream.return("stop") : assert.rejects(stream.throw(error), error);
+        const released = state();
+        controller.abort(); // Unblock the test even if the iterator queued the stop behind next().
+        await Promise.all([pending, stop, closed]);
+        assert.deepEqual(released, [0, 0, 0, false]);
+        assert.equal(store["chains"].size, 1);
+        return;
+      }
+      if (retained?.stream) {
+        controller.abort();
+      } else {
+        const session = new Session();
+        session.connect();
+        t.after(() => session.disconnect());
+        for (let i = 0; i < 10 && state().some(Boolean); i++) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          session.post("HeapProfiler.collectGarbage");
+        }
+        if (retained?.pending) {
+          assert.equal(entry.inFlight, 1);
+          controller.abort();
+        }
+      }
+      assert.deepEqual(state(), [0, 0, 0, false]);
+      if (retained) await assert.rejects(retained.pending ?? retained.stream.next(), err => err === signal.reason);
+      await closed;
+    });
+  }
+}
+
+it("sends full history when only output metadata key order changes", async t => {
+  const original = '{"z":0,"10":1,"2":2,"a":3}';
+  const changed = '{"z":0,"2":2,"10":1,"a":3}';
+  const output = { ...message("ok"), internal_chat_message_metadata_passthrough: "META" };
+  const { post, wire, frames } = await fixture(t, {
+    reply: (n, _frame, socket) => {
+      if (n !== 1) return events(n, []);
+      for (const event of events(n, [output])) socket.send(JSON.stringify(event).replace('"META"', original));
+      return [];
+    },
+  });
+  const user = { role: "user", content: "first" };
+  const send = (input: Item[]) => post("responses", JSON.stringify({
+    model, prompt_cache_key: "ordered", input,
+  }).replace('"META"', changed));
+  await send([user]);
+  const replay = [user, output, { role: "user", content: "next" }];
+  await send(replay);
+  await send([...replay, user]);
+  assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, undefined, "resp_2"]);
+  assert.ok(wire[1].includes(changed));
+});
+
+for (const transport of ["http", "ws"] as const) {
+  for (const stream of [true, false]) {
+    it(`discards partial terminal write over ${transport}, stream=${stream}`, async t => {
+      const completed = { type: "response.completed", response: {
+        id: "unseen", output: [reasoning], padding: "x".repeat(8 * 1024 * 1024),
+      } };
+      const { server, provider, frames } = await fixture(t, {
+        transport, httpEvents: [completed], reply: () => [completed],
+      });
+      const prepared = await provider.prepareModel(model);
+      const store = provider["responseChains"];
+      store.commit(prepared, "parent", store.resolve([], undefined, prepared), [{ ...reasoning, encrypted_content: "parent" }]);
+      const parent = [...store["reasoning"].values()][0];
+      let finished = false;
+      const closed = new Promise<void>(resolve => server.once("request", (request, res) => {
+        res.once("finish", () => { finished = !request.socket.destroyed; });
+        res.once("close", resolve);
+      }));
+      const req = httpRequest(`${urlOf(server)}/v1/responses`, {
+        method: "POST", headers: { "content-type": "application/json" },
+      });
+      req.end(JSON.stringify({
+        model, input: "hello", stream, previous_response_id: "parent", client_metadata: { session_id: "partial" },
+      }));
+      const [response] = await once(req, "response");
+      const [chunk] = await once(response, "data");
+      const duringWrite = [parent.inFlight, store["chains"].size, provider["sockets"]["idle"].size];
+      response.destroy();
+      await closed;
+      assert.equal(response.statusCode, 200);
+      assert.ok(chunk.includes("unseen"));
+      assert.equal(frames.length, transport === "ws" ? 1 : 0);
+      assert.equal(finished, false);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(duringWrite, [1, 1, 0]);
+      assert.deepEqual([parent.inFlight, parent.liveChains, store["chains"].size, store["reasoning"].size], [0, 1, 1, 1]);
+      assert.deepEqual([provider["sockets"]["idle"].size, provider["sockets"]["active"].size], [0, 0]);
+    });
+  }
+}
+
+it("closes a cold catalog socket on disconnect and allows a fresh request", async t => {
+  let started!: (socket: IncomingMessage["socket"]) => void;
+  const waiting = new Promise<IncomingMessage["socket"]>(resolve => { started = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { provider, server, counts } = await fixture(t, { catalogGate: socket => { started(socket); return gate; } });
+  const controller = new AbortController();
+  const pending = fetch(`${urlOf(server)}/v1/responses`, {
+    method: "POST", headers: { "content-type": "application/json" }, signal: controller.signal,
+    body: JSON.stringify({ model, input: "hello", stream: true }),
+  });
+  const socket = await waiting;
+  const closed = once(socket, "close", { signal: AbortSignal.timeout(1500) });
+  controller.abort();
+  try {
+    await assert.rejects(pending, { name: "AbortError" });
+    await closed;
+  } finally {
+    release();
+  }
+  assert.equal((await provider.prepareModel(model)).slug, model);
+  assert.equal(counts.catalog, 2);
+});
+
+for (const stage of ["stream catalog", "nonstream catalog", "nonstream upstream"]) {
+  it(`stops a disconnected responses request during ${stage}`, async t => {
+    let started!: () => void;
+    const waiting = new Promise<void>(resolve => { started = resolve; });
+    const { provider, server, frames, sockets } = await fixture(t, {
+      reply: () => { started(); return []; },
+    });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const dispatch = t.mock.method(provider, stage.startsWith("stream") ? "createResponsesStream" : "createResponse");
+    if (stage.endsWith("catalog")) {
+      const prepare = provider.prepareModel.bind(provider);
+      t.mock.method(provider, "prepareModel", async () => {
+        const prepared = await prepare(model);
+        started();
+        await gate;
+        return prepared;
+      });
+    }
+    const controller = new AbortController();
+    const closed = new Promise<void>(resolve => server.once("request", (_req, res) => res.once("close", resolve)));
+    const pending = fetch(`${urlOf(server)}/v1/responses`, {
+      method: "POST", headers: { "content-type": "application/json" }, signal: controller.signal,
+      body: JSON.stringify({ model, input: "hello", stream: stage.startsWith("stream"), prompt_cache_key: "gone" }),
+    });
+    await waiting;
+    controller.abort();
+    await assert.rejects(pending, { name: "AbortError" });
+    await closed;
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(provider["sockets"]["active"].size, 0);
+    if (stage.endsWith("catalog")) assert.deepEqual([dispatch.mock.callCount(), frames.length], [0, 0]);
+    else if (sockets[0].readyState !== WebSocket.CLOSED) await once(sockets[0], "close");
+    assert.equal(provider["responseChains"]["chains"].size, 0);
+  });
+}
+
+it("compares numeric keys on normalized input and client metadata in wire order", async t => {
+  const { post, wire, frames } = await fixture(t, { reply: n => events(n, []) });
+  const original = '"z":"","10":"","2":"","a":""';
+  const changed = '"z":"","2":"","10":"","a":""';
+  const send = (input: string, metadata: string) => post("responses", `{
+    "model":"${model}","client_metadata":{"session_id":"ordered",${metadata}},
+    "input":[{"role":"user",${input},"content":"hello"}]
+  }`);
+  await send(original, original);
+  await send(changed, original);
+  await send(changed, changed);
+  await send(changed, changed);
+  assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, undefined, undefined, "resp_3"]);
+  assert.ok(wire[1].includes(`"role":"user",${changed}`));
+  assert.ok(wire[1].includes(`"session_id":"ordered",${original}`));
+});
+
+for (const changed of ["tools", "input"]) {
+  it(`sends full history when only the ${changed} key order changes`, async t => {
+    const { provider, frames, handshakes } = await fixture(t);
+    const tool = (properties: Item) => ({ type: "function", name: "lookup", parameters: { type: "object", properties } });
+    const user = { role: "user", content: "first" };
+    const tools = [tool({ z: {}, a: {} })];
+    await provider.createResponse({ ...request, input: [user], tools });
+    await provider.createResponse({
+      ...request,
+      input: [
+        changed === "input" ? { content: "first", role: "user" } : user,
+        message("hello 1"), { role: "user", content: "next" },
+      ],
+      tools: changed === "tools" ? [tool({ a: {}, z: {} })] : tools,
+    });
+    assert.equal(handshakes.length, 1);
+    assert.equal(frames[1].previous_response_id, undefined);
+    assert.equal(frames[1].input.length, 3);
+  });
+}
 
 const notFound = { type: "error", status: 400, error: { code: "previous_response_not_found" } };
 
@@ -309,12 +744,108 @@ it("reconnects after idle disconnect, then retries a rejected continuation only 
   assert.equal(posts.length, 0);
 });
 
+for (const invalid of [
+  [{ type: "response.failed", output_index: false, item_id: 42, response: { error: notFound.error } }],
+  [{ type: "response.created", response: 7 }, notFound],
+]) {
+  it(`rejects malformed ${invalid[0].type} before retrying a continuation`, async t => {
+    const { provider, frames, handshakes, posts } = await fixture(t, {
+      reply: n => n === 2 ? invalid : events(n),
+    });
+    await provider.createResponse(request);
+    await assert.rejects(
+      provider.createResponse({ ...request, previousResponseId: "resp_1", input: "next" }),
+      ChatGPTOAuthProtocolError,
+    );
+    assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, "resp_1"]);
+    assert.equal(handshakes.length, 1);
+    assert.equal(posts.length, 0);
+  });
+}
+
 const connectionLimit = {
   type: "error", status: 400, error: {
     type: "invalid_request_error", code: "websocket_connection_limit_reached",
     message: "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.",
   },
 };
+
+for (const error of [notFound.error, connectionLimit.error]) {
+  it(`retries a nested ${error.code} despite an outer error object`, async t => {
+    const { provider, frames } = await fixture(t, {
+      reply: n => n === 2 ? [{ type: "error", error: {}, response: { error: { ...error, status: 400 } } }] : events(n),
+    });
+    await provider.createResponse(request);
+    const result = await provider.createResponse({ ...request, previousResponseId: "resp_1", input: "next" });
+    assert.equal(result.id, "resp_3");
+    assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, "resp_1", undefined]);
+  });
+}
+
+for (const { code } of [notFound.error, connectionLimit.error]) {
+  for (const scope of ["event", "error", "response.error", "response"]) {
+    for (const key of ["status", "status_code"]) {
+      for (const status of [401, 429, 503]) {
+        it(`protects ${scope}.${key} ${status} against ${code} on a reused socket`, async t => {
+          const response = { status: "failed", error: {} };
+          const failure = { type: "response.failed", error: { code }, response };
+          const scopes: Record<string, Item> = {
+            event: failure, error: failure.error, "response.error": response.error, response,
+          };
+          scopes[scope][key] = status;
+          const { provider, frames, handshakes, posts } = await fixture(t, {
+            reply: n => n === 2 ? [failure] : events(n),
+          });
+          const options = { ...request, input: "hi" };
+          await provider.createResponse(options);
+          await assert.rejects(provider.createResponse({ ...options, previousResponseId: "resp_1" }), { status });
+          assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, "resp_1"]);
+          assert.equal(handshakes.length, 1);
+          assert.equal(posts.length, 0);
+        });
+      }
+    }
+  }
+}
+
+const limitError = { ...connectionLimit.error, param: "previous_response_id" };
+for (const [status, fields, reason = "a connection limit"] of [
+  [401, { status: 401, error: limitError }],
+  [429, { status: 429, error: { ...limitError, status: 400 } }],
+  [500, { status_code: 500, error: limitError }],
+  [503, { type: "response.failed", response: { error: { ...limitError, status: 503 } } }],
+  [504, { error: { ...limitError, status_code: 504 } }],
+  [400, { error: { status: 400 }, response: { error: { ...notFound.error, status: 429 } } }, "nested 429"],
+  [400, { status: 400, error: { ...notFound.error, status_code: 403 } }, "detail 403"],
+  [400, { status: 400, error: { ...limitError, status: 400, status_code: 401 } }, "shadowed 401"],
+  [400, { ...notFound, response: { status_code: 503 } }, "response 503"],
+  [400, { ...connectionLimit, status_code: 600 }, "outer 600"],
+] as const) {
+  it(`preserves ${status} on ${reason} without replaying the delta`, async t => {
+    const { post, server, frames, handshakes, posts } = await fixture(t, {
+      reply: n => n === 2 ? [{ type: "error", ...fields, headers: { "Retry-After": "17" } }] : events(n),
+    });
+    const body = { model, prompt_cache_key: "limit", input: "hi" };
+    const { id } = await post("responses", body);
+    const response = await sendNative(server, { ...body, previous_response_id: id });
+    assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, id]);
+    assert.equal(handshakes.length, 1);
+    assert.equal(posts.length, 0);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("retry-after"), status === 429 || status === 503 ? "17" : null);
+  });
+}
+
+it("preserves 429 and Retry-After on a fresh socket's connection limit", async t => {
+  const { server, frames } = await fixture(t, {
+    reply: () => [{ ...connectionLimit, status: 429, headers: { "Retry-After": "17" } }],
+  });
+  const response = await sendNative(server, { model, prompt_cache_key: "limit", input: "hi", stream: true });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("retry-after"), "17");
+  assert.equal((await response.json()).error.retry_after, "17");
+  assert.equal(frames.length, 1);
+});
 
 it("reconnects an expired delta socket with full input and continues on the replacement", async t => {
   const { provider, frames, handshakes, sockets, posts } = await fixture(t, {
@@ -417,6 +948,20 @@ it("returns 503 instead of resending full input when the replacement socket hits
   assert.equal(handshakes.length, 2);
   assert.equal(posts.length, 0);
 });
+
+for (const transport of ["ws", "auto"] as const) {
+  for (const status of [429, 503]) {
+    it(`${transport} preserves upgrade ${status} and Retry-After without HTTP replay`, async t => {
+      const { server, handshakes, posts } = await fixture(t, { transport, refuse: [status] });
+      const response = await sendNative(server, { model, prompt_cache_key: "limits", input: "test", stream: true });
+      assert.equal(handshakes.length, 1);
+      assert.equal(posts.length, 0);
+      assert.equal(response.status, status);
+      assert.equal(response.headers.get("retry-after"), "23");
+      assert.equal((await response.json()).error.retry_after, "23");
+    });
+  }
+}
 
 for (const status of [426, 502, "timeout"] as const) {
   it(`auto falls back to HTTP SSE on upgrade ${status}`, async t => {
@@ -628,6 +1173,16 @@ it("isolates stored input, tool schemas and output from SDK mutations", async t 
   assert.deepEqual(frames[3].input[1], message("hello 1"));
 });
 
+it("sends full history when arguments moves and its JSON whitespace changes", async t => {
+  const { provider, frames } = await fixture(t, { reply: n => events(n, [call]) });
+  const { name, ...rest } = call;
+  const moved = { ...rest, arguments: JSON.stringify(JSON.parse(call.arguments)), name };
+  await provider.createResponse(request);
+  await provider.createResponse({ ...request, input: [first, moved, { role: "user", content: "next" }] });
+  assert.equal(frames[1].previous_response_id, undefined);
+  assert.deepEqual(Object.keys(frames[1].input[1]), Object.keys(moved));
+});
+
 it("does not equate distinct function arguments rounded to the same double", async t => {
   const a = { ...call, arguments: '{"n":0.123456789123456789}' };
   const b = { ...call, arguments: '{"n":0.123456789123456790}' };
@@ -709,6 +1264,80 @@ it("never resends full input on a new socket if the full retry disconnected befo
   assert.equal(posts.length, 0);
 });
 
+for (const [terminal, status, hint] of [
+  [{ type: "response.completed", response: { id: "bad", output: null } }, 502, null],
+  [{ type: "error", status: 429, headers: { "Retry-After": 17 } }, 429, "17"],
+] as const) {
+  it(`keeps ignored annotations from exposing a reused WS prelude before ${status}`, async t => {
+    const { server, post, frames } = await fixture(t, {
+      reply: n => n === 2 ? [events(n)[0], { type: "response.output_text.annotation.added" }, terminal] : events(n),
+    });
+    const body = { model, input: "hi", prompt_cache_key: "annotation" };
+    const { id } = await post("responses", body);
+    const response = await sendNative(server, { ...body, previous_response_id: id, stream: true });
+    assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, id]);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("retry-after"), hint);
+    assert.equal((await response.json()).error.retry_after, hint ?? undefined);
+  });
+}
+
+for (const output of [null, [null], [{ type: "web_search_call" }]]) {
+  it(`rejects malformed completed output ${JSON.stringify(output)} before reused WS prelude`, async t => {
+    const { server, post, frames } = await fixture(t, {
+      reply: n => n === 2 ? [events(n)[0], { type: "response.completed", response: { id: "bad", output } }] : events(n),
+    });
+    const body = { model, input: "hi", prompt_cache_key: "output" };
+    const { id } = await post("responses", body);
+    const response = await sendNative(server, { ...body, previous_response_id: id, stream: true });
+    assert.equal(frames[1].previous_response_id, id);
+    assert.equal(response.status, 502);
+    assert.equal((await response.json()).error.type, "upstream_protocol_error");
+  });
+}
+
+for (const fields of [{ status: "in_progress" }, { usage: {} }]) {
+  it(`rejects malformed completed ${Object.keys(fields)[0]} before releasing a reused socket's prelude`, async t => {
+    const { provider, frames } = await fixture(t, {
+      reply: n => n === 2 ? [
+        events(n)[0],
+        { type: "response.completed", response: { id: "resp_2", ...fields } },
+      ] : events(n),
+    });
+    await provider.createResponse(request);
+    const stream = await provider.createResponsesStream({ ...request, previousResponseId: "resp_1" });
+    await assert.rejects(stream.next(), ChatGPTOAuthProtocolError);
+    assert.equal(frames[1].previous_response_id, "resp_1");
+  });
+}
+
+it("discards a direct SDK turn aborted during WebSocket iterator return after validation", async t => {
+  const { provider, sockets } = await fixture(t, { transport: "ws", reply: n => events(n, [reasoning]) });
+  const prepared = await provider.prepareModel(model);
+  const store = provider["responseChains"];
+  store.commit(prepared, "parent", store.resolve([], undefined, prepared), [{ ...reasoning, encrypted_content: "parent" }]);
+  const parent = [...store["reasoning"].values()][0];
+  const controller = new AbortController();
+  const reason = new Error("cancel after validation");
+  const pool = provider["sockets"];
+  const stream = pool.stream.bind(pool);
+  t.mock.method(pool, "stream", async function* (...args: Parameters<typeof stream>) {
+    try {
+      yield* stream(...args);
+    } finally {
+      assert.ok(args[0].validated);
+      assert.equal(parent.inFlight, 1);
+      queueMicrotask(() => controller.abort(reason));
+    }
+  });
+  await assert.rejects(provider.createResponse({
+    model, input: "next", promptCacheKey: "session", previousResponseId: "parent", signal: controller.signal,
+  }), error => error === reason);
+  assert.deepEqual([parent.inFlight, parent.liveChains, store["chains"].size, store["reasoning"].size], [0, 1, 1, 1]);
+  assert.deepEqual([pool["active"].size, pool["idle"].size], [0, 0]);
+  await once(sockets[0], "close");
+});
+
 it("stops at abort during a buffered prelude, before the next event or commit", async t => {
   const { provider, frames } = await fixture(t, {
     reply: n => n === 2 ? [events(n)[0], { type: "response.in_progress" }, events(n).at(-1)!] : events(n),
@@ -775,4 +1404,512 @@ it("strict WS rejects an oversized first frame before transmission", async t => 
   await assert.rejects(provider.createResponse(request), /server limit of 1024 bytes/);
   assert.equal(frames.length, 0);
   assert.equal(posts.length, 0);
+});
+
+const media = JSON.parse(readFileSync(
+  new URL("../../../tests/fixtures/native-responses-media.json", import.meta.url), "utf8",
+));
+const mediaRequest = { model, ...media.request };
+const audioMessage = { type: "message", role: "user", content: [media.result.output[2]] };
+const ignoredHeader = "x-codex-as-api-ignored-fields";
+
+function sendNative(server: Server, body: Item) {
+  return fetch(`${urlOf(server)}/v1/responses`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+
+for (const status of [400, 401, 429, 502, 503]) {
+  it(`preserves HTTP ${status} before the first Responses event`, async t => {
+    const { server } = await fixture(t, { transport: "http", httpStatus: status });
+    const response = await sendNative(server, { model, input: "test", stream: true });
+    assert.equal(response.status, status);
+    assert.match(response.headers.get("content-type")!, /^application\/json/);
+    const hint = status === 429 || status === 503 ? "23" : null;
+    assert.equal(response.headers.get("retry-after"), hint);
+    const { error } = await response.json();
+    assert.equal(error.type, "upstream_error");
+    assert.equal(error.retry_after, hint ?? undefined);
+  });
+}
+
+for (const [frame, status, hint] of [
+  [{ type: "error", error: { status: 429, headers: { "Retry-After": 7 } } }, 429, "7"],
+  [{ type: "response.failed", response: {
+    error: { status_code: 503, headers: { "Retry-After": "bad" } }, headers: { "retry-after": "11" },
+  } }, 503, "11"],
+  [{ type: "response.failed", response: { status_code: 429 } }, 429, "13"],
+  [{ type: "response.failed", status_code: 400, error: { status: 429 } }, 400, null],
+  [{ type: "response.failed", status: 600, error: { status: 429 } }, 502, null],
+  [{ type: "error", error: { ...notFound.error, headers: { "Retry-After": "bad" } }, response: {
+    error: { status_code: 429, headers: { "Retry-After": 17 } }, status_code: 400, headers: { "Retry-After": 23 },
+  } }, 429, "17"],
+  [{ type: "response.failed", error: connectionLimit.error, response: { error: { status: 401 } } }, 401, null],
+  [{ type: "error", error: notFound.error, response: { error: { status: 503 } } }, 503, "13"],
+  [{ type: "error", status: 429.5, error: {}, response: { error: { status: 429 } } }, 502, null],
+] as const) {
+  for (const transport of ["http", "ws"] as const) {
+    it(`preserves nested failure status ${status} for ${frame.type} on ${transport}`, async t => {
+      const failure = { ...frame, headers: { "Retry-After": "13" } };
+      const { server, post, frames } = await fixture(t, {
+        transport, httpEvents: [failure], reply: n => n === 1 ? events(n) : [events(n)[0], failure],
+      });
+      const body = { model, prompt_cache_key: "nested", input: "hi" };
+      const id = transport === "ws" ? (await post("responses", body)).id : undefined;
+      const response = await sendNative(server, { ...body, previous_response_id: id, stream: true });
+      if (id) assert.deepEqual(frames.map(f => f.previous_response_id), [undefined, id]);
+      assert.equal(response.status, status);
+      assert.equal(response.headers.get("retry-after"), hint);
+      assert.equal((await response.json()).error.retry_after, hint ?? undefined);
+    });
+  }
+}
+
+for (const [fields, status, hint] of [
+  ['"status":429.0', 429, "17"],
+  ['"status":null,"status_code":5.03e2', 503, "17"],
+  ['"status":429.5', 502, null],
+  ['"status":true', 502, null],
+] as const) {
+  it(`handles HTTP SSE error ${fields} without coercing non-integers`, async t => {
+    const httpBody = Buffer.from(`data: {"type":"error",${fields},"headers":{"Retry-After":17.0}}\n\n`);
+    const { server } = await fixture(t, { transport: "http", httpBody });
+    const response = await sendNative(server, { model, input: "test", stream: true });
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("retry-after"), hint);
+    assert.equal((await response.json()).error.retry_after, hint ?? undefined);
+  });
+}
+
+for (const [status, fields, nested, hint] of [
+  [429, { status: 429 }, 17, "17"],
+  [503, { status: null, status_code: 503 }, "7\r\n", "23"],
+  [429, { status: 429 }, "7\0", "23"],
+  [429, { status: 429 }, "oops", "23"],
+  [429, { status: 429 }, 0.5, "23"],
+  [429, { status: 429 }, "\tWed, 21 Oct 2015 07:28:00 GMT ", "Wed, 21 Oct 2015 07:28:00 GMT"],
+  [429, { status: 429 }, "Thu, 21 Oct 2015 07:28:00 GMT", "23"],
+  [429, { status: 429 }, "Sat, 21 Oct 10000 07:28:00 GMT", "23"],
+] as const) {
+  it(`preserves HTTP SSE error ${status} with nested Retry-After ${JSON.stringify(nested)} before and after the first event`, async t => {
+    const httpEvents: Item[] = [{
+      type: "error", ...fields, headers: { "RETRY-AFTER": " \t23 " },
+      error: { message: "limited refresh-secret", headers: { "ReTrY-AfTeR": nested } },
+    }];
+    const { server } = await fixture(t, { transport: "http", httpEvents });
+    const body = { model, input: "test", stream: true };
+    const early = await sendNative(server, body);
+    assert.equal(early.status, status);
+    assert.match(early.headers.get("content-type")!, /^application\/json/);
+    assert.equal(early.headers.get("retry-after"), hint);
+    const { error } = await early.json();
+    assert.equal(error.type, "upstream_error");
+    assert.equal(error.retry_after, hint);
+    assert.doesNotMatch(error.message, /refresh-secret/);
+
+    httpEvents.unshift({ type: "response.created", response: {} });
+    const late = await sendNative(server, body);
+    assert.equal(late.status, 200);
+    const text = await late.text();
+    assert.match(text, /^event: response\.created\ndata: [^\n]+\n\nevent: error\n/);
+    assert.equal(JSON.parse(text.split("event: error\ndata: ")[1]).error.retry_after, hint);
+    assert.doesNotMatch(text, /refresh-secret/);
+  });
+}
+
+for (const phase of ["fresh", "delta", "after output"] as const) {
+  it(`classifies invalid WS UTF-8 as a protocol error without retry: ${phase}`, async t => {
+    const { server, post, frames, handshakes, posts } = await fixture(t, {
+      reply: (n, _frame, socket) => {
+        if (n !== (phase === "delta" ? 2 : 1)) return events(n);
+        if (phase === "after output") socket.send(JSON.stringify(events(n)[0]));
+        socket.send(Buffer.of(0xff), { binary: false });
+        return [];
+      },
+    });
+    const body = { model, input: "test", prompt_cache_key: "wire" };
+    const id = phase === "delta" ? (await post("responses", body)).id : undefined;
+    const response = await sendNative(server, { ...body, previous_response_id: id, stream: true });
+    assert.deepEqual(frames.map(f => f.previous_response_id), id ? [undefined, id] : [undefined]);
+    assert.equal(handshakes.length, 1);
+    assert.equal(posts.length, 0);
+    const text = await response.text();
+    assert.doesNotMatch(text, /refresh-secret|test-account/);
+    if (phase === "after output") {
+      assert.equal(response.status, 200);
+      assert.match(text, /^event: response\.created\ndata: [^\n]+\n\nevent: error\ndata: .*upstream_protocol_error/);
+    } else {
+      assert.equal(response.status, 502);
+      assert.equal(JSON.parse(text).error.type, "upstream_protocol_error");
+    }
+  });
+}
+
+it("emits response.created before invalid UTF-8 in the same HTTP SSE chunk", async t => {
+  const httpBody = Buffer.concat([
+    Buffer.from('data: {"type":"response.created","response":{}}\n\n'), Buffer.of(0xff),
+  ]);
+  const { server } = await fixture(t, { transport: "http", httpBody });
+  const response = await sendNative(server, { model, input: "test", stream: true });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type")!, /^text\/event-stream/);
+  assert.match(await response.text(), /^event: response\.created\ndata: [^\n]+\n\nevent: error\ndata: .*upstream_protocol_error/);
+});
+
+for (const [name, prefix] of [["BOM", "\uFEFF"], ["NBSP", "\u00a0"]]) {
+  it(`rejects ${name} inside an HTTP SSE data field`, async t => {
+    const httpBody = Buffer.from(`data:${prefix}{"type":"response.completed","response":{"id":"ok"}}\n\n`);
+    const { server } = await fixture(t, { transport: "http", httpBody });
+    const response = await sendNative(server, { model, input: "test", stream: true });
+    assert.equal(response.status, 502);
+    assert.equal((await response.json()).error.type, "upstream_protocol_error");
+  });
+}
+
+for (const transport of ["http", "ws"] as const) {
+  it(`reports malformed ${transport} events as JSON before streaming and SSE after the first event`, async t => {
+    const events = [{ type: "response.created", response: 7 }] as Item[];
+    const { server } = await fixture(t, { transport, reply: () => events, httpEvents: events });
+    const body = { model, input: "test", prompt_cache_key: "test-session", stream: true };
+    const early = await sendNative(server, body);
+    assert.equal(early.status, 502);
+    assert.match(early.headers.get("content-type")!, /^application\/json/);
+    assert.equal((await early.json()).error.type, "upstream_protocol_error");
+
+    events.unshift({ type: "response.queued" });
+    const late = await sendNative(server, body);
+    assert.equal(late.status, 200);
+    assert.match(late.headers.get("content-type")!, /^text\/event-stream/);
+    assert.match(await late.text(), /^event: response\.queued\ndata: [^\n]+\n\nevent: error\n/);
+  });
+}
+
+function assertIdentity(headers: IncomingHttpHeaders) {
+  assert.equal(headers[LITE_HEADER_NAME], undefined);
+  for (const name of ["session-id", "thread-id", "x-client-request-id"]) {
+    assert.equal(headers[name], media.session_header);
+  }
+}
+
+function assertNativeWire(wire: Item, input: Item[]) {
+  assert.deepEqual(wire.input, input);
+  assert.equal(wire.prompt_cache_key, mediaRequest.prompt_cache_key);
+  assert.equal(wire.store, false);
+  assert.equal(wire.stream, true);
+  assert.deepEqual(wire.include, media.include);
+  assert.deepEqual(wire.tools, [{ ...mediaRequest.tools[0], strict: false }, { type: "web_search" }]);
+  for (const name of ["max_output_tokens", "prompt_cache_retention", "truncation", "client_metadata"]) {
+    assert.ok(!Object.hasOwn(wire, name));
+  }
+}
+
+it("native media golden: derives modalities and Classic defaults from the catalog; rejects before dispatch", async t => {
+  const { server, posts, handshakes } = await fixture(t, { media: true });
+  const catalog = await (await fetch(`${urlOf(server)}/v1/models`)).json();
+  const entry = catalog.data.find((item: Item) => item.id === model);
+  assert.deepEqual(entry.input_modalities, ["text", "image", "audio"]);
+  assert.equal(entry.use_responses_lite, true);
+  assert.equal(entry.comp_hash, "revision-1");
+  const unsupported = [media.result, audioMessage].map(item => ({ model: "gpt-other", input: [item] }));
+  for (const patch of [...media.rejected, ...unsupported]) {
+    const response = await sendNative(server, { ...mediaRequest, ...patch });
+    const text = await response.text();
+    assert.equal(response.status, 400, `${JSON.stringify(patch)}: ${text}`);
+    if ("truncation" in patch) {
+      assert.equal(JSON.parse(text).error.message, "truncation is not supported by the private Codex OAuth transport");
+    }
+    assert.equal(response.headers.get(ignoredHeader), null);
+  }
+  assert.equal(handshakes.length + posts.length, 0);
+});
+
+for (const transport of ["ws", "auto"] as const) {
+  it(`native media golden: ${transport} sends only fresh input on every eligible full-history turn`, async t => {
+    const output: Item[] = structuredClone(media.output);
+    output[0].model = model;
+    const { server, frames, handshakes, posts } = await fixture(t, {
+      media: true, transport,
+      reply: n => n === 1 ? [
+        ...output.map((item, output_index) => ({ type: "response.output_item.done", output_index, item })).reverse(),
+        { type: "response.completed", response: { id: "resp_1" } },
+      ] : events(n).slice(-1),
+    });
+    const input: Item[] = [...mediaRequest.input];
+    const next = { type: "message", role: "user", content: [{ type: "input_text", text: "again" }] };
+    const turns = [
+      { hints: { ...media.hints, include: undefined }, header: media.ignored, delta: media.normalized },
+      { hints: { ...media.hints, include: ["reasoning.encrypted_content"] }, header: media.ignored, delta: [media.result] },
+      { hints: { truncation: "disabled" }, header: null, delta: [next] },
+      { hints: { max_output_tokens: Number.MAX_SAFE_INTEGER, truncation: null }, header: "max_output_tokens", delta: [next] },
+      { hints: { prompt_cache_retention: "24h" }, header: "prompt_cache_retention", delta: [next] },
+    ];
+    for (const [i, { hints, header, delta }] of turns.entries()) {
+      if (i) input.push(...delta);
+      const stream = i === 1;
+      const response = await sendNative(server, { ...mediaRequest, input, stream, ...hints });
+      const text = await response.text();
+      assert.equal(response.status, 200, text);
+      assert.equal(response.headers.get(ignoredHeader), header);
+      const completed = stream
+        ? JSON.parse(text.split("\n").filter(line => line.startsWith("data: ")).at(-1)!.slice(6)).response
+        : JSON.parse(text);
+      if (!i) {
+        assert.deepEqual(completed.output, output);
+        if (transport === "auto") delete completed.output[0].model;
+      }
+      input.push(...completed.output);
+      assertNativeWire(frames[i], delta);
+      assert.equal(frames[i].previous_response_id, i ? `resp_${i}` : undefined);
+      if (i >= 2) assert.ok(!JSON.stringify(frames[i]).includes("input_audio"));
+    }
+    assert.equal(frames.length, turns.length);
+    assert.equal(handshakes.length, 1);
+    assertIdentity(handshakes[0]);
+    assert.equal(posts.length, 0);
+  });
+}
+
+for (const transport of ["http", "auto"] as const) {
+  it(`native media golden: ${transport} mode keeps full replay and cache identity on HTTP`, async t => {
+    const { server, posts, postHeaders, handshakes } = await fixture(t, { media: true, transport, refuse: [426] });
+    const input = [...media.normalized, ...media.output, media.result, audioMessage];
+    assert.deepEqual(normalizeNativeResponsesInput(normalizeNativeResponsesInput(input)), input);
+    const response = await sendNative(server, { ...mediaRequest, input, ...media.hints, ...media.accepted });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    assert.equal(JSON.parse(text).object, "response");
+    assert.deepEqual(posts[0].tool_choice, { type: "web_search" });
+    assert.ok(!Object.hasOwn(posts[0], "instructions"));
+    assert.equal(response.headers.get(ignoredHeader), media.ignored);
+    assert.equal(handshakes.length, transport === "auto" ? 1 : 0);
+    if (transport === "auto") assertIdentity(handshakes[0]);
+    assert.equal(posts.length, 1);
+    assertIdentity(postHeaders[0]);
+    assertNativeWire(posts[0], input);
+    assert.ok(!Object.hasOwn(posts[0], "previous_response_id"));
+  });
+}
+
+for (const status of [401, 503]) {
+  it(`does not resend a delta on ${status} even when the error names previous_response_id`, async t => {
+    const { provider, frames, posts } = await fixture(t, {
+      reply: n => n === 2 ? [{
+        type: "error", status, error: { param: "previous_response_id", message: "request failed" },
+      }] : events(n),
+    });
+    const { id } = await provider.createResponse(request);
+    await assert.rejects(provider.createResponse({ ...request, previousResponseId: String(id) }), { status });
+    assert.deepEqual(frames.map(frame => frame.previous_response_id), [undefined, id]);
+    assert.equal(posts.length, 0);
+  });
+}
+
+it("does not commit an invalid completed-only native output to local or WS history", async t => {
+  const { provider, frames } = await fixture(t, {
+    reply: n => events(n, [{ type: "web_search_call", id: "ws_bad", action: null }]).slice(-1),
+  });
+  await assert.rejects(provider.createResponse(request), /action/);
+  await assert.rejects(provider.createResponse({ ...request, previousResponseId: "resp_1" }), /unknown/);
+  assert.equal(frames.length, 1);
+});
+
+it("commits the same indexed reasoning history for local chains and full replay", async t => {
+  const output = [{ ...reasoning, model }, media.output[1]];
+  const { provider, frames } = await fixture(t, {
+    reply: n => n === 1 ? [
+      { type: "response.output_item.done", output_index: 1, item: output[1] },
+      { type: "response.output_item.done", output_index: 0, item: reasoning },
+      { type: "response.completed", response: { id: "resp_1", output } },
+    ] : events(n),
+  });
+  const first = await provider.createResponse({ ...request, input: "hello" });
+  assert.deepEqual(first.output, output);
+  await provider.createResponse({ ...request, input: "next", previousResponseId: "resp_1", instructions: "changed" });
+  assert.deepEqual(frames[1].input, [
+    ...frames[0].input, reasoning, media.output[1], ...normalizeNativeResponsesInput("next"),
+  ]);
+});
+
+it("matches the wire prefix while carrying an input-only reasoning hint across WS turns", async t => {
+  const { source, target, output } = media.cross_model;
+  const { user, wire_reasoning } = media.unverified_hint;
+  const { provider, frames } = await fixture(t, {
+    reply: n => events(n, n === 2 ? [{ ...reasoning, model: source }] : []),
+  });
+  const opts = { model: source, promptCacheKey: mediaRequest.prompt_cache_key };
+  const first = await provider.createResponse({ ...opts, input: [user, output[0]] });
+  assert.deepEqual(first.output, []);
+  assert.deepEqual(frames[0].input, [user, wire_reasoning]);
+  const second = await provider.createResponse({ ...opts, previousResponseId: String(first.id), input: [] });
+  const third = await provider.createResponse({ ...opts, previousResponseId: String(second.id), input: "next" });
+  assert.deepEqual(frames[1].input, []);
+  assert.deepEqual(frames[2].input, normalizeNativeResponsesInput("next"));
+  await provider.createResponse({ ...opts, model: target, previousResponseId: String(third.id), input: [] });
+  assert.deepEqual(frames.map(frame => frame.previous_response_id), [undefined, first.id, second.id, undefined]);
+  assert.deepEqual(frames[3].input, [user, ...normalizeNativeResponsesInput("next")]);
+});
+
+it("uses the same encrypted reasoning prefix after a model switch for local and full replay", async t => {
+  const { source, target, output, expected } = media.cross_model;
+  const { provider, frames, handshakes } = await fixture(t, { reply: n => events(n, n === 1 ? output : []) });
+  const clientMetadata = { session_id: mediaRequest.prompt_cache_key, thread_id: media.thread_id };
+  const first = await provider.createResponse({ model: source, input: "first", clientMetadata });
+  const options = { model: target, clientMetadata };
+  await provider.createResponse({ ...options, previousResponseId: String(first.id), input: [] });
+  assert.deepEqual(first.output, output);
+  assert.ok(Array.isArray(first.output));
+  await provider.createResponse({ ...options, input: [...frames[0].input, ...first.output], instructions: "full" });
+  assert.deepEqual(frames[1].input, [...frames[0].input, ...expected]);
+  assert.deepEqual(frames[2].input, frames[1].input);
+  assert.ok(frames.every(frame => frame.prompt_cache_key === clientMetadata.session_id));
+  assert.equal(handshakes.length, 1);
+  assert.equal(handshakes[0]["session-id"], media.session_header);
+  assert.equal(handshakes[0]["thread-id"], media.thread_header);
+  assert.equal(handshakes[0]["x-client-request-id"], media.thread_header);
+});
+
+for (const [hinted, lateVerification] of [[false, false], [true, false], [false, true], [true, true]]) {
+  for (const byId of [true, false]) {
+    const reason = lateVerification ? "late verification" : "model return";
+    const origin = hinted ? "input hint" : "verified output";
+    it(`resends ${origin} on ${reason} via ${byId ? "previous_response_id" : "full replay"}`, async t => {
+      const { source, target } = media.cross_model;
+      const { input, next, output, filtered, restored } = media.multi_hop;
+      const outputs = [hinted ? [] : input.slice(1), output];
+      if (lateVerification) outputs.push(restored.slice(1, 3));
+      const { provider, frames, handshakes } = await fixture(t, {
+        reply: n => events(n, outputs[n - 1] ?? []),
+      });
+      const promptCacheKey = mediaRequest.prompt_cache_key;
+      const first = await provider.createResponse({
+        model: source, promptCacheKey, input: hinted ? input : input.slice(0, 1),
+      });
+      const second = await provider.createResponse({
+        model: target, promptCacheKey, previousResponseId: String(first.id), input: next,
+      });
+      assert.deepEqual(frames[1].input, filtered);
+      if (lateVerification) {
+        // Verify on a separate socket without changing the second turn's prefix.
+        await provider.createResponse({ model: target, promptCacheKey: "other", input: "verify" });
+      }
+      const opts = { model: lateVerification ? target : source, promptCacheKey };
+      const third = await provider.createResponse({
+        ...opts, ...(byId ? { previousResponseId: String(second.id), input: [] } : { input: [...input, ...next, ...output] }),
+      });
+      assert.equal(frames.at(-1)!.previous_response_id, undefined);
+      assert.deepEqual(frames.at(-1)!.input, restored);
+      await provider.createResponse({ ...opts, previousResponseId: String(third.id), input: [] });
+      assert.equal(frames.at(-1)!.previous_response_id, third.id);
+      assert.deepEqual(frames.at(-1)!.input, []);
+      assert.equal(handshakes.length, lateVerification ? 2 : 1);
+    });
+  }
+}
+
+it("normalizes both native function selections to the same wire choice", async t => {
+  const { server, posts } = await fixture(t, { media: true, transport: "http" });
+  for (const tool_choice of media.function_choices) {
+    const response = await sendNative(server, { ...mediaRequest, tool_choice });
+    assert.equal(response.status, 200, await response.text());
+    assert.deepEqual(posts.at(-1)!.tool_choice, media.function_choices[0]);
+  }
+});
+
+for (const transport of ["http", "ws"] as const) {
+  it(`${transport} hashes only session headers for keys with outer spaces`, async t => {
+    const { provider, posts, postHeaders, frames, handshakes } = await fixture(t, { transport });
+    const headers = transport === "http" ? postHeaders : handshakes;
+    const bodies = transport === "http" ? posts : frames;
+    const leading = "c2e607dfefcd240c8da0eb926af358f652494d565004ab9df90b97aa0c1e0f8a";
+    const trailing = "d40dbf3e4a069460b5b3a13bd71a538e7e3dd92d522717d557734bbda07051fb";
+    await provider.createResponse({ model, input: "hi", promptCacheKey: " key" });
+    await provider.createResponse({ model, input: "hi", clientMetadata: { session_id: "key ", thread_id: " key" } });
+    assert.deepEqual(bodies.map(b => b.prompt_cache_key), [" key", "key "]);
+    assert.deepEqual(headers.map(h => h["session-id"]), [leading, trailing]);
+    assert.deepEqual(headers.map(h => h["thread-id"]), [leading, leading]);
+    assert.deepEqual(headers.map(h => h["x-client-request-id"]), [leading, leading]);
+  });
+}
+
+it("keeps Unicode-only identifiers in metadata and derives their session headers", async t => {
+  const { server, frames, handshakes } = await fixture(t, { media: true });
+  const response = await sendNative(server, { ...mediaRequest, ...media.unicode_session });
+  assert.equal(response.status, 200, await response.text());
+  assert.equal(frames[0].prompt_cache_key, media.unicode_session.prompt_cache_key);
+  const include = frames[0].include;
+  assert.ok(Array.isArray(include));
+  for (const entry of media.unicode_session.include) assert.ok(include.includes(entry));
+  for (const [key, value] of Object.entries(media.unicode_headers)) assert.equal(handshakes[0][key], value);
+});
+
+it("continues after JSON round trips normalize signed zero in both input and output", async t => {
+  const { provider, frames } = await fixture(t, {
+    reply: (n, _frame, socket) => {
+      if (n !== 1) return events(n);
+      // Send a raw frame so JSON.stringify cannot normalize the upstream -0.0 first.
+      socket.send(`{"type":"response.completed","response":{"id":"resp_1","output":[
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok","logprobs":[-0.0]}]}
+      ]}}`);
+      return [];
+    },
+  });
+  const input = [media.valid_stream[2].item];
+  const first = await provider.createResponse({ ...request, input });
+  assert.ok(Array.isArray(first.output));
+  const replay = JSON.parse(JSON.stringify([...input, ...first.output]));
+  const next = normalizeNativeResponsesInput("next");
+  await provider.createResponse({ ...request, input: [...replay, ...next] });
+  assert.equal(frames[1].previous_response_id, first.id);
+  assert.deepEqual(frames[1].input, next);
+});
+
+it("only ignores omitted assistant decorations when matching a WebSocket continuation", async t => {
+  const original = media.output[2];
+  const { provider, frames } = await fixture(t, { reply: n => events(n, [original]) });
+  const options = { model, input: "first", promptCacheKey: mediaRequest.prompt_cache_key };
+  const prefix = normalizeNativeResponsesInput(options.input);
+  const next = normalizeNativeResponsesInput("next");
+  const { phase, internal_chat_message_metadata_passthrough } = original;
+  const bare = {
+    type: "message", role: "assistant", phase, internal_chat_message_metadata_passthrough,
+    content: [{ type: "output_text", text: "Checking." }],
+  };
+  for (const patch of [{}, ...media.replay_edits]) {
+    const first = await provider.createResponse(options);
+    const input = [...prefix, { ...bare, ...patch }, ...next];
+    await provider.createResponse({ ...options, input });
+    const frame = frames.at(-1)!;
+    const edited = Object.keys(patch).length > 0;
+    assert.equal(frame.previous_response_id, edited ? undefined : first.id);
+    assert.deepEqual(frame.input, edited ? input : next);
+  }
+});
+
+for (const field of ["phase", "internal_chat_message_metadata_passthrough"]) {
+  it(`sends full history when native replay omits assistant ${field}`, async t => {
+    const original = media.output[2];
+    const { provider, frames } = await fixture(t, { reply: n => events(n, [original]) });
+    const replay: Item = { ...original };
+    delete replay[field];
+    const input = [...normalizeNativeResponsesInput("first"), replay, ...normalizeNativeResponsesInput("next")];
+    await provider.createResponse({ ...request, input: "first" });
+    await provider.createResponse({ ...request, input });
+    assert.equal(frames[1].previous_response_id, undefined);
+    assert.deepEqual(frames[1].input, input);
+  });
+}
+
+it("does not commit malformed, incomplete, or conflicting output to local or WS history", async t => {
+  const { provider, frames, handshakes } = await fixture(t, {
+    reply: n => media.invalid_streams[n - 1],
+  });
+  for (const stream of media.invalid_streams) {
+    const previousResponseId = stream.at(-1).response.id;
+    await assert.rejects(provider.createResponse(request), ChatGPTOAuthProtocolError, previousResponseId);
+    const expected = previousResponseId === previousResponseId.trim() ? /unknown/ : /previous_response_id must/;
+    await assert.rejects(provider.createResponse({ ...request, previousResponseId }), expected);
+  }
+  assert.equal(frames.length, media.invalid_streams.length);
+  assert.equal(handshakes.length, frames.length);
+  assert.ok(frames.every(frame => frame.previous_response_id === undefined));
 });

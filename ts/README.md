@@ -62,6 +62,14 @@ For configuration, supported endpoints, model behavior, and examples, see the [c
 
 `/v1/messages`, `/v1/messages/count_tokens`, and `/v1/messages/compact` accept Anthropic-shaped requests from any client. No Claude Code header is required. `max_tokens` and validated ephemeral `cache_control` are compatibility hints; Codex OAuth does not expose the matching output cap or cache TTL/breakpoints.
 
+## Native Responses (v1.2.0)
+
+`POST /v1/responses` alone accepts two SDK hints: a positive safe integer `max_output_tokens` and `prompt_cache_retention: "24h"`. The proxy lists supplied names in that order in `x-codex-as-api-ignored-fields` for JSON and SSE; neither hint is forwarded or enforced. Invalid values (including `null`), `store: true`, `temperature`, `max_tokens`, and `max_completion_tokens` return 400.
+
+Append completed `output` unchanged before new input: keep `web_search_call`, assistant `phase`, reasoning summaries and ciphertext, and function IDs and arguments. A matching `function_call_output.output` array preserves ordered `input_text`, `input_image.image_url` and `input_audio.audio_url` (flat WAV data URI) parts. Check `GET /v1/models` for `input_modalities`, `comp_hash` and `use_responses_lite`. Set `responses_lite: false` for Classic; Lite rejects hosted search and explicit image detail including `auto`.
+
+With `store: false`, `codex_metadata: false` and no metadata overrides, reuse a stable `prompt_cache_key` to populate `session-id`, `thread-id` and `x-client-request-id`. Eligible turns on the same socket send only `previous_response_id` and new input; HTTP and upgrade fallback retain the identity and send full history. A cache hit is not guaranteed.
+
 ## Identifier and cache behavior
 
 | Input | `/v1/chat/completions` | `/v1/messages` |

@@ -1,6 +1,9 @@
 import { describe, it } from "node:test";
 import * as assert from "node:assert/strict";
+import { getEventListeners, once } from "node:events";
+import { WebSocketServer } from "ws";
 import * as fs from "node:fs";
+import { Session } from "node:inspector";
 import * as os from "node:os";
 import * as path from "node:path";
 import { MessageRole } from "../messages.js";
@@ -806,8 +809,8 @@ describe("ChatGPTOAuthProvider payload", () => {
     assert.deepEqual(payload.tools, [{ type: "web_search", external_web_access: true }]);
     assert.deepEqual(payload.tool_choice, { type: "web_search" });
     assert.deepEqual(payload.include, [
-      "web_search_call.action.sources",
       "reasoning.encrypted_content",
+      "web_search_call.action.sources",
     ]);
   });
 
@@ -1642,6 +1645,291 @@ describe("Responses stream completion", () => {
     }
   });
 
+  for (const paused of [true, false]) {
+    it(`does not wait for source cancellation on abort while ${paused ? "paused" : "reading"}`, async t => {
+      const authJsonPath = writeAuthFile();
+      t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+      const provider = testProvider({ authJsonPath, transport: "http" });
+      let rejectCancel!: (error: Error) => void;
+      const body = new ReadableStream({
+        start(c) { c.enqueue(Buffer.from('data: {"type":"response.queued"}\n\n')); },
+        cancel() { return new Promise<void>((_, reject) => { rejectCancel = reject; }); },
+      });
+      t.mock.method(globalThis, "fetch", async () => new Response(body));
+      const controller = new AbortController();
+      const stream = await provider.createResponsesStream({ input: "hello", signal: controller.signal });
+      assert.equal((await stream.next()).value.type, "response.queued");
+      const pending = paused ? undefined : stream.next();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      controller.abort();
+      const rejected = assert.rejects(pending ?? stream.next(), { name: "AbortError" });
+      const immediate = await Promise.race([
+        rejected.then(() => true), new Promise<boolean>(resolve => setImmediate(() => resolve(false))),
+      ]);
+      rejectCancel(new Error("late cancel rejection"));
+      await rejected;
+      assert.equal(body.locked, false);
+      assert.ok(immediate);
+    });
+  }
+
+  for (const action of ["return", "throw"]) {
+    it(`releases paused stream pins and abort listener immediately on ${action}`, async t => {
+      const authJsonPath = writeAuthFile();
+      t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+      const provider = testProvider({ authJsonPath, transport: "http" });
+      const store = provider["responseChains"];
+      const prepared = preparedForTest();
+      store.commit(prepared, "A", store.resolve([], undefined, prepared), [
+        { type: "reasoning", encrypted_content: "shared", summary: [] },
+      ]);
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const body = new ReadableStream({
+        start(c) { c.enqueue(Buffer.from('data: {"type":"response.queued"}\n\n')); },
+        cancel() { return gate; },
+      });
+      t.mock.method(globalThis, "fetch", async () => new Response(body));
+      const { signal } = new AbortController();
+      const stream = await provider.createResponsesStream({ input: "hello", previousResponseId: "A", signal });
+      assert.equal((await stream.next()).value.type, "response.queued");
+      const entry = [...store["reasoning"].values()][0];
+      const state = () => [entry.inFlight, getEventListeners(signal, "abort").length];
+      assert.deepEqual(state(), [1, 1]);
+      const closing = action === "return" ? stream.return(undefined) : stream.throw(new Error("stopped"));
+      const immediate = state();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const cancelling = state();
+      release();
+      if (action === "return") await closing;
+      else await assert.rejects(closing, /stopped/);
+      assert.deepEqual(immediate, [0, 0]);
+      assert.deepEqual(cancelling, [0, 0]);
+    });
+  }
+
+  for (const operation of ["return", "next", "createResponse"]) {
+    it(`releases ${operation} on late abort during source cancellation`, async t => {
+      const authJsonPath = writeAuthFile();
+      t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+      const provider = testProvider({ authJsonPath, transport: "http" });
+      const controller = new AbortController();
+      const opts = { input: "hello", signal: controller.signal };
+      let started!: () => void;
+      const cancelling = new Promise<void>(resolve => { started = resolve; });
+      let rejectCancel!: (error: Error) => void;
+      const body = new ReadableStream({
+        start(c) {
+          c.enqueue(Buffer.from(operation === "next" ? 'data: {bad}\n\n'
+            : 'data: {"type":"response.completed","response":{"id":"ok"}}\n\n'));
+        },
+        cancel() {
+          started();
+          return new Promise<void>((_, reject) => { rejectCancel = reject; });
+        },
+      });
+      t.mock.method(globalThis, "fetch", async () => new Response(body));
+      const aborted = (error: unknown) => error === opts.signal.reason;
+      const pending = (async () => {
+        if (operation === "createResponse") {
+          await assert.rejects(provider.createResponse(opts), aborted);
+        } else {
+          const stream = await provider.createResponsesStream(opts);
+          if (operation === "next") await assert.rejects(stream.next(), ChatGPTOAuthProtocolError);
+          else {
+            await assert.rejects(stream.next(), aborted);
+            assert.ok((await stream.return(undefined)).done);
+          }
+        }
+      })();
+      await cancelling;
+      assert.equal(body.locked, false);
+      controller.abort();
+      const immediate = await Promise.race([
+        pending.then(() => true), new Promise<boolean>(resolve => setImmediate(() => resolve(false))),
+      ]);
+      rejectCancel(new Error("late cancel rejection"));
+      assert.ok(immediate);
+      assert.equal(provider["responseChains"]["chains"].size, 0);
+      assert.equal(getEventListeners(opts.signal, "abort").length, 0);
+    });
+  }
+
+  it("uses a strong abort relay for an active HTTP request", async t => {
+    const authJsonPath = writeAuthFile();
+    t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+    const provider = testProvider({ authJsonPath, transport: "http" });
+    const body = 'data: {"type":"response.completed","response":{"id":"ok"}}\n\n';
+    t.mock.method(globalThis, "fetch", async () => new Response(body));
+    const weak = t.mock.method(globalThis, "WeakRef");
+    await provider.createResponse({ input: "hello" });
+    assert.ok(!weak.mock.calls.some(call => call.arguments[0] instanceof AbortController));
+  });
+
+  for (const transport of ["http", "ws"] as const) for (const api of ["chat", "responses"]) {
+    it(`checks abort only once per synchronous ${api} event segment over ${transport}`, async t => {
+      const authJsonPath = writeAuthFile();
+      t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+      const item = { type: "reasoning", encrypted_content: "s", summary: [{ type: "summary_text", text: "ok" }] };
+      const events = [
+        { type: "response.output_item.done", item },
+        { type: "response.completed", response: { id: "ok", output: [item], usage: testUsage() } },
+      ].map(event => JSON.stringify(event));
+      let baseUrl: string | undefined;
+      let connections = 0;
+      if (transport === "ws") {
+        const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+        await once(server, "listening");
+        t.after(() => { server.close(); });
+        const address = server.address();
+        assert.ok(address && typeof address === "object");
+        baseUrl = `http://127.0.0.1:${address.port}`;
+        server.on("connection", socket => {
+          connections++;
+          socket.on("message", () => events.forEach(event => socket.send(event)));
+        });
+      } else {
+        const body = events.map(event => `data: ${event}\n\n`).join("");
+        t.mock.method(globalThis, "fetch", async () => new Response(body));
+      }
+      const provider = testProvider({ authJsonPath, transport, baseUrl });
+      t.after(() => provider.close());
+      const checked = new Set<AbortSignal>();
+      let duplicates = 0;
+      const check = AbortSignal.prototype.throwIfAborted;
+      t.mock.method(AbortSignal.prototype, "throwIfAborted", function (this: AbortSignal) {
+        if (checked.has(this)) duplicates++;
+        checked.add(this);
+        queueMicrotask(() => checked.delete(this));
+        check.call(this);
+      });
+      const promptCacheKey = "same-session";
+      const turn = () => api === "chat" ? provider.chat(providerMessages(), { promptCacheKey })
+        : provider.createResponse({ input: "hello", promptCacheKey });
+      await turn();
+      if (transport === "ws") {
+        await turn();
+        assert.equal(connections, 1);
+      }
+      assert.equal(duplicates, 0);
+    });
+  }
+
+  it("preserves caller abort during a stalled upstream error body", async t => {
+    const authJsonPath = writeAuthFile();
+    t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+    const provider = testProvider({ authJsonPath, transport: "http" });
+    const controller = new AbortController();
+    const reason = new Error("caller stopped reading");
+    t.mock.method(globalThis, "fetch", async (_url: string, { signal }: RequestInit) => new Response(
+      new ReadableStream({
+        start(c) { signal!.addEventListener("abort", () => c.error(new Error("read failed"))); },
+        pull() { controller.abort(reason); },
+      }, { highWaterMark: 0 }), { status: 429 },
+    ));
+    await assert.rejects(provider.createResponse({ input: "hello", signal: controller.signal }), err => err === reason);
+  });
+
+  it("unlocks the reader and detaches abort even when SSE cancellation fails", async t => {
+    const authJsonPath = writeAuthFile();
+    t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+    const provider = testProvider({ authJsonPath, transport: "http" });
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from('data: {"type":"response.created","response":{"id":"r"}}\n\n'));
+      },
+      cancel() { throw new Error("cleanup failed"); },
+    });
+    t.mock.method(globalThis, "fetch", async () => new Response(body));
+    const { signal } = new AbortController();
+    const stream = await provider.createResponsesStream({ input: "hello", signal });
+    assert.equal((await stream.next()).value.type, "response.created");
+    await assert.rejects(stream.return(undefined), /stream cancellation failed/);
+    assert.deepEqual([body.locked, getEventListeners(signal, "abort").length], [false, 0]);
+  });
+
+  for (const api of ["responses", "chat"]) {
+    it(`discards ${api} completion on reader cancellation failure`, async t => {
+      const authJsonPath = writeAuthFile();
+      t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+      const provider = testProvider({ authJsonPath, transport: "http" });
+      const output = [{ type: "reasoning", summary: [], encrypted_content: "unseen" }];
+      const events = [
+        { type: "response.output_item.done", item: output[0] },
+        { type: "response.completed", response: { id: "late", output, usage: testUsage() } },
+      ];
+      const body = new ReadableStream({
+        start(c) { c.enqueue(Buffer.from(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""))); },
+        cancel() { throw new Error("cleanup failed"); },
+      });
+      t.mock.method(globalThis, "fetch", async () => new Response(body));
+      await assert.rejects(api === "responses" ? provider.createResponse({ input: "hello" })
+        : provider.chat(providerMessages()), { name: ChatGPTOAuthProtocolError.name, message: /stream cancellation failed/ });
+      assert.equal(body.locked, false);
+      assert.equal(provider["responseChains"]["chains"].size, 0);
+      assert.equal(provider["responseChains"]["reasoning"].size, 0);
+    });
+
+    it(`rejects ${api} completion when an abort microtask runs after validation`, async () => {
+      const provider = testProvider({ transport: "http" });
+      const controller = new AbortController();
+      const { signal } = controller;
+      provider["postSSE"] = async function* () {
+        yield {
+          type: "response.completed",
+          get sequence_number() {
+            queueMicrotask(() => controller.abort());
+            return 0;
+          },
+          response: { id: "late", usage: testUsage(), output: [
+            { type: "reasoning", summary: [], encrypted_content: "cancelled" },
+          ] },
+        };
+      };
+      const stream = api === "responses"
+        ? await provider.createResponsesStream({ input: "hello", signal })
+        : await provider.createChatStream(providerMessages(), { signal });
+      await assert.rejects(stream.next(), err => err === signal.reason);
+      assert.equal(provider["responseChains"]["chains"].size, 0);
+      assert.equal(provider["responseChains"]["reasoning"].size, 0);
+    });
+
+    it(`aborts ${api} before dispatching or committing another SSE frame from the same chunk`, async t => {
+      const authJsonPath = writeAuthFile();
+      t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+      const provider = testProvider({ authJsonPath, transport: "http" });
+      const output = [
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "first" }] },
+        { type: "reasoning", summary: [], encrypted_content: "cancelled" },
+      ];
+      const events = [
+        { type: "response.created", response: { id: "aborted" } },
+        { type: "response.output_text.delta", delta: "first" },
+        ...output.map(item => ({ type: "response.output_item.done", item })),
+        { type: "response.completed", response: { id: "aborted", output, usage: testUsage() } },
+      ];
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(Buffer.from(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")));
+        },
+        cancel() { throw new Error("cleanup failed"); },
+      });
+      t.mock.method(globalThis, "fetch", async () => new Response(body));
+      const controller = new AbortController();
+      const { signal } = controller;
+      const stream = api === "responses"
+        ? await provider.createResponsesStream({ input: "hello", signal })
+        : await provider.createChatStream(providerMessages(), { signal });
+      assert.equal((await stream.next()).value.type, api === "responses" ? "response.created" : "content");
+      controller.abort();
+      await assert.rejects(stream.next(), err => err === signal.reason);
+      assert.equal(body.locked, false);
+      assert.equal(getEventListeners(signal, "abort").length, 0);
+      assert.equal(provider["responseChains"]["chains"].size, 0);
+      assert.equal(provider["responseChains"]["reasoning"].size, 0);
+    });
+  }
+
   it("renders text and tool output from authoritative output_item.done items", async () => {
     const provider = testProvider();
     const output = [
@@ -2056,7 +2344,7 @@ describe("Responses stream completion", () => {
       };
       yield {
         type: "response.reasoning_summary_text.done",
-        item_id: "",
+        item_id: "rs_1",
         text: "",
         summary_index: 2,
       };
@@ -2415,6 +2703,70 @@ describe("Responses stream completion", () => {
         && error.status === 502
         && error.message === "OpenAI protocol response error: quota denied",
     );
+  });
+
+  it("trims only HTTP OWS from direct Retry-After headers", () => {
+    assert.equal(new ChatGPTOAuthUpstreamError(429, "limited", "\t 17 \t").retryAfter, "17");
+    assert.equal(new ChatGPTOAuthUpstreamError(503, "busy", "17\r\n").retryAfter, undefined);
+  });
+
+  it("accepts only exact Retry-After IMF-fixdate or ASCII seconds", () => {
+    const cases = JSON.parse(fs.readFileSync(new URL("../../../tests/fixtures/retry-after.json", import.meta.url), "utf8"));
+    for (const value of cases.valid) {
+      assert.equal(new ChatGPTOAuthUpstreamError(429, "busy", `\t${value} `).retryAfter, value);
+    }
+    for (const value of cases.invalid) {
+      assert.equal(new ChatGPTOAuthUpstreamError(503, "busy", value).retryAfter, undefined, value);
+    }
+  });
+
+  it("dispatches trailing CR without another read on an open SSE stream", async t => {
+    const authJsonPath = writeAuthFile();
+    t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+    const provider = testProvider({ authJsonPath });
+    t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from('data: {"type":"response.completed","response":{"id":"ok"}}\r\r'));
+      },
+      pull() { assert.fail("read past a complete block"); },
+    }, { highWaterMark: 0 })));
+    assert.equal((await provider.createResponse({ input: "test" })).id, "ok");
+  });
+
+  it("handles HTTP SSE line endings across byte boundaries", async t => {
+    const authJsonPath = writeAuthFile();
+    t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+    const provider = testProvider({ authJsonPath });
+    let body: Uint8Array[];
+    t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+      start(controller) {
+        for (const chunk of body) controller.enqueue(chunk);
+        controller.close();
+      },
+    })));
+    for (const separator of ["\n\n", "\r\n\r\n", "\r\r", "\n\r\r\n"]) {
+      const bytes = Buffer.from('data: {"type":"response.queued"}' + separator
+        + 'data: {"type":"response.completed",\r\ndata: "response":{"id":"ok"}}\r');
+      for (body of [[bytes], Array.from(bytes, byte => Uint8Array.of(byte))]) {
+        const events = [];
+        for await (const event of await provider.createResponsesStream({ input: "test" })) events.push(event.type);
+        assert.deepEqual(events, ["response.queued", "response.completed"]);
+      }
+    }
+  });
+
+  it("strips only the leading UTF-8 BOM from HTTP SSE", async t => {
+    const authJsonPath = writeAuthFile();
+    t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+    const provider = testProvider({ authJsonPath });
+    const completed = 'data: {"type":"response.completed","response":{"id":"ok"}}';
+    let body = `\uFEFF${completed}`;
+    t.mock.method(globalThis, "fetch", async () => new Response(body));
+    assert.equal((await provider.createResponse({ input: "test" })).id, "ok");
+    body = `\n\uFEFFdata: invalid\n\n${completed}`;
+    assert.equal((await provider.createResponse({ input: "test" })).id, "ok");
+    body = `\uFEFFdata: invalid\n\n${completed}`;
+    await assert.rejects(provider.createResponse({ input: "test" }), ChatGPTOAuthProtocolError);
   });
 
   it("redacts credential values from parsed and malformed upstream SSE events", async () => {
@@ -4999,8 +5351,17 @@ describe("Codex session headers (prompt cache routing)", () => {
     );
     assert.deepEqual(codexSessionHeaders({}), {});
     assert.deepEqual(codexSessionHeaders({ prompt_cache_key: "   " }), {});
-    assert.deepEqual(codexSessionHeaders({ prompt_cache_key: "a\r\nInjected: 1" }), {});
-    assert.deepEqual(codexSessionHeaders({ client_metadata: { session_id: "s", thread_id: "t\nx" } }), {});
+  });
+
+  it("rejects control characters at each direct provider entry point", async () => {
+    const provider = testProvider();
+    const invalid = { promptCacheKey: "a\r\nInjected: 1" };
+    for (const options of [invalid, { clientMetadata: { session_id: "x\0y" } }, { clientMetadata: { thread_id: "x\x7fy" } }]) {
+      await assert.rejects(provider.chat(providerMessages(), options), ChatGPTOAuthInvalidRequestError);
+      await assert.rejects(provider.createResponse({ input: "test", ...options }), ChatGPTOAuthInvalidRequestError);
+      await assert.rejects(provider.compactResponses({ input: "test", ...options }), ChatGPTOAuthInvalidRequestError);
+    }
+    await assert.rejects(provider.compactMessages(providerMessages(), invalid), ChatGPTOAuthInvalidRequestError);
   });
 
   it("sends the session headers on the streamed and compact Responses requests only when a key exists", async () => {
@@ -5036,6 +5397,537 @@ describe("Codex session headers (prompt cache routing)", () => {
 });
 
 describe("Native /v1/responses parity", () => {
+  const { valid_stream, chain_eviction, cross_model, unverified_hint, late_verification } = JSON.parse(fs.readFileSync(
+    new URL("../../../tests/fixtures/native-responses-media.json", import.meta.url), "utf8",
+  ));
+
+  it("never commits invalid native event fields or completed envelopes", async () => {
+    const provider = testProvider();
+    const completed = { type: "response.completed", response: { id: "rejected" } };
+    const invalid: Record<string, unknown>[] = [
+      { type: "response.created", response: {}, item_id: "" },
+      { type: "response.queued", sequence_number: false },
+      { type: "response.queued", sequence_number: -1 },
+      { type: "response.queued", sequence_number: 2 ** 53 },
+      { type: "response.output_text.delta", delta: "ok", logprobs: false },
+      { type: "response.output_text.done", text: "ok", logprobs: {} },
+      { type: "response.function_call_arguments.done", name: false },
+      { type: "response.function_call_arguments.done", name: "" },
+      { type: "response.output_item.done", item: { type: "reasoning", summary: [] }, item_id: 42 },
+      { type: "response.content_part.added", part: { type: "output_text", text: "" }, item_id: "" },
+      { type: "response.output_text.delta", delta: "ok", item_id: false },
+      { type: "response.web_search_call.completed", item_id: "" },
+      { type: "response.output_text.delta" },
+      { type: "response.function_call_arguments.delta" },
+      { type: "response.function_call_arguments.delta", delta: 42 },
+      { type: "response.reasoning_summary_text.delta", summary_index: 0, delta: null },
+      { type: "response.reasoning_text.delta", content_index: 0, delta: false },
+      { type: "response.output_text.done" },
+      { type: "response.output_text.done", text: null },
+      { type: "response.reasoning_text.done", text: 42 },
+      { type: "response.reasoning_summary_text.done", summary_index: 0, item_id: "r" },
+      { type: "response.reasoning_summary_text.done", summary_index: 0, item_id: " ", text: "ok" },
+      { type: "response.function_call_arguments.done", arguments: {} },
+      { type: "response.image_generation_call.partial_image", partial_image_b64: [] },
+      { type: "response.in_progress", response: [] },
+      { type: "response.queued", response: false },
+      { ...completed, item_id: "" },
+    ];
+    const envelopes: Record<string, unknown>[] = [
+      { object: false }, { object: "chat" }, { model: 42 }, { model: "" }, { status: null },
+      { error: {} }, { incomplete_details: {} }, { output_text: false },
+    ];
+    for (const space of " \t\n\r\v\f") {
+      envelopes.push({ model: space + "model" }, { model: "model" + space });
+    }
+    for (const item of [
+      { type: "reasoning", summary: [], status: false },
+      { type: "function_call", call_id: "c", name: "f", arguments: "{}", status: false },
+    ]) {
+      assert.throws(() => normalizeNativeResponsesInput([item]), ChatGPTOAuthInvalidRequestError);
+      envelopes.push({ output: [item] });
+    }
+    for (const fields of envelopes) {
+      invalid.push({ type: "response.completed", response: { id: "rejected", ...fields } });
+    }
+    for (const event of invalid) {
+      (provider as unknown as { postSSE(): AsyncGenerator }).postSSE = async function* () {
+        yield event;
+        yield completed;
+      };
+      await assert.rejects(provider.createResponse({ input: "test" }), ChatGPTOAuthProtocolError, JSON.stringify(event));
+      await assert.rejects(provider.createResponse({ input: [], previousResponseId: "rejected" }), /unknown/);
+    }
+  });
+
+  it("accepts optional event fields and defaults only absent or null completed fields", async () => {
+    const provider = testProvider();
+    const prefix = [
+      { type: "response.future_event", item_id: false, delta: 42 },
+      { type: "response.reasoning_summary_part.added", summary_index: 0 },
+      { type: "response.queued", response: null, sequence_number: 0 },
+      { type: "response.in_progress", response: {} },
+      { type: "response.output_text.delta", delta: "", logprobs: [] },
+      { type: "response.output_text.done", text: "", item_id: null, logprobs: null },
+      { type: "response.reasoning_text.done", text: "" },
+      { type: "response.function_call_arguments.delta", delta: "" },
+      { type: "response.function_call_arguments.done", arguments: null, name: null },
+      { type: "response.function_call_arguments.done", arguments: "{}", name: "f" },
+      { type: "response.image_generation_call.partial_image", partial_image_b64: null },
+      { type: "response.image_generation_call.partial_image", partial_image_b64: "AQID" },
+    ];
+    for (const [fields, expected] of [
+      [{}, "gpt-5.5"],
+      [{ object: null, model: null, error: null, incomplete_details: null, output_text: null }, "gpt-5.5"],
+      [{ object: "response", model: "served", status: "completed" }, "served"],
+    ] as const) {
+      (provider as unknown as { postSSE(): AsyncGenerator }).postSSE = async function* () {
+        yield* prefix;
+        yield { type: "response.completed", response: { id: "accepted", ...fields } };
+      };
+      const result = await provider.createResponse({ model: "gpt-5.5", input: "test" });
+      assert.deepEqual([result.object, result.model, result.status], ["response", expected, "completed"]);
+    }
+  });
+
+  for (const route of ["responses", "chat"]) {
+    it(`uses the completed model for ${route} reasoning without an item model`, async () => {
+      const provider = testProvider();
+      const prepared = preparedForTest("gpt-5.5");
+      const item = { type: "reasoning", encrypted_content: "shared", summary: [] };
+      (provider as unknown as { postSSE(): AsyncGenerator }).postSSE = async function* () {
+        yield { type: "response.output_item.done", item };
+        yield { type: "response.completed", response: { id: "served", model: "gpt-5.4", output: [item] } };
+      };
+      if (route === "chat") {
+        for await (const _event of provider.chatStream(providerMessages(), { preparedModel: prepared })) { /* drain */ }
+      } else {
+        const response = await provider.createResponse({ preparedModel: prepared, input: "test" });
+        assert.equal(response.model, "gpt-5.4");
+      }
+      assert.equal(provider["responseChains"].reasoningSource(prepared.accountId, "shared"), "gpt-5.4");
+    });
+  }
+
+  it("accepts equivalent JSON numbers and an omitted reasoning model", async () => {
+    // Pass decoded events directly: JSON.stringify would erase the sign of -0.
+    const provider = testProvider();
+    const inputs: unknown[] = [];
+    (provider as unknown as {
+      postSSE(path: string, payload: Record<string, unknown>): AsyncGenerator;
+    }).postSSE = async function* (_path, payload) {
+      inputs.push(payload.input);
+      if (inputs.length === 1) yield* valid_stream;
+      else yield { type: "response.completed", response: { id: "replay", output: [] } };
+    };
+    const completed = await provider.createResponse({ input: "test" });
+    assert.deepEqual(completed.output, valid_stream.at(-1).response.output);
+    assert.deepEqual(completed.usage, valid_stream.at(-1).response.usage);
+    assert.equal(completed.id, valid_stream.at(-1).response.id);
+    assert.ok(Array.isArray(completed.output));
+    assert.ok(!Object.hasOwn(completed.output[0], "model"));
+    const prefix = normalizeNativeResponsesInput("test");
+    await provider.createResponse({ input: [], previousResponseId: String(completed.id) });
+    await provider.createResponse({ input: [...prefix, ...completed.output] });
+    assert.deepEqual(inputs[1], [...prefix, ...completed.output.slice(1)]);
+    assert.deepEqual(inputs[2], inputs[1]);
+  });
+
+  it("orders native include by Unicode code point rather than UTF-16 code unit", () => {
+    const payload = testProvider()["nativeResponsesPayload"](
+      { input: "test", include: ["🚀", "\ufeff"] }, preparedForTest("gpt-5.5"),
+    );
+    assert.deepEqual(payload.include, ["reasoning.encrypted_content", "\ufeff", "🚀"]);
+  });
+
+  it("limits Responses image history to 64 MiB by LRU while keeping the latest ID", async () => {
+    const provider = testProvider();
+    const store = provider["responseChains"];
+    const model = preparedForTest("gpt-5.5");
+    const image = { type: "input_image", image_url: "data:image/png;base64," + "A".repeat(22 * 1024 * 1024) };
+    const ids = ["a", "b", "c", "large"];
+    (provider as unknown as { postSSE(): AsyncGenerator }).postSSE = async function* () {
+      const id = ids.shift();
+      const output = [{ type: "reasoning", encrypted_content: id, summary: [] }];
+      yield { type: "response.completed", response: { id, output } };
+    };
+    const request = (content: typeof image[]) => provider.createResponse({
+      model: model.slug, input: [{ role: "user", content }],
+    });
+    await request([image]);
+    await request([image]);
+    store.release(store.resolve([], "a", model));
+    await request([image]);
+    assert.throws(() => store.resolve([], "b", model), /unknown/);
+    assert.equal(store.reasoningSource(model.accountId, "b"), undefined);
+    assert.equal(store["chains"].size, 2);
+    assert.ok(store["historyBytes"] >= 44 * 1024 * 1024 && store["historyBytes"] <= 64 * 1024 * 1024);
+    await request([image, image, image]);
+    assert.equal(store["chains"].size, 1);
+    const latest = store.resolve([], "large", model);
+    assert.equal((latest.items[0].content as unknown[]).length, 3);
+    store.release(latest);
+  });
+
+  it("keeps an unverified reasoning hint local across response IDs", () => {
+    const { source, target, output } = cross_model;
+    const { user, wire_reasoning } = unverified_hint;
+    const input = [user, output[0]];
+    const wire = [user, wire_reasoning];
+    const provider = testProvider();
+    const store = provider["responseChains"];
+    const from = preparedForTest(source);
+    const to = preparedForTest(target);
+    const replay = (model: typeof from, previousResponseId: string) =>
+      provider["nativeResponsesPayload"]({ input: [], previousResponseId }, model);
+    let turn = provider["nativeResponsesPayload"]({ input }, from);
+    for (const id of ["r1", "r2", "r3"]) {
+      assert.deepEqual(turn.input, wire);
+      store.commit(from, id, provider["semanticInputs"].get(turn)!, []);
+      assert.equal(store.reasoningSource(from.accountId, wire_reasoning.encrypted_content), undefined);
+      const full = provider["nativeResponsesPayload"]({ input }, to);
+      assert.deepEqual(full.input, [user]);
+      assert.deepEqual(replay(to, id).input, full.input);
+      assert.deepEqual(provider["nativeResponsesPayload"]({ input: wire }, to).input, wire);
+      turn = replay(from, id);
+    }
+    store.commit(to, "verified", store.resolve([], undefined, to), [wire_reasoning]);
+    assert.deepEqual(replay(to, "r3").input, wire);
+    assert.deepEqual(replay(from, "r3").input, [user]);
+  });
+
+  it("uses verified provenance for earlier input, repeated output and conflicting client models", async () => {
+    const { source, target } = cross_model;
+    const { input, output, expected, conflicting } = late_verification;
+    const provider = testProvider();
+    const inputs: unknown[] = [];
+    (provider as unknown as {
+      postSSE(path: string, payload: Record<string, unknown>): AsyncGenerator;
+    }).postSSE = async function* (_path, payload) {
+      inputs.push(payload.input);
+      const id = `r${inputs.length}`;
+      yield { type: "response.completed", response: { id, output: inputs.length === 2 ? output : [] } };
+    };
+    const first = await provider.createResponse({ model: source, input });
+    const both = await provider.createResponse({ model: source, input });
+    assert.deepEqual(inputs, [input, input]);
+    for (const branch of [
+      { previousResponseId: String(first.id), input: [] },
+      { previousResponseId: String(both.id), input: [] },
+      { input },
+      { input: [...input, ...output] },
+      { input: [...expected, conflicting] },
+    ]) {
+      await provider.createResponse({ model: target, ...branch });
+      assert.deepEqual(inputs.at(-1), expected);
+    }
+  });
+
+  it("keeps the latest verification across LRU reads and inherited commits", () => {
+    const provider = testProvider();
+    const store = provider["responseChains"];
+    const source = preparedForTest("gpt-5.5");
+    const target = preparedForTest("gpt-5.4");
+    const user = normalizeNativeResponsesInput("first");
+    const output = [{ type: "reasoning", encrypted_content: "shared", summary: [] }];
+    const prepare = (previousResponseId: string, model: PreparedModel) =>
+      provider["nativeResponsesPayload"]({ input: [], previousResponseId }, model);
+    store.commit(source, "A", store.resolve(user, undefined, source), output);
+    const pending = prepare("A", source);
+    store.commit(target, "B", store.resolve(user, undefined, target), output);
+    const latest = store.reasoningSource(source.accountId, "shared");
+    const first = prepare("A", target).input;
+    const second = prepare("A", target).input;
+    assert.deepEqual(first, [...user, ...output]);
+    assert.equal(JSON.stringify(first), JSON.stringify(second));
+    assert.deepEqual(prepare("A", source).input, user);
+
+    // The child started before B completed and contributes no new verification.
+    store.commit(source, "child", provider["semanticInputs"].get(pending)!, []);
+    assert.equal(store.reasoningSource(source.accountId, "shared"), latest);
+    const empty = store.resolve([], undefined, source);
+    for (let i = 0; i < chain_eviction.other_responses; i++) store.commit(source, String(i), empty, []);
+    assert.equal(store.reasoningSource(source.accountId, "shared"), latest);
+    assert.deepEqual(prepare("child", target).input, first);
+    assert.deepEqual(prepare("child", source).input, user);
+  });
+
+  it("does not let unverified input revive a pinned source", () => {
+    const store = testProvider()["responseChains"];
+    const prepared = preparedForTest("gpt-5.5");
+    const output = [{ type: "reasoning", encrypted_content: "shared", summary: [] }];
+    const empty = store.resolve([], undefined, prepared);
+    store.commit(prepared, "A", empty, output);
+    const pending = store.resolve([], "A", prepared);
+    for (let i = 0; i <= chain_eviction.other_responses; i++) store.commit(prepared, String(i), empty, []);
+    const unrelated = store.resolve(output, undefined, prepared);
+    assert.equal(unrelated.verifiedSources.size, 0);
+    store.commit(prepared, "B", unrelated, []);
+    store.release(pending);
+    assert.equal(store.reasoningSource(prepared.accountId, "shared"), undefined);
+    // A verification arriving after resolve but still live at commit does count.
+    const delayed = store.resolve([], "B", prepared);
+    assert.deepEqual(delayed.items, output);
+    store.commit(prepared, "B", empty, output);
+    store.commit(prepared, "child", delayed, []);
+    store.commit(prepared, "B", empty, []);
+    assert.equal(store.reasoningSource(prepared.accountId, "shared"), prepared.slug);
+  });
+
+  for (const api of ["responses", "chat"] as const) {
+    for (const action of ["invalid request", "return", "throw", "abort", "already aborted"] as const) {
+      it(`releases pins before the first next on ${api} ${action}`, async () => {
+        const provider = testProvider();
+        const store = provider["responseChains"];
+        const prepared = preparedForTest("gpt-5.5");
+        const output = [{ type: "reasoning", encrypted_content: "shared", summary: [] }];
+        const empty = store.resolve([], undefined, prepared);
+        store.commit(prepared, "A", empty, output);
+        const controller = new AbortController();
+        if (action === "already aborted") controller.abort();
+        const opts = { previousResponseId: "A", preparedModel: prepared, signal: controller.signal };
+        const invalid = action === "invalid request";
+        const request = api === "responses"
+          ? provider.createResponsesStream({ ...opts, input: [], tools: invalid ? [{}] : [] })
+          : provider.createChatStream(providerMessages(), { ...opts, temperature: invalid ? 1 : undefined });
+        const entry = [...store["reasoning"].values()][0];
+        if (invalid) {
+          await assert.rejects(request, ChatGPTOAuthInvalidRequestError);
+        } else if (action === "abort" || action === "already aborted") {
+          await request;
+          if (action === "abort") {
+            assert.equal(entry.inFlight, 1);
+            controller.abort();
+          }
+        } else {
+          const stream = await request;
+          assert.equal(entry.inFlight, 1);
+          const closing = action === "return" ? stream.return(undefined) : stream.throw(new Error("cancelled"));
+          assert.equal(entry.inFlight, 0);
+          if (action === "return") await closing;
+          else await assert.rejects(closing, /cancelled/);
+        }
+        assert.equal(entry.inFlight, 0);
+        assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+        for (let i = 0; i <= chain_eviction.other_responses; i++) store.commit(prepared, String(i), empty, []);
+        assert.equal(store["reasoning"].size, 0);
+      });
+    }
+  }
+
+  it("collects unstarted streams while the caller keeps its AbortSignal alive", async t => {
+    const provider = testProvider();
+    const store = provider["responseChains"];
+    const prepared = preparedForTest();
+    store.commit(prepared, "A", store.resolve([], undefined, prepared), [
+      { type: "reasoning", encrypted_content: "shared", summary: [] },
+    ]);
+    const { signal } = new AbortController();
+    const opts = { previousResponseId: "A", preparedModel: prepared, signal };
+    await provider.createResponsesStream({ ...opts, input: [] });
+    await provider.createChatStream(providerMessages(), opts);
+    const entry = [...store["reasoning"].values()][0];
+    assert.equal(entry.inFlight, 2);
+    assert.equal(getEventListeners(signal, "abort").length, 2);
+    const session = new Session();
+    session.connect();
+    t.after(() => session.disconnect());
+    for (let i = 0; i < 10 && entry.inFlight; i++) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      session.post("HeapProfiler.collectGarbage");
+    }
+    assert.equal(entry.inFlight, 0);
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+  });
+
+  it("releases one pin per distinct source on cancellation", async () => {
+    const provider = testProvider();
+    const store = provider["responseChains"];
+    const prepared = preparedForTest("gpt-5.5");
+    const output = [{ type: "reasoning", encrypted_content: "shared", summary: [] }];
+    const empty = store.resolve([], undefined, prepared);
+    store.commit(prepared, "A", empty, output);
+    assert.equal(store.reasoningSource(prepared.accountId, "shared"), prepared.slug);
+    provider["postSSE"] = async function* () { yield { type: "response.created", response: {} }; };
+    const { signal } = new AbortController();
+    const stream = await provider.createResponsesStream({
+      input: output, previousResponseId: "A", preparedModel: prepared, signal,
+    });
+    assert.equal((await stream.next()).value.type, "response.created");
+    assert.equal(getEventListeners(signal, "abort").length, 1);
+    for (let i = 0; i <= chain_eviction.other_responses; i++) store.commit(prepared, String(i), empty, []);
+    assert.equal(store.reasoningSource(prepared.accountId, "shared"), undefined);
+    assert.equal([...store["reasoning"].values()][0].inFlight, 1);
+    await stream.return(undefined);
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+    assert.equal(store["reasoning"].size, 0);
+  });
+
+  for (const evictFirst of [false, true]) {
+    it(`freezes the wire snapshot across verification and eviction (evict first: ${evictFirst})`, () => {
+      const store = testProvider()["responseChains"];
+      const source = preparedForTest("gpt-5.5");
+      const target = preparedForTest("gpt-5.4");
+      const output = [{ type: "reasoning", encrypted_content: "shared", summary: [] }];
+      const empty = store.resolve([], undefined, source);
+      const evict = () => {
+        for (let i = 0; i <= chain_eviction.other_responses; i++) store.commit(source, String(i), empty, []);
+        assert.equal(store.reasoningSource(source.accountId, "shared"), undefined);
+      };
+      store.commit(source, "A", empty, output);
+      const pending = store.resolve(output, "A", source);
+      if (evictFirst) evict();
+      store.commit(target, "B", empty, output);
+      assert.equal(pending.verifiedSources.get("shared"), source.slug);
+      evict();
+      store.commit(source, "child", pending, []);
+      assert.equal(store.reasoningSource(source.accountId, "shared"), target.slug);
+      evict();
+      assert.equal(store["reasoning"].size, 0);
+    });
+  }
+
+  it("keeps the latest verification for a delayed child after both parents are evicted", () => {
+    const store = testProvider()["responseChains"];
+    const source = preparedForTest("gpt-5.5");
+    const target = preparedForTest("gpt-5.4");
+    const output = [{ type: "reasoning", encrypted_content: "shared", summary: [] }];
+    const empty = store.resolve([], undefined, source);
+    store.commit(source, "A", empty, output);
+    const pending = store.resolve([], "A", source);
+    assert.equal(pending.verifiedSources.get("shared"), source.slug);
+    store.commit(target, "B", empty, output);
+    for (let i = 0; i < 256; i++) store.commit(source, String(i), empty, []);
+    for (const id of ["A", "B"]) assert.throws(() => store.resolve([], id, source), /evicted/);
+    store.commit(source, "child", pending, []);
+    assert.equal(store.resolve([], "child", target).verifiedSources.get("shared"), target.slug);
+  });
+
+  it("retains later verification after eviction only for chains with provenance", () => {
+    const source = preparedForTest("gpt-5.5");
+    const target = preparedForTest("gpt-5.4");
+    const output = [{ type: "reasoning", encrypted_content: "shared", summary: [] }];
+    for (const inputOnly of [true, false]) {
+      const provider = testProvider();
+      const store = provider["responseChains"];
+      const empty = store.resolve([], undefined, source);
+      if (inputOnly) store.commit(source, "A", store.resolve(output, undefined, source), []);
+      else store.commit(source, "A", empty, output);
+      store.commit(target, "B", empty, output);
+      store.resolve([], "A", target);
+      for (let i = 0; i < chain_eviction.other_responses; i++) store.commit(source, String(i), empty, []);
+      assert.throws(() => store.resolve([], "B", target), /evicted/);
+      assert.equal(store.resolve([], "A", target).verifiedSources.get("shared"), inputOnly ? undefined : target.slug);
+      const opts = { input: [], previousResponseId: "A" };
+      assert.deepEqual(provider["nativeResponsesPayload"](opts, target).input, output);
+      assert.deepEqual(provider["nativeResponsesPayload"](opts, source).input, inputOnly ? output : []);
+    }
+  });
+
+  it("keeps the first verified source when a parent is evicted between repeated items", () => {
+    const { source, target } = cross_model;
+    const { output, repeated_input, other_responses } = chain_eviction;
+    const provider = testProvider();
+    const store = provider["responseChains"];
+    const parent = preparedForTest(source);
+    const empty = store.resolve([], undefined, parent);
+    store.commit(parent, "parent", empty, output);
+    for (let i = 0; i < other_responses; i++) store.commit(parent, String(i), empty, []);
+    const lookup = store.reasoningSource.bind(store);
+    store.reasoningSource = (...args) => {
+      const model = lookup(...args);
+      store.commit(parent, "race", empty, []);
+      return model;
+    };
+    const payload = provider["nativeResponsesPayload"]({ input: repeated_input }, preparedForTest(target));
+    assert.equal(lookup(parent.accountId, output[0].encrypted_content), undefined);
+    assert.deepEqual(payload.input, []);
+  });
+
+  for (const byId of [true, false]) {
+    it(`inherits only live verified reasoning via ${byId ? "previous_response_id" : "full replay"}`, async () => {
+      const { source, target } = cross_model;
+      const { input, output, other_responses } = chain_eviction;
+      const history = [...input, ...output];
+      const provider = testProvider();
+      let count = 0;
+      let lastInput: unknown;
+      (provider as unknown as {
+        postSSE(path: string, payload: Record<string, unknown>): AsyncGenerator;
+      }).postSSE = async function* (_path, payload) {
+        const id = `resp-${++count}`;
+        if (!byId && count === other_responses + 2) {
+          await provider.createResponse({ input: chain_eviction.intervening_input });
+          await assert.rejects(provider.createResponse({ input: [], previousResponseId: String(parent.id) }), /evicted/);
+        }
+        lastInput = payload.input;
+        yield { type: "response.completed", response: { id, output: count === 1 ? output : [] } };
+      };
+      const parent = await provider.createResponse({ model: source, input });
+      const fill = async () => {
+        for (let i = 0; i < other_responses; i++) await provider.createResponse({ input: "other" });
+      };
+      if (!byId) await fill();
+      const child = await provider.createResponse(byId
+        ? { model: source, input: [], previousResponseId: String(parent.id) }
+        : { model: source, input: history });
+      assert.deepEqual(lastInput, history);
+      if (byId) await fill();
+      await assert.rejects(provider.createResponse({ input: [], previousResponseId: String(parent.id) }), /evicted/);
+      await provider.createResponse({ model: target, input: [], previousResponseId: String(child.id) });
+      assert.deepEqual(lastInput, input);
+      await provider.createResponse({ model: target, input: history });
+      assert.deepEqual(lastInput, input);
+      const foreign = await provider.createResponse({
+        input: history, preparedModel: { ...preparedForTest(source), accountId: "other" },
+      });
+      await provider.createResponse({
+        previousResponseId: String(foreign.id), input: [], preparedModel: { ...preparedForTest(target), accountId: "other" },
+      });
+      assert.deepEqual(lastInput, history);
+      for (let i = 0; i < other_responses; i++) await provider.createResponse({ input: "other" });
+      await assert.rejects(provider.createResponse({ input: [], previousResponseId: String(child.id) }), /evicted/);
+      await provider.createResponse({ model: target, input: history });
+      assert.deepEqual(lastInput, history);
+    });
+  }
+
+  it("retains both encrypted items per live chain until the chain is evicted", async () => {
+    const provider = testProvider();
+    let count = 0;
+    let lastInput: unknown;
+    (provider as unknown as {
+      postSSE(path: string, payload: Record<string, unknown>): AsyncGenerator;
+    }).postSSE = async function* (_path, payload) {
+      lastInput = payload.input;
+      const id = `resp-${++count}`;
+      const output = [1, 2].map(i => ({ type: "reasoning", encrypted_content: `${id}-${i}`, summary: [] }));
+      yield { type: "response.completed", response: { id, output } };
+    };
+    const first = await provider.createResponse({ input: "first" });
+    assert.ok(Array.isArray(first.output));
+    const prefix = normalizeNativeResponsesInput("first");
+    const replay = { model: "gpt-5.4", input: [...prefix, ...first.output] };
+    for (let i = 1; i < 129; i++) await provider.createResponse({ input: "other" });
+    await provider.createResponse({ model: replay.model, input: [], previousResponseId: String(first.id) });
+    assert.deepEqual(lastInput, prefix);
+    await provider.createResponse(replay);
+    assert.deepEqual(lastInput, prefix);
+    for (let i = 0; i < 256; i++) await provider.createResponse({ input: "other" });
+    await provider.createResponse(replay);
+    assert.deepEqual(lastInput, replay.input);
+  });
+
+  it("rejects non-null breakpoints on reasoning items and their parts before model filtering", () => {
+    const item = { type: "reasoning", summary: [], model: "source", encrypted_content: "opaque" };
+    for (const patch of [
+      { prompt_cache_breakpoint: false },
+      { content: [{ type: "reasoning_text", text: "ok", prompt_cache_breakpoint: {} }] },
+    ]) {
+      assert.throws(() => normalizeNativeResponsesInput([{ ...item, ...patch }], "other"), /prompt_cache_breakpoint/);
+    }
+  });
+
   it("normalizes allowEmpty input, filters incompatible reasoning models, and validates tools", () => {
     assert.deepEqual(normalizeNativeResponsesInput([], "gpt-5.6-sol", true), []);
     assert.throws(

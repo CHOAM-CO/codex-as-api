@@ -93,6 +93,13 @@ def read_python_string_assignment(path: Path, variable: str) -> str:
 
 def read_fastapi_app_version(path: Path) -> str:
     module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    app_classes = {"FastAPI"}
+    for statement in module.body:
+        if isinstance(statement, ast.ClassDef) and any(
+            isinstance(base, ast.Name) and base.id == "FastAPI" for base in statement.bases
+        ):
+            app_classes.add(statement.name)
+
     versions: list[str] = []
     for node in ast.walk(module):
         if not isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -103,7 +110,7 @@ def read_fastapi_app_version(path: Path) -> str:
         if (
             not isinstance(node.value, ast.Call)
             or not isinstance(node.value.func, ast.Name)
-            or node.value.func.id != "FastAPI"
+            or node.value.func.id not in app_classes
         ):
             continue
         version_keyword = next((keyword for keyword in node.value.keywords if keyword.arg == "version"), None)

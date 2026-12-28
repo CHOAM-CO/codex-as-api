@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import http.client
 import io
 import json
+import socket
 import threading
 import time
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -255,7 +260,7 @@ def test_responses_payload_includes_web_search_sources():
 
     assert payload["tools"] == [{"type": "web_search", "external_web_access": True}]
     assert payload["tool_choice"] == {"type": "web_search"}
-    assert payload["include"] == ["web_search_call.action.sources", "reasoning.encrypted_content"]
+    assert payload["include"] == ["reasoning.encrypted_content", "web_search_call.action.sources"]
 
 
 def test_responses_payload_reasoning_includes_encrypted_content():
@@ -872,19 +877,11 @@ def test_chat_stream_adds_responses_lite_header(monkeypatch):
         captured["path"] = path
         captured["payload"] = payload
         captured["headers"] = extra_headers
-        return iter(
-            [
-                {"type": "response.output_item.done", "item": output[0]},
-                {
-                    "type": "response.completed",
-                    "response": {
-                        "id": "response-1",
-                        "output": [],
-                        "usage": _provider_usage(),
-                    },
-                },
-            ]
-        )
+        yield {"type": "response.output_item.done", "item": output[0]}
+        yield {
+            "type": "response.completed",
+            "response": {"id": "response-1", "output": [], "usage": _provider_usage()},
+        }
 
     monkeypatch.setattr(provider, "_post_sse", fake_post_sse)
     list(provider.chat_stream(_provider_messages(), model="gpt-5.6-sol", responses_lite=True))
@@ -1231,6 +1228,35 @@ def test_incomplete_response_is_not_committed_to_previous_response_store(monkeyp
         )
 
 
+def test_responses_image_history_byte_limit_evicts_lru_and_keeps_latest(monkeypatch):
+    provider = ChatGPTOAuthProvider()
+    store = provider._response_chains
+    account = provider.resolve_model("gpt-5.5")[0].account_id
+    image = {"type": "input_image", "image_url": "data:image/png;base64," + "A" * (22 * 1024 * 1024)}
+    ids = iter(["a", "b", "c", "large"])
+
+    def completed(*args, **kwargs):
+        response_id = next(ids)
+        output = [{"type": "reasoning", "encrypted_content": response_id, "summary": []}]
+        yield {"type": "response.completed", "response": {"id": response_id, "output": output}}
+
+    monkeypatch.setattr(provider, "_post_sse", completed)
+    for response_id in ("a", "b", "c", "large"):
+        if response_id == "c":
+            store.resolve("a", account_id=account)[1].release()
+        content = [image] * (3 if response_id == "large" else 1)
+        provider.create_response(model="gpt-5.5", input=[{"role": "user", "content": content}])
+        if response_id == "c":
+            with pytest.raises(ChatGPTOAuthInvalidRequestError, match="unknown"):
+                store.resolve("b", account_id=account)
+            assert store.reasoning_source(account, "b") is None
+            assert list(store._chains) == [(account, "a"), (account, "c")]
+            assert 44 * 1024 * 1024 <= store._history_bytes <= 64 * 1024 * 1024
+    assert list(store._chains) == [(account, "large")]
+    latest = provider._native_responses_payload(model="gpt-5.5", previous_response_id="large", input=[])
+    assert len(latest.payload["input"][0]["content"]) == 3
+
+
 def test_response_chain_store_is_deep_copied_and_lru_bounded():
     store = _ResponseChainStore()
     request_item = {"type": "message", "role": "user", "content": []}
@@ -1240,21 +1266,368 @@ def test_response_chain_store_is_deep_copied_and_lru_bounded():
             f"resp-{index}",
             [request_item],
             [output_item],
+            request_model="gpt-5.5",
             account_id="account-a",
         )
 
-    resolved = store.resolve("resp-0", account_id="account-a")
+    resolved, _ = store.resolve("resp-0", account_id="account-a")
     resolved[1]["encrypted_content"] = "mutated"
     store.commit(
         "resp-overflow",
         [request_item],
         [output_item],
+        request_model="gpt-5.5",
         account_id="account-a",
     )
 
-    assert store.resolve("resp-0", account_id="account-a")[1]["encrypted_content"] == "original"
+    assert store.resolve("resp-0", account_id="account-a")[0][1]["encrypted_content"] == "original"
     with pytest.raises(ChatGPTOAuthInvalidRequestError):
         store.resolve("resp-1", account_id="account-a")
+
+
+def test_reasoning_provenance_is_account_scoped_and_bounded_to_committed_output(monkeypatch):
+    monkeypatch.setattr("codex_as_api.provider.RESPONSE_CHAIN_CAPACITY", 1)
+    store = _ResponseChainStore()
+    item = {"type": "reasoning", "encrypted_content": "output", "summary": []}
+    output = [item, {**item, "encrypted_content": "second"}]
+    store.commit("a", [{**item, "encrypted_content": "input"}], output, account_id="a", request_model="model-a")
+    assert store.reasoning_source("a", "input") is None
+    assert store.reasoning_source("b", "output") is None
+    assert store.reasoning_source("a", "output") == "model-a"
+    assert store.reasoning_source("a", "second") == "model-a"
+    items, verified = store.resolve(None, account_id="a", request_input=[{**item, "model": "model-b"}])
+    assert provider_module._wire_input(items, "model-b", verified) == []
+    store.commit("b", [], [], account_id="a", request_model="model-b")
+    assert store.reasoning_source("a", "output") is None
+    assert store.reasoning_source("a", "second") is None
+
+
+def test_unverified_reasoning_hint_stays_local_across_response_ids(monkeypatch):
+    golden = json.loads((Path(__file__).parent / "fixtures/native-responses-media.json").read_text())
+    cross, case = golden["cross_model"], golden["unverified_hint"]
+    source, target = cross["source"], cross["target"]
+    history = [case["user"], cross["output"][0]]
+    wire = [case["user"], case["wire_reasoning"]]
+    provider = ChatGPTOAuthProvider()
+    store = provider._response_chains
+    account = provider.resolve_model(source)[0].account_id
+    inputs = []
+
+    def stream(_path, payload, **kwargs):
+        inputs.append(payload["input"])
+        yield {"type": "response.completed", "response": {"id": f"r{len(inputs)}", "output": []}}
+
+    monkeypatch.setattr(provider, "_post_sse", stream)
+    previous = None
+    for _ in range(3):
+        turn = provider.create_response(
+            model=source, input=history if previous is None else [],
+            previous_response_id=previous, responses_lite=False,
+        )
+        previous = turn["id"]
+        assert turn["output"] == []
+        assert inputs[-1] == wire
+        assert store.reasoning_source(account, case["wire_reasoning"]["encrypted_content"]) is None
+        full = provider._native_responses_payload(model=target, input=history, responses_lite=False)
+        chained = provider._native_responses_payload(
+            model=target, input=[], previous_response_id=previous, responses_lite=False,
+        )
+        assert chained.payload["input"] == full.payload["input"] == [case["user"]]
+        unhinted = provider._native_responses_payload(model=target, input=wire, responses_lite=False)
+        assert unhinted.payload["input"] == wire
+
+    store.commit("verified", [], [case["wire_reasoning"]], account_id=account, request_model=target)
+    for model, expected in ((target, wire), (source, [case["user"]])):
+        provider.create_response(model=model, input=[], previous_response_id=previous, responses_lite=False)
+        assert inputs[-1] == expected
+
+
+@pytest.mark.parametrize("hinted", [False, True])
+@pytest.mark.parametrize("late_verification", [False, True])
+def test_model_switch_preserves_filtered_history_for_later_replay(monkeypatch, hinted, late_verification):
+    golden = json.loads((Path(__file__).parent / "fixtures/native-responses-media.json").read_text())
+    case = golden["multi_hop"]
+    source, target = golden["cross_model"]["source"], golden["cross_model"]["target"]
+    provider = ChatGPTOAuthProvider()
+    inputs = []
+    outputs = [[] if hinted else case["input"][1:], case["output"]]
+
+    def stream(_path, payload, **kwargs):
+        inputs.append(payload["input"])
+        output = outputs.pop(0) if outputs else []
+        yield {"type": "response.completed", "response": {"id": f"r{len(inputs)}", "output": output}}
+
+    monkeypatch.setattr(provider, "_post_sse", stream)
+    first = provider.create_response(model=source, input=case["input"] if hinted else case["input"][:1])
+    second = provider.create_response(model=target, previous_response_id=first["id"], input=case["next"])
+    assert inputs[-1] == case["filtered"]
+    history = case["input"] + case["next"] + second["output"]
+    if late_verification:
+        outputs.append(case["restored"][1:3])
+        provider.create_response(model=target, input="verify")
+    model = target if late_verification else source
+    provider.create_response(model=model, previous_response_id=second["id"], input=[])
+    provider.create_response(model=model, input=history)
+    assert inputs[-2] == inputs[-1] == case["restored"]
+
+
+def test_live_reasoning_source_overrides_client_model_and_applies_to_earlier_input(monkeypatch):
+    golden = json.loads((Path(__file__).parent / "fixtures/native-responses-media.json").read_text())
+    source, target = golden["cross_model"]["source"], golden["cross_model"]["target"]
+    case = golden["late_verification"]
+    provider = ChatGPTOAuthProvider()
+    inputs = []
+
+    def stream(_path, payload, **kwargs):
+        inputs.append(payload["input"])
+        output = case["output"] if len(inputs) == 2 else []
+        yield {"type": "response.completed", "response": {"id": f"r{len(inputs)}", "output": output}}
+
+    monkeypatch.setattr(provider, "_post_sse", stream)
+    first = provider.create_response(model=source, input=case["input"], responses_lite=False)
+    both = provider.create_response(model=source, input=case["input"], responses_lite=False)
+    assert inputs == [case["input"], case["input"]]
+    for branch in (
+        {"previous_response_id": first["id"], "input": []},
+        {"previous_response_id": both["id"], "input": []},
+        {"input": case["input"]},
+        {"input": case["input"] + case["output"]},
+        {"input": [*case["expected"], case["conflicting"]]},
+    ):
+        provider.create_response(model=target, responses_lite=False, **branch)
+        assert inputs[-1] == case["expected"]
+
+
+def test_latest_verification_survives_lru_reads_and_inherited_commits():
+    provider = ChatGPTOAuthProvider()
+    store = provider._response_chains
+    source, target = "gpt-5.5", "gpt-5.4"
+    account = provider.resolve_model(source)[0].account_id
+    user = normalize_native_responses_input("first")
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+
+    def prepare(previous, model):
+        return provider._native_responses_payload(
+            input=[], previous_response_id=previous, model=model, responses_lite=False,
+        )
+
+    store.commit("A", user, output, account_id=account, request_model=source)
+    pending = prepare("A", source)
+    store.commit("B", user, output, account_id=account, request_model=target)
+    latest = store.reasoning_source(account, "shared")
+    first = prepare("A", target).payload["input"]
+    second = prepare("A", target).payload["input"]
+    assert first == user + output
+    assert json.dumps(first) == json.dumps(second)
+    assert prepare("A", source).payload["input"] == user
+
+    # The child started before B completed and contributes no new verification.
+    store.commit(
+        "child", pending.replay_input, [], account_id=account, request_model=source,
+        verified_sources=pending.verified_sources,
+    )
+    assert store.reasoning_source(account, "shared") == latest
+    for i in range(RESPONSE_CHAIN_CAPACITY - 1):
+        store.commit(str(i), [], [], account_id=account, request_model=source)
+    assert store.reasoning_source(account, "shared") == latest
+    assert prepare("child", target).payload["input"] == first
+    assert prepare("child", source).payload["input"] == user
+
+
+def test_wire_snapshot_survives_verification_between_repeated_items(monkeypatch):
+    store = _ResponseChainStore()
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+    store.commit("A", [], output, account_id="a", request_model="gpt-5.5")
+    items, saved = store.resolve("A", account_id="a", request_input=output)
+    compatible = provider_module.is_reasoning_model_compatible
+
+    def verify_between_items(source, target):
+        monkeypatch.setattr(provider_module, "is_reasoning_model_compatible", compatible)
+        store.commit("B", [], output, account_id="a", request_model="gpt-5.4")
+        return compatible(source, target)
+
+    monkeypatch.setattr(provider_module, "is_reasoning_model_compatible", verify_between_items)
+    assert provider_module._wire_input(items, "gpt-5.5", saved) == output * 2
+    assert saved["shared"] == "gpt-5.5"
+    assert store.reasoning_source("a", "shared") == "gpt-5.4"
+
+
+def test_unverified_input_cannot_revive_a_pinned_source(monkeypatch):
+    monkeypatch.setattr(provider_module, "RESPONSE_CHAIN_CAPACITY", 1)
+    store = _ResponseChainStore()
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+    store.commit("A", [], output, account_id="a", request_model="gpt-5.5")
+    _, pending = store.resolve("A", account_id="a")
+    store.commit("other", [], [], account_id="a", request_model="gpt-5.5")
+    items, unrelated = store.resolve(None, account_id="a", request_input=output)
+    assert not unrelated
+    store.commit("B", items, [], account_id="a", request_model="gpt-5.4", verified_sources=unrelated)
+    pending.release()
+    assert store.reasoning_source("a", "shared") is None
+    # A verification arriving after resolve but still live at commit does count.
+    items, delayed = store.resolve("B", account_id="a")
+    assert items == output
+    store.commit("C", [], output, account_id="a", request_model="gpt-5.4")
+    store.commit("child", items, [], account_id="a", request_model="gpt-5.5", verified_sources=delayed)
+    assert store.reasoning_source("a", "shared") == "gpt-5.4"
+
+
+@pytest.mark.parametrize("method", ["create_response", "compact_responses"])
+def test_failed_preparation_releases_pins_even_with_live_traceback(method):
+    provider = ChatGPTOAuthProvider()
+    store = provider._response_chains
+    account = provider.resolve_model("gpt-5.5")[0].account_id
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+    store.commit("A", [], output, account_id=account, request_model="gpt-5.5")
+    with pytest.raises(ChatGPTOAuthInvalidRequestError, match="tools") as exc:
+        getattr(provider, method)(model="gpt-5.5", previous_response_id="A", input=[], tools=[{}])
+    assert exc.traceback
+    assert store._reasoning[account, "shared"].in_flight == 0
+
+
+def test_cancelled_stream_releases_one_pin_per_distinct_source(monkeypatch):
+    monkeypatch.setattr(provider_module, "RESPONSE_CHAIN_CAPACITY", 1)
+    provider = ChatGPTOAuthProvider()
+    store = provider._response_chains
+    account = provider.resolve_model("gpt-5.5")[0].account_id
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+    store.commit("A", [], output, account_id=account, request_model="gpt-5.5")
+    prepared = provider._native_responses_payload(model="gpt-5.5", input=output, previous_response_id="A")
+    assert prepared.verified_sources["shared"] == "gpt-5.5"
+    assert store._reasoning[account, "shared"].in_flight == 1
+    monkeypatch.setattr(provider, "_post_sse", lambda *a, **kw: (yield {"type": "response.created", "response": {}}))
+    stream = provider._stream_responses_payload(prepared)
+    assert next(stream)["type"] == "response.created"
+    store.commit("other", [], [], account_id=account, request_model="gpt-5.5")
+    assert store.reasoning_source(account, "shared") is None
+    stream.close()
+    assert not store._reasoning
+
+
+def test_delayed_child_after_two_separate_evictions(monkeypatch):
+    monkeypatch.setattr(provider_module, "RESPONSE_CHAIN_CAPACITY", 1)
+    store = _ResponseChainStore()
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+    for parent, model in [("A", "gpt-5.5"), ("B", "gpt-5.4")]:
+        store.commit(parent, [], output, account_id="a", request_model=model)
+        if parent == "A":
+            items, saved = store.resolve(parent, account_id="a")
+        store.commit("other", [], [], account_id="a", request_model=model)
+        assert store.reasoning_source("a", "shared") is None
+    store.commit("child", items, [], account_id="a", request_model="gpt-5.5", verified_sources=saved)
+    assert store.reasoning_source("a", "shared") == "gpt-5.4"
+    store.commit("other", [], [], account_id="a", request_model="gpt-5.5")
+    assert not store._reasoning
+
+
+def test_delayed_child_keeps_latest_verification_after_both_parents_are_evicted():
+    store = _ResponseChainStore()
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+    store.commit("A", [], output, account_id="a", request_model="gpt-5.5")
+    pending, saved = store.resolve("A", account_id="a")
+    assert saved["shared"] == "gpt-5.5"
+    store.commit("B", [], output, account_id="a", request_model="gpt-5.4")
+    for i in range(RESPONSE_CHAIN_CAPACITY):
+        store.commit(str(i), [], [], account_id="a", request_model="gpt-5.5")
+    for parent in ("A", "B"):
+        with pytest.raises(ChatGPTOAuthInvalidRequestError, match="evicted"):
+            store.resolve(parent, account_id="a")
+    store.commit("child", pending, [], account_id="a", request_model="gpt-5.5", verified_sources=saved)
+    items, sources = store.resolve("child", account_id="a")
+    assert sources["shared"] == "gpt-5.4"
+    assert provider_module._wire_input(items, "gpt-5.4", sources) == output
+    assert provider_module._wire_input(items, "gpt-5.5", sources) == []
+
+
+@pytest.mark.parametrize("input_only", [True, False])
+def test_only_chains_with_provenance_keep_later_verification_after_eviction(input_only):
+    store = _ResponseChainStore()
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+    if input_only:
+        store.commit("A", output, [], account_id="a", request_model="gpt-5.5")
+    else:
+        store.commit("A", [], output, account_id="a", request_model="gpt-5.5")
+    store.commit("B", [], output, account_id="a", request_model="gpt-5.4")
+    store.resolve("A", account_id="a")
+    for i in range(RESPONSE_CHAIN_CAPACITY - 1):
+        store.commit(str(i), [], [], account_id="a", request_model="gpt-5.5")
+    with pytest.raises(ChatGPTOAuthInvalidRequestError, match="evicted"):
+        store.resolve("B", account_id="a")
+    items, verified = store.resolve("A", account_id="a")
+    assert verified == ({} if input_only else {"shared": "gpt-5.4"})
+    assert provider_module._wire_input(items, "gpt-5.4", verified) == output
+    assert provider_module._wire_input(items, "gpt-5.5", verified) == (output if input_only else [])
+
+
+def test_repeated_reasoning_keeps_verified_source_during_preparation(monkeypatch):
+    golden = json.loads((Path(__file__).parent / "fixtures/native-responses-media.json").read_text())
+    case = golden["chain_eviction"]
+    source, target = golden["cross_model"]["source"], golden["cross_model"]["target"]
+    provider = ChatGPTOAuthProvider()
+    store = provider._response_chains
+    account = provider.resolve_model(source)[0].account_id
+    monkeypatch.setattr(provider_module, "RESPONSE_CHAIN_CAPACITY", 1)
+    store.commit("parent", [], case["output"], account_id=account, request_model=source)
+    lookup = store.reasoning_source
+
+    def evict_after_lookup(*args):
+        model = lookup(*args)
+        store.commit("race", [], [], account_id=account, request_model=source)
+        return model
+
+    monkeypatch.setattr(store, "reasoning_source", evict_after_lookup)
+    prepared = provider._native_responses_payload(model=target, input=case["repeated_input"], responses_lite=False)
+    encrypted = case["output"][0]["encrypted_content"]
+    assert lookup(account, encrypted) is None
+    assert prepared.payload["input"] == []
+    assert prepared.verified_sources == {encrypted: source}
+
+
+@pytest.mark.parametrize("by_id", [True, False])
+def test_response_chain_inherits_only_live_verified_reasoning(by_id, monkeypatch):
+    golden = json.loads((Path(__file__).parent / "fixtures/native-responses-media.json").read_text())
+    case = golden["chain_eviction"]
+    source, target = golden["cross_model"]["source"], golden["cross_model"]["target"]
+    provider = ChatGPTOAuthProvider()
+    store = provider._response_chains
+    account = provider.resolve_model(source)[0].account_id
+    history = case["input"] + case["output"]
+
+    def replay(model):
+        items, verified = store.resolve(None, account_id=account, request_input=history)
+        return provider_module._wire_input(items, model, verified)
+
+    def stream(_path, payload, **kwargs):
+        assert payload["input"] == history
+        if not by_id:
+            store.commit("race", normalize_native_responses_input(case["intervening_input"]), [],
+                         account_id=account, request_model=source)
+            with pytest.raises(ChatGPTOAuthInvalidRequestError, match="evicted"):
+                store.resolve("parent", account_id=account)
+        yield {"type": "response.completed", "response": {"id": "child", "output": []}}
+
+    monkeypatch.setattr(provider, "_post_sse", stream)
+    store.commit("parent", case["input"], case["output"], account_id=account, request_model=source)
+    if by_id:
+        provider.create_response(model=source, input=[], previous_response_id="parent", responses_lite=False)
+    for i in range(case["other_responses"]):
+        store.commit(str(i), [], [], account_id=account, request_model=source)
+    if not by_id:
+        provider.create_response(model=source, input=history, responses_lite=False)
+    with pytest.raises(ChatGPTOAuthInvalidRequestError, match="evicted"):
+        store.resolve("parent", account_id=account)
+    child = provider._native_responses_payload(
+        model=target, input=[], previous_response_id="child", responses_lite=False,
+    )
+    assert child.payload["input"] == replay(target) == case["input"]
+    store.commit("foreign", history, [], account_id="b", request_model=source)
+    foreign, verified = store.resolve("foreign", account_id="b")
+    assert provider_module._wire_input(foreign, target, verified) == history
+    for i in range(case["other_responses"]):
+        store.commit(f"new-{i}", [], [], account_id=account, request_model=source)
+    with pytest.raises(ChatGPTOAuthInvalidRequestError, match="evicted"):
+        store.resolve("child", account_id=account)
+    assert replay(target) == history
 
 
 def test_response_chain_store_is_namespaced_by_account():
@@ -1263,6 +1636,7 @@ def test_response_chain_store_is_namespaced_by_account():
         "resp-shared",
         [{"type": "message", "role": "user", "content": []}],
         [],
+        request_model="gpt-5.5",
         account_id="account-a",
     )
 
@@ -1276,6 +1650,7 @@ def test_response_chain_store_requires_compaction_only_for_known_hash_mismatches
         "resp-hashed",
         [{"type": "message", "role": "user", "content": []}],
         [],
+        request_model="gpt-5.5",
         account_id="account-a",
         comp_hash="family-a",
     )
@@ -1284,12 +1659,12 @@ def test_response_chain_store_requires_compaction_only_for_known_hash_mismatches
         "resp-hashed",
         account_id="account-a",
         current_comp_hash="family-a",
-    )
+    )[0]
     assert store.resolve(
         "resp-hashed",
         account_id="account-a",
         current_comp_hash=None,
-    )
+    )[0]
     with pytest.raises(ChatGPTOAuthInvalidRequestError) as caught:
         store.resolve(
             "resp-hashed",
@@ -1553,7 +1928,7 @@ def test_chat_stream_rejects_malformed_text_deltas(event, monkeypatch):
     monkeypatch.setattr(
         provider,
         "_post_sse",
-        lambda *_args, **_kwargs: iter([event]),
+        lambda *_args, **_kwargs: (yield event),
     )
 
     with pytest.raises(ChatGPTOAuthProtocolError) as caught:
@@ -1572,7 +1947,7 @@ def test_empty_upstream_deltas_are_valid_strings():
         {"type": "response.reasoning_text.delta", "delta": "", "content_index": 0},
         {
             "type": "response.reasoning_summary_text.done",
-            "item_id": "",
+            "item_id": "rs_1",
             "text": "",
             "summary_index": 0,
         },
@@ -1635,8 +2010,8 @@ def test_done_reasoning_rejects_non_string_encrypted_content(encrypted_content):
         },
         {
             "type": "function_call",
-            "name": "",
-            "call_id": "",
+            "name": "f",
+            "call_id": "c",
             "arguments": "not-json",
             "namespace": None,
             "encrypted_function_args": ["a", ""],
@@ -1862,7 +2237,7 @@ def test_chat_stream_ignores_unknown_events_before_a_valid_completion(monkeypatc
         },
         {"type": "response.completed", "response": {"id": "response-1"}},
     ]
-    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: iter(events))
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: (yield from events))
 
     emitted = list(provider.chat_stream(_provider_messages(), model="gpt-5.6-sol"))
     assert [event["type"] for event in emitted] == ["content", "finish"]
@@ -1906,7 +2281,7 @@ def test_streamed_text_must_match_done_item_text(monkeypatch):
             "response": {"id": "response-1", "usage": _provider_usage()},
         },
     ]
-    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: iter(events))
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: (yield from events))
 
     with pytest.raises(ChatGPTOAuthProtocolError) as caught:
         list(provider.chat_stream(_provider_messages(), model="gpt-5.6-sol"))
@@ -1944,7 +2319,7 @@ def test_streamed_reasoning_families_must_match_done_items(
         {"type": "response.output_item.done", "item": reasoning_item},
         {"type": "response.completed", "response": {"id": "response-reasoning-mismatch"}},
     ]
-    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: iter(events))
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: (yield from events))
 
     with pytest.raises(ChatGPTOAuthProtocolError) as caught:
         list(provider.chat_stream(_provider_messages(), model="gpt-5.6-sol"))
@@ -1981,7 +2356,7 @@ def test_chat_stream_rejects_malformed_consumed_lifecycle_events(event, monkeypa
     monkeypatch.setattr(
         provider,
         "_post_sse",
-        lambda *_args, **_kwargs: iter([event]),
+        lambda *_args, **_kwargs: (yield event),
     )
 
     with pytest.raises(ChatGPTOAuthProtocolError):
@@ -2110,7 +2485,7 @@ def test_completed_end_turn_controls_text_finish_reason(monkeypatch, end_turn, e
         },
         {"type": "response.completed", "response": response},
     ]
-    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: iter(events))
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: (yield from events))
 
     normalized = list(provider.chat_stream(_provider_messages(), model="gpt-5.6-sol"))
     assert normalized[-1]["finish_reason"] == expected
@@ -2122,9 +2497,9 @@ def test_completed_rejects_malformed_end_turn(monkeypatch, end_turn):
     monkeypatch.setattr(
         provider,
         "_post_sse",
-        lambda *_args, **_kwargs: iter(
-            [{"type": "response.completed", "response": {"id": "response-1", "end_turn": end_turn}}]
-        ),
+        lambda *_args, **_kwargs: (yield {
+            "type": "response.completed", "response": {"id": "response-1", "end_turn": end_turn},
+        }),
     )
 
     with pytest.raises(ChatGPTOAuthProtocolError) as caught:
@@ -2367,7 +2742,8 @@ def test_cancel_current_requests_attempts_all_closes_and_reports_failures():
     first = OSError("first close failure")
     second = RuntimeError("second close failure")
     provider._active_responses.update(  # noqa: SLF001 - deterministic cancellation boundary test
-        [Response("first", first), Response("ok"), Response("second", second)]
+        provider_module._SseRequest(epoch=0, transport=response)
+        for response in [Response("first", first), Response("ok"), Response("second", second)]
     )
 
     with pytest.raises(RuntimeError) as caught:
@@ -2598,6 +2974,8 @@ def test_sse_http_error_body_has_a_total_deadline(monkeypatch):
             list(provider._post_sse("/responses", {}))  # noqa: SLF001
         assert caught.value.status == 429
         assert time.monotonic() - started < 0.4
+        assert isinstance(caught.value.__cause__, urllib.error.HTTPError)
+        assert caught.value.__cause__.closed
     finally:
         server.shutdown()
         server.server_close()
@@ -2693,6 +3071,305 @@ def test_json_first_401_is_closed_and_refreshed_without_reading_its_body(monkeyp
     assert refreshes == 1
     assert unauthorized_body.reads == 0
     assert unauthorized_body.closes == 1
+
+
+@pytest.mark.parametrize("separator", [b"\n\n", b"\r\n\r\n", b"\r\r", b"\n\r\r\n"])
+@pytest.mark.parametrize("chunk_size", [1, 8192])
+def test_sse_line_endings(monkeypatch, separator, chunk_size):
+    class Upstream(_BufferedUpstreamResponse):
+        def read1(self, size):
+            return super().read1(min(size, chunk_size))
+
+    body = (
+        b'data: {"type":"response.queued"}' + separator
+        + b'data: {"type":"response.completed",\r\ndata: "response":{"id":"ok"}}\r'
+    )
+    monkeypatch.setattr(provider_module, "token_for_request", lambda _path: _test_token())
+    monkeypatch.setattr(provider_module, "_urlopen_no_redirect", lambda *_args, **_kwargs: Upstream(body))
+    assert list(ChatGPTOAuthProvider()._post_sse("/responses", {})) == [
+        {"type": "response.queued"}, {"type": "response.completed", "response": {"id": "ok"}},
+    ]
+
+
+@pytest.mark.parametrize("when", ["send", "headers", "buffered", "read", "decode", "validation", "chat_validation"])
+def test_cancel_current_requests_stops_buffered_sse_before_commit(monkeypatch, when):
+    provider = ChatGPTOAuthProvider()
+    prepared = provider._native_responses_payload(model="gpt-5.5", input="hello")
+    token = _test_token()
+    token.account_id = prepared.snapshot.account_id
+    completed = (
+        b'data: {"type":"response.completed","response":{"id":"aborted","output":['
+        b'{"type":"reasoning","encrypted_content":"cancelled","summary":[]}]}}\n\n'
+    )
+    created = b'data: {"type":"response.created","response":{"id":"aborted"}}\n\n'
+    upstream = _BufferedUpstreamResponse(created + completed if when == "buffered" else completed)
+    monkeypatch.setattr(provider_module, "token_for_request", lambda _path: token)
+    monkeypatch.setattr(provider_module, "_urlopen_no_redirect", lambda *_args, **_kwargs: upstream)
+    stream = (
+        provider._stream_chat_payload(prepared, None, None) if when == "chat_validation"
+        else provider._stream_responses_payload(prepared)
+    )
+    if when == "send":
+        monkeypatch.setattr(provider_module, "_urlopen_no_redirect", lambda *a, **kw: pytest.fail("sent after cancel"))
+    if when == "buffered":
+        assert next(stream)["type"] == "response.created"
+        provider.cancel_current_requests()
+    else:
+        target, name = {
+            "send": (provider_module, "token_for_request"),
+            "headers": (provider_module, "_urlopen_no_redirect"),
+            "read": (upstream, "read1"),
+            "decode": (provider_module, "_decode_sse_block"),
+        }.get(when, (provider_module, "_validate_response_event"))
+        operation = getattr(target, name)
+
+        def cancel_before_return(*args, **kwargs):
+            result = operation(*args, **kwargs)
+            thread = threading.Thread(target=provider.cancel_current_requests)
+            thread.start()
+            thread.join()
+            return result
+
+        monkeypatch.setattr(target, name, cancel_before_return)
+
+    with pytest.raises(ChatGPTOAuthError, match="cancelled"):
+        next(stream)
+    assert provider._response_chains.reasoning_source(token.account_id, "cancelled") is None
+    with pytest.raises(ChatGPTOAuthInvalidRequestError, match="unknown"):
+        provider._response_chains.resolve("aborted", account_id=token.account_id)
+
+
+@pytest.mark.parametrize("all_requests", [True, False])
+def test_cancel_while_commit_waits_for_store(monkeypatch, all_requests):
+    provider = ChatGPTOAuthProvider()
+    account = provider.resolve_model("gpt-5.5")[0].account_id
+    store = provider._response_chains
+    parent = [{"type": "reasoning", "encrypted_content": "parent", "summary": []}]
+    store.commit("A", [], parent, account_id=account, request_model="gpt-5.5")
+    prepared = provider._native_responses_payload(model="gpt-5.5", input="hello", previous_response_id="A")
+    assert store._reasoning[account, "parent"].in_flight == 1
+    state = provider._sse_request()
+    waiting = threading.Event()
+    commit = store.commit
+
+    def entering_commit(*args, **kwargs):
+        waiting.set()
+        commit(*args, **kwargs)
+
+    monkeypatch.setattr(store, "commit", entering_commit)
+    output = [{"type": "reasoning", "encrypted_content": "late", "summary": []}]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with store._lock:
+            completion = pool.submit(provider._commit_response, state, prepared, {"id": "late"}, output)
+            assert waiting.wait(2)
+            cancel = (pool.submit(provider.cancel_current_requests) if all_requests
+                      else pool.submit(provider._cancel_sse_request, state))
+            cancel.result(timeout=1)
+        with pytest.raises(ChatGPTOAuthError, match="cancelled"):
+            completion.result(timeout=1)
+    assert store._reasoning[account, "parent"].in_flight == 0
+    assert list(store._chains) == [(account, "A")]
+    assert list(store._reasoning) == [(account, "parent")]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_cancel_at_commit_boundary_matches_stored_completion(monkeypatch, committed):
+    provider = ChatGPTOAuthProvider()
+    prepared = provider._native_responses_payload(model="gpt-5.5", input="hello")
+    store = provider._response_chains
+    output = [{"type": "reasoning", "encrypted_content": "race", "summary": []}]
+    event = {"type": "response.completed", "response": {"id": "race", "output": output}}
+    monkeypatch.setattr(provider, "_post_sse", lambda *a, **kw: (yield event))
+    target, name = (provider, "_commit_response") if committed else (provider_module, "_reasoning_keys")
+    operation = getattr(target, name)
+
+    def cancel_before_return(*args, **kwargs):
+        result = operation(*args, **kwargs)
+        provider.cancel_current_requests()
+        return result
+
+    monkeypatch.setattr(target, name, cancel_before_return)
+    stream = provider._stream_responses_payload(prepared)
+    if committed:
+        assert [item["type"] for item in stream] == ["response.completed"]
+    else:
+        with pytest.raises(ChatGPTOAuthError, match="cancelled"):
+            next(stream)
+    assert bool(store._chains) == committed
+    assert bool(store._reasoning) == committed
+
+
+@pytest.mark.parametrize("all_requests", [False, True])
+def test_cancel_closes_socket_before_waiting_for_pin_release(all_requests):
+    provider = ChatGPTOAuthProvider()
+    store = provider._response_chains
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+    store.commit("A", [], output, account_id="account", request_model="gpt-5.5")
+    with ExitStack() as stack, ThreadPoolExecutor(max_workers=1) as pool:
+        peers = []
+        for _ in range(2 if all_requests else 1):
+            _, sources = store.resolve("A", account_id="account")
+            state = stack.enter_context(provider._active_sse(provider._sse_request(), sources))
+            upstream, peer = socket.socketpair()
+            provider._track_sse_transport(state, stack.enter_context(upstream))
+            peers.append(stack.enter_context(peer))
+            peer.settimeout(1)
+        with store._lock:
+            cancel = (pool.submit(provider.cancel_current_requests) if all_requests
+                      else pool.submit(provider._cancel_sse_request, state))
+            for peer in peers:
+                assert peer.recv(1) == b""
+        cancel.result(timeout=1)
+        assert store._reasoning["account", "shared"].in_flight == 0
+
+
+@pytest.mark.parametrize("chat", [False, True])
+def test_cancel_releases_paused_stream_pin_without_resuming(monkeypatch, chat):
+    provider = ChatGPTOAuthProvider()
+    account = provider.resolve_model("gpt-5.5")[0].account_id
+    store = provider._response_chains
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+    store.commit("A", [], output, account_id=account, request_model="gpt-5.5")
+    prepared = provider._native_responses_payload(model="gpt-5.5", previous_response_id="A", input="hello")
+    event = {"type": "response.output_text.delta", "delta": "first"}
+    monkeypatch.setattr(provider, "_post_sse", lambda *a, **kw: (yield event))
+    stream = (
+        provider._stream_chat_payload(prepared, None, None) if chat else provider._stream_responses_payload(prepared)
+    )
+    next(stream)
+    entry = store._reasoning[account, "shared"]
+    assert entry.in_flight == 1
+    provider.cancel_current_requests()
+    assert entry.in_flight == 0
+    with pytest.raises(ChatGPTOAuthError, match="cancelled"):
+        next(stream)
+
+
+@pytest.mark.parametrize("uploading", [False, True])
+def test_cancel_interrupts_upload_or_response_header_wait_and_releases_pin(monkeypatch, uploading):
+    with socket.create_server(("127.0.0.1", 0)) as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.settimeout(3)
+        provider = ChatGPTOAuthProvider(base_url=f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=4)
+        token = _test_token()
+        token.account_id = provider.resolve_model("gpt-5.5")[0].account_id
+        monkeypatch.setattr(provider_module, "token_for_request", lambda _path: token)
+        store = provider._response_chains
+        output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+        store.commit("A", [], output, account_id=token.account_id, request_model="gpt-5.5")
+        body = "x" * (8 * 1024 * 1024) if uploading else "hello"
+        pending = pool.submit(provider.create_response, model="gpt-5.5", previous_response_id="A", input=body)
+        peer, _ = listener.accept()
+        with peer, peer.makefile("rb") as request:
+            peer.settimeout(2)
+            assert request.readline().startswith(b"POST /responses ")
+            length = int(http.client.parse_headers(request)["Content-Length"])
+            received = request.read(1 if uploading else length)
+            entry = store._reasoning[token.account_id, "shared"]
+            assert entry.in_flight == 1
+            provider.cancel_current_requests()
+            with pytest.raises(ChatGPTOAuthError, match="cancelled"):
+                pending.result(timeout=1)
+            assert entry.in_flight == 0
+            if uploading:
+                assert 0 < len(received) + len(request.read()) < length
+            else:
+                assert not request.read(1)
+
+
+def test_cancel_current_requests_interrupts_blocked_socket_read(monkeypatch):
+    provider = ChatGPTOAuthProvider()
+    monkeypatch.setattr(provider_module, "token_for_request", lambda _path: _test_token())
+    client, server = socket.socketpair()
+    with client, server, ThreadPoolExecutor(max_workers=1) as pool:
+        client.settimeout(3)
+        server.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        response = http.client.HTTPResponse(client)
+        response.begin()
+        monkeypatch.setattr(provider_module, "_urlopen_no_redirect", lambda *a, **kw: response)
+        reading = threading.Event()
+        readinto = response.fp.raw.readinto
+
+        def blocked_read(buffer):
+            reading.set()
+            return readinto(buffer)
+
+        monkeypatch.setattr(response.fp.raw, "readinto", blocked_read)
+        pending = pool.submit(next, provider._post_sse("/responses", {}))
+        assert reading.wait(2)
+        start = time.monotonic()
+        provider.cancel_current_requests()
+        with pytest.raises(ChatGPTOAuthError, match="SSE stream cancelled"):
+            pending.result(timeout=1)
+        assert time.monotonic() - start < 1
+
+
+def test_sse_dispatches_trailing_cr_without_another_read():
+    class OpenStream:
+        def read1(self, size):
+            return next(chunks)
+
+    chunks = iter([b'data: {"type":"response.queued"}\r\r'])
+    lines = provider_module._sse_lines(OpenStream())
+    assert next(lines) == b'data: {"type":"response.queued"}'
+    assert next(lines) == b""
+
+
+@pytest.mark.parametrize("status, expected", [(503, 503), ("failed", 429)])
+def test_nested_failure_response_status(status, expected):
+    event = {"type": "response.failed", "response": {"status": status, "status_code": 429}}
+    with pytest.raises(ChatGPTOAuthUpstreamError) as exc:
+        _validate_response_event(event)
+    assert exc.value.status == expected
+
+
+def test_nested_failure_with_both_error_objects():
+    event = {
+        "type": "error",
+        "error": {"code": "previous_response_not_found", "headers": {"Retry-After": "bad"}},
+        "response": {
+            "error": {"status_code": 429, "headers": {"retry-after": 17}},
+            "status_code": 400, "headers": {"Retry-After": 23},
+        },
+    }
+    with pytest.raises(ChatGPTOAuthUpstreamError) as exc:
+        _validate_response_event(event)
+    assert (exc.value.status, exc.value.retry_after) == (429, "17")
+    with pytest.raises(ChatGPTOAuthUpstreamError) as exc:
+        _validate_response_event({**event, "status": 429.5})
+    assert (exc.value.status, exc.value.retry_after) == (502, None)
+
+
+def test_retry_after_imf_fixdate():
+    cases = json.loads((Path(__file__).parent / "fixtures/retry-after.json").read_text())
+    for value in cases["valid"]:
+        assert ChatGPTOAuthUpstreamError(429, "busy", f"\t{value} ").retry_after == value
+    for value in cases["invalid"]:
+        assert ChatGPTOAuthUpstreamError(503, "busy", value).retry_after is None, value
+
+
+def test_direct_http_retry_after_trims_only_ows(monkeypatch):
+    def limited(*_args, **_kwargs):
+        raise urllib.error.HTTPError("http://localhost", 429, "limited", {"Retry-After": "17 \t"}, io.BytesIO())
+
+    monkeypatch.setattr(provider_module, "token_for_request", lambda _path: _test_token())
+    monkeypatch.setattr(provider_module, "_urlopen_no_redirect", limited)
+    with pytest.raises(ChatGPTOAuthUpstreamError) as exc:
+        list(ChatGPTOAuthProvider()._post_sse("/responses", {}))
+    assert exc.value.retry_after == "17"
+    assert ChatGPTOAuthUpstreamError(503, "busy", "17\r\n").retry_after is None
+
+
+def test_sse_strips_only_the_leading_utf8_bom(monkeypatch):
+    provider = ChatGPTOAuthProvider()
+    monkeypatch.setattr(provider_module, "token_for_request", lambda _path: _test_token())
+    monkeypatch.setattr(
+        provider_module, "_urlopen_no_redirect", lambda *_args, **_kwargs: _BufferedUpstreamResponse(body)
+    )
+    body = b'\xef\xbb\xbfdata: {"type":"response.queued"}\n\n\xef\xbb\xbfdata: invalid\n\n'
+    assert list(provider._post_sse("/responses", {})) == [{"type": "response.queued"}]
+    body = b'\xef\xbb\xbfdata: invalid\n\ndata: {"type":"response.completed","response":{"id":"ok"}}'
+    with pytest.raises(ChatGPTOAuthProtocolError, match="valid JSON"):
+        list(provider._post_sse("/responses", {}))
 
 
 def test_sse_first_401_is_closed_and_refreshed_without_reading_its_body(monkeypatch):
@@ -4914,10 +5591,36 @@ def test_codex_session_headers_derive_from_cache_key_and_metadata():
         "thread-id": "s-2",
         "x-client-request-id": "s-2",
     }
+    leading = "c2e607dfefcd240c8da0eb926af358f652494d565004ab9df90b97aa0c1e0f8a"
+    trailing = "d40dbf3e4a069460b5b3a13bd71a538e7e3dd92d522717d557734bbda07051fb"
+    payload = {"prompt_cache_key": " key"}
+    assert codex_session_headers(payload) == {
+        "session-id": leading,
+        "thread-id": leading,
+        "x-client-request-id": leading,
+    }
+    assert payload["prompt_cache_key"] == " key"
+    assert codex_session_headers({"client_metadata": {"session_id": "key ", "thread_id": " key"}}) == {
+        "session-id": trailing,
+        "thread-id": leading,
+        "x-client-request-id": leading,
+    }
     assert codex_session_headers({}) == {}
     assert codex_session_headers({"prompt_cache_key": "   "}) == {}
-    assert codex_session_headers({"prompt_cache_key": "a\r\nInjected: 1"}) == {}
-    assert codex_session_headers({"client_metadata": {"session_id": "s", "thread_id": "t\nx"}}) == {}
+
+
+def test_provider_rejects_controls_in_session_identifiers():
+    provider = ChatGPTOAuthProvider()
+    invalid = {"prompt_cache_key": "a\r\nInjected: 1"}
+    for options in (invalid, {"client_metadata": {"session_id": "s\0x"}}, {"client_metadata": {"thread_id": "t\x7fx"}}):
+        with pytest.raises(ChatGPTOAuthInvalidRequestError, match="control characters"):
+            provider.chat(_provider_messages(), model="gpt-5.5", **options)
+        with pytest.raises(ChatGPTOAuthInvalidRequestError, match="control characters"):
+            provider.create_response(input="test", model="gpt-5.5", **options)
+    with pytest.raises(ChatGPTOAuthInvalidRequestError, match="control characters"):
+        provider.compact_messages(_provider_messages(), model="gpt-5.5", **invalid)
+    with pytest.raises(ChatGPTOAuthInvalidRequestError, match="control characters"):
+        provider.compact_responses(input="test", model="gpt-5.5", **invalid)
 
 
 def test_responses_requests_carry_codex_session_headers_only_with_a_key(monkeypatch):
@@ -4987,6 +5690,12 @@ def test_web_search_event_joins_multi_query_when_query_matches_queries():
                 },
             }
         )
+
+
+@pytest.mark.parametrize("patch", [{"id": ""}, {"summary": [{"type": [], "text": "invalid"}]}])
+def test_native_reasoning_requires_valid_replay_fields(patch):
+    with pytest.raises(ChatGPTOAuthInvalidRequestError):
+        normalize_native_responses_input([{"type": "reasoning", "summary": [], "encrypted_content": "opaque", **patch}])
 
 
 def test_normalize_native_responses_input_and_tools_parity():
@@ -5060,6 +5769,153 @@ def test_normalize_native_responses_input_and_tools_parity():
     ):
         with pytest.raises(ChatGPTOAuthInvalidRequestError):
             normalize_native_responses_tools(bad_tools)
+
+
+def test_native_invalid_event_fields_and_envelopes_never_commit(monkeypatch):
+    provider = ChatGPTOAuthProvider()
+    completed = {"type": "response.completed", "response": {"id": "rejected"}}
+    invalid = [
+        {"type": "response.created", "response": {}, "item_id": ""},
+        {"type": "response.queued", "sequence_number": False},
+        {"type": "response.queued", "sequence_number": -1},
+        {"type": "response.queued", "sequence_number": 2**53},
+        {"type": "response.output_text.delta", "delta": "ok", "logprobs": False},
+        {"type": "response.output_text.done", "text": "ok", "logprobs": {}},
+        {"type": "response.function_call_arguments.done", "name": False},
+        {"type": "response.function_call_arguments.done", "name": ""},
+        {"type": "response.output_item.done", "item": {"type": "reasoning", "summary": []}, "item_id": 42},
+        {"type": "response.content_part.added", "part": {"type": "output_text", "text": ""}, "item_id": ""},
+        {"type": "response.output_text.delta", "delta": "ok", "item_id": False},
+        {"type": "response.web_search_call.completed", "item_id": ""},
+        {"type": "response.output_text.delta"},
+        {"type": "response.function_call_arguments.delta"},
+        {"type": "response.function_call_arguments.delta", "delta": 42},
+        {"type": "response.reasoning_summary_text.delta", "summary_index": 0, "delta": None},
+        {"type": "response.reasoning_text.delta", "content_index": 0, "delta": False},
+        {"type": "response.output_text.done"},
+        {"type": "response.output_text.done", "text": None},
+        {"type": "response.reasoning_text.done", "text": 42},
+        {"type": "response.reasoning_summary_text.done", "summary_index": 0, "item_id": "r"},
+        {"type": "response.reasoning_summary_text.done", "summary_index": 0, "item_id": " ", "text": "ok"},
+        {"type": "response.function_call_arguments.done", "arguments": {}},
+        {"type": "response.image_generation_call.partial_image", "partial_image_b64": []},
+        {"type": "response.in_progress", "response": []},
+        {"type": "response.queued", "response": False},
+        {**completed, "item_id": ""},
+    ]
+    envelopes = [
+        {"object": False}, {"object": "chat"}, {"model": 42}, {"model": ""}, {"status": None},
+        {"error": {}}, {"incomplete_details": {}}, {"output_text": False},
+    ]
+    for space in " \t\n\r\v\f":
+        envelopes.extend([{"model": space + "model"}, {"model": "model" + space}])
+    for item in [
+        {"type": "reasoning", "summary": [], "status": False},
+        {"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}", "status": False},
+    ]:
+        with pytest.raises(ChatGPTOAuthInvalidRequestError, match="status"):
+            normalize_native_responses_input([item])
+        envelopes.append({"output": [item]})
+    for fields in envelopes:
+        invalid.append({"type": "response.completed", "response": {"id": "rejected", **fields}})
+
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: (yield from events))
+    for event in invalid:
+        events = [event, completed]
+        with pytest.raises(ChatGPTOAuthProtocolError):
+            provider.create_response(model="gpt-5.5", input="test")
+        with pytest.raises(ChatGPTOAuthInvalidRequestError, match="unknown"):
+            provider.create_response(model="gpt-5.5", input=[], previous_response_id="rejected")
+
+
+def test_native_optional_event_fields_and_completed_defaults(monkeypatch):
+    provider = ChatGPTOAuthProvider()
+    prefix = [
+        {"type": "response.future_event", "item_id": False, "delta": 42},
+        {"type": "response.reasoning_summary_part.added", "summary_index": 0},
+        {"type": "response.queued", "response": None, "sequence_number": 0},
+        {"type": "response.in_progress", "response": {}},
+        {"type": "response.output_text.delta", "delta": "", "logprobs": []},
+        {"type": "response.output_text.done", "text": "", "item_id": None, "logprobs": None},
+        {"type": "response.reasoning_text.done", "text": ""},
+        {"type": "response.function_call_arguments.delta", "delta": ""},
+        {"type": "response.function_call_arguments.done", "arguments": None, "name": None},
+        {"type": "response.function_call_arguments.done", "arguments": "{}", "name": "f"},
+        {"type": "response.image_generation_call.partial_image", "partial_image_b64": None},
+        {"type": "response.image_generation_call.partial_image", "partial_image_b64": "AQID"},
+    ]
+
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: (yield from events))
+    for fields, expected in [
+        ({}, "gpt-5.5"),
+        ({"object": None, "model": None, "error": None, "incomplete_details": None, "output_text": None}, "gpt-5.5"),
+        ({"object": "response", "model": "served", "status": "completed"}, "served"),
+    ]:
+        events = [*prefix, {"type": "response.completed", "response": {"id": "accepted", **fields}}]
+        result = provider.create_response(model="gpt-5.5", input="test")
+        assert (result["object"], result["model"], result["status"]) == ("response", expected, "completed")
+
+
+@pytest.mark.parametrize("chat", [False, True])
+def test_reasoning_without_item_model_uses_completed_model(monkeypatch, chat):
+    provider = ChatGPTOAuthProvider()
+    account = provider.resolve_model("gpt-5.5")[0].account_id
+    item = {"type": "reasoning", "encrypted_content": "shared", "summary": []}
+    events = [
+        {"type": "response.output_item.done", "item": item},
+        {"type": "response.completed", "response": {"id": "served", "model": "gpt-5.4", "output": [item]}},
+    ]
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: (yield from events))
+    if chat:
+        list(provider.chat_stream(_provider_messages(), model="gpt-5.5"))
+    else:
+        assert provider.create_response(model="gpt-5.5", input="test")["model"] == "gpt-5.4"
+    assert provider._response_chains.reasoning_source(account, "shared") == "gpt-5.4"
+
+
+def test_native_responses_commit_only_consistent_indexed_output(monkeypatch):
+    golden = json.loads((Path(__file__).parent / "fixtures/native-responses-media.json").read_text())
+    provider = ChatGPTOAuthProvider()
+    output = deepcopy(golden["output"])
+    output[0]["model"] = "gpt-5.5"
+    done = [
+        {"type": "response.output_item.done", "output_index": index, "item": item}
+        for index, item in enumerate(output)
+    ]
+    events = [*reversed(done), {"type": "response.completed", "response": {"id": "first"}}]
+    requests = []
+
+    def stream(_path, payload, **kwargs):
+        requests.append(payload)
+        yield from events
+
+    monkeypatch.setattr(provider, "_post_sse", stream)
+    first = provider.create_response(model="gpt-5.5", input="first", responses_lite=False)
+    assert first["output"] == output
+    events[-1] = {"type": "response.completed", "response": {"id": "second", "output": output}}
+    second = provider.create_response(model="gpt-5.5", input=[], previous_response_id="first", responses_lite=False)
+    assert second["output"] == output
+    assert requests[1]["input"][1:] == golden["output"]
+    with pytest.raises(ChatGPTOAuthInvalidRequestError, match="image_generation_call"):
+        provider.create_response(model="gpt-5.5", input=[], previous_response_id="first", responses_lite=True)
+    events = golden["valid_stream"]
+    valid = provider.create_response(model="gpt-5.5", input="test", responses_lite=False)
+    assert valid["output"] == events[-1]["response"]["output"]
+    assert valid["usage"] == events[-1]["response"]["usage"]
+    assert valid["id"] == events[-1]["response"]["id"]
+    assert "model" not in valid["output"][0]
+    prefix = requests[-1]["input"]
+    events = [{"type": "response.completed", "response": {"id": "replay", "output": []}}]
+    for branch in ({"previous_response_id": valid["id"], "input": []}, {"input": [*prefix, *valid["output"]]}):
+        provider.create_response(model="gpt-5.5", responses_lite=False, **branch)
+        assert requests[-1]["input"] == [*prefix, *valid["output"][1:]]
+    for events in golden["invalid_streams"]:
+        with pytest.raises(ChatGPTOAuthProtocolError):
+            provider.create_response(model="gpt-5.5", input="test")
+        response_id = events[-1]["response"]["id"]
+        expected = "unknown" if response_id == response_id.strip() else "trimmed"
+        with pytest.raises(ChatGPTOAuthInvalidRequestError, match=expected):
+            provider.create_response(model="gpt-5.5", input=[], previous_response_id=response_id)
 
 
 def test_compact_responses_retains_all_items_and_completed_output_fallback_chains(monkeypatch):
@@ -5174,7 +6030,7 @@ def test_create_responses_stream_ignores_annotation_added_and_unknown_events(mon
             },
         },
     ]
-    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: iter(events))
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: (yield from events))
 
     emitted = list(provider.create_responses_stream(model="gpt-5.5", input="hi"))
     assert [event["type"] for event in emitted] == [

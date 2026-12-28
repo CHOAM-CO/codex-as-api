@@ -200,7 +200,7 @@ def test_expiration_returns_datetime(make_jwt):
     assert dt is not None
     import datetime as _dt
 
-    assert dt.tzinfo is _dt.UTC
+    assert dt.tzinfo is _dt.timezone.utc
 
 
 def test_expiration_missing_exp_returns_none(make_jwt):
@@ -586,7 +586,7 @@ def test_load_token_data_accepts_official_managed_auth_modes(auth_json_factory, 
 def test_load_token_data_expiration_extracted(auth_json_factory):
     import datetime as _dt
 
-    future_exp = int(_dt.datetime(2099, 1, 1, tzinfo=_dt.UTC).timestamp())
+    future_exp = int(_dt.datetime(2099, 1, 1, tzinfo=_dt.timezone.utc).timestamp())
     path = auth_json_factory(access_payload={"exp": future_exp})
     data = load_token_data(str(path))
     assert data.access_expires_at is not None
@@ -763,7 +763,7 @@ def test_proactive_refresh_coalesces_and_preserves_partial_response(monkeypatch,
     assert all(result.access_token == refreshed_access for result in results)
     assert all(result.refresh_token == "refresh-preserved" for result in results)
     assert all(result.id_token == id_token for result in results)
-    assert results[0].access_expires_at > _dt.datetime.now(_dt.UTC) + _dt.timedelta(minutes=5)
+    assert results[0].access_expires_at > _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(minutes=5)
 
 
 @pytest.mark.parametrize("name", ["id_token", "refresh_token"])

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -8,6 +9,7 @@ import {
   ChatGPTOAuthProtocolError,
   resolveAuthPath,
 } from "./auth.js";
+import { copyJsonObject } from "./utf8-json.js";
 
 export const RESPONSES_LITE_ENV = "CODEX_AS_API_RESPONSES_LITE";
 export const CODEX_METADATA_ENV = "CODEX_AS_API_CODEX_METADATA";
@@ -117,9 +119,18 @@ interface CacheEntry {
 const INSTALLATION_NAMESPACE = "d2c81270-8f15-5e8d-a5c4-4cdbf2c21fd0";
 const WINDOW_ID = crypto.randomUUID();
 
+// Scope the caller's signal to model preparation, and the shared signal to the loader.
+export const catalogSignal = new AsyncLocalStorage<AbortSignal | undefined>();
+
+interface CatalogFlight {
+  controller: AbortController;
+  result: Promise<ModelCatalogSnapshot>;
+  waiters: number;
+}
+
 export class ModelCatalogCache {
   private readonly entries = new Map<string, CacheEntry>();
-  private readonly flights = new Map<string, Promise<ModelCatalogSnapshot>>();
+  private readonly flights = new Map<string, CatalogFlight>();
   private readonly revisions = new Map<string, number>();
 
   constructor(
@@ -136,40 +147,61 @@ export class ModelCatalogCache {
     key: string,
     fetchCatalog: () => Promise<ModelCatalogFetchResult>,
   ): Promise<ModelCatalogSnapshot> {
+    const caller = catalogSignal.getStore();
+    caller?.throwIfAborted();
     const current = this.entries.get(key);
     if (current != null && current.expiresAtMonotonic > this.monotonicNow()) {
       return current.snapshot;
     }
 
-    const existingFlight = this.flights.get(key);
-    if (existingFlight != null) return existingFlight;
-
-    const observedRevision = this.revisions.get(key) ?? 0;
-    const flight = (async () => {
-      const result = await fetchCatalog();
-      const fetchedAt = this.wallNow();
-      const snapshot = parseModelCatalog(result.value, {
-        key,
-        etag: result.etag,
-        fetchedAt,
-        expiresAt: fetchedAt + this.ttlMs,
+    let flight = this.flights.get(key);
+    if (!flight) {
+      const controller = new AbortController();
+      const { signal } = controller;
+      const result = (async () => {
+        const observedRevision = this.revisions.get(key) ?? 0;
+        const result = await catalogSignal.run(signal, fetchCatalog);
+        signal.throwIfAborted();
+        const fetchedAt = this.wallNow();
+        const snapshot = parseModelCatalog(result.value, {
+          key,
+          etag: result.etag,
+          fetchedAt,
+          expiresAt: fetchedAt + this.ttlMs,
+        });
+        if ((this.revisions.get(key) ?? 0) !== observedRevision) {
+          throw new ChatGPTOAuthCatalogUnavailableError(
+            "model catalog was invalidated while a refresh was in flight",
+          );
+        }
+        this.entries.set(key, {
+          snapshot,
+          expiresAtMonotonic: this.monotonicNow() + this.ttlMs,
+        });
+        return snapshot;
+      })().finally(() => {
+        if (!signal.aborted) this.flights.delete(key);
       });
-      if ((this.revisions.get(key) ?? 0) !== observedRevision) {
-        throw new ChatGPTOAuthCatalogUnavailableError(
-          "model catalog was invalidated while a refresh was in flight",
-        );
-      }
-      this.entries.set(key, {
-        snapshot,
-        expiresAtMonotonic: this.monotonicNow() + this.ttlMs,
-      });
-      return snapshot;
-    })();
-    this.flights.set(key, flight);
+      flight = { controller, result, waiters: 0 };
+      this.flights.set(key, flight);
+    }
+    flight.waiters++;
+    if (!caller) return flight.result;
+    let abort: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      abort = () => {
+        if (--flight.waiters === 0 && this.flights.get(key) === flight) {
+          this.flights.delete(key);
+          flight.controller.abort();
+        }
+        reject(caller.reason);
+      };
+      caller.addEventListener("abort", abort, { once: true });
+    });
     try {
-      return await flight;
+      return await Promise.race([flight.result, cancelled]);
     } finally {
-      this.flights.delete(key);
+      caller.removeEventListener("abort", abort!);
     }
   }
 
@@ -484,7 +516,7 @@ export function buildCodexClientMetadata(opts: {
   const threadId = existing[THREAD_ID_KEY] == null
     ? sessionId
     : requireMetadataIdentity(existing[THREAD_ID_KEY], `client_metadata.${THREAD_ID_KEY}`);
-  const metadata = { ...existing } as Record<string, string>;
+  const metadata = copyJsonObject(existing) as Record<string, string>;
   const installationId = uuidV5(
     `codex-as-api:${path.resolve(resolveAuthPath(opts.authJsonPath))}`,
     INSTALLATION_NAMESPACE,
@@ -508,7 +540,7 @@ export function buildCodexClientMetadata(opts: {
 }
 
 function requireMetadataIdentity(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.trim().length === 0) {
+  if (typeof value !== "string" || !/[^ ]/.test(value)) {
     throw new ChatGPTOAuthInvalidRequestError(`${field} must be a non-empty string when codex_metadata is enabled`);
   }
   return value;

@@ -328,6 +328,12 @@ async fn worker(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn device_login_blocks_browser_start() {
+        let m = DeviceLogin::new(Arc::new(|_, _, _| Ok(()))).unwrap();
+        m.reserve("device").unwrap();
+        assert!(matches!(start(&m).await, Err(StartError::InProgress)));
+    }
+    #[tokio::test]
     async fn authorization_fields_and_cancellation_close_listener() {
         let commit = std::sync::Arc::new(
             |_: Value, _: Instant, _: &mut crate::device_login::SessionFence<'_>| Ok(()),

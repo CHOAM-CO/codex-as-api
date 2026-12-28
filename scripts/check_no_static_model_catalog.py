@@ -391,7 +391,12 @@ def find_forbidden_catalogs(paths: Iterable[Path]) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("paths", nargs="+", type=Path)
+    root = Path(__file__).resolve().parents[1]
+    parser.add_argument(
+        "paths", nargs="*", type=Path,
+        default=[root / path for path in ("config", "src", "ts/src", "rust/src")],
+        help="source paths or release artifacts (defaults to the CI source paths)",
+    )
     args = parser.parse_args()
 
     missing = [str(path) for path in args.paths if not path.exists()]

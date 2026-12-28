@@ -7,11 +7,10 @@ use axum::response::Response;
 use axum::response::{IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
-use futures::stream;
+use futures::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -27,11 +26,13 @@ use crate::anthropic_adapter::{
 use crate::auth;
 use crate::codex_config::CodexConfig;
 use crate::messages::{Message, MessageRole, ToolCall, ToolSchema};
+use crate::model_capabilities::ClientMetadata;
 use crate::model_catalog::ModelInfo;
 use crate::o200k_tokenizer::count_ordinary;
 use crate::provider::{
     parse_usage, resolve_reasoning_effort_with_fallback, validate_image_content_values,
-    ChatGPTOAuthProvider, CompactControls, GenerationControls, ProviderError, ResolvedModel,
+    ChatGPTOAuthProvider, CompactControls, GenerationControls, PendingCommit, PreparedChatStream,
+    ProviderError, ResolvedModel, ASCII_WHITESPACE,
 };
 use crate::strict_json;
 use crate::transcribe::{
@@ -129,7 +130,7 @@ pub struct ChatCompletionRequest {
     pub previous_response_id: Option<String>,
     pub service_tier: Option<String>,
     pub text: Option<Value>,
-    pub client_metadata: Option<HashMap<String, String>>,
+    pub client_metadata: Option<ClientMetadata>,
     pub codex_metadata: Option<bool>,
     #[serde(default)]
     pub responses_lite: PresentJsonValue,
@@ -236,15 +237,7 @@ fn with_retry_after(error: &ProviderError, mut body: Value) -> Value {
         ..
     } = error
     {
-        if let Ok(value) = header.to_str() {
-            const HTTP_DATE: &str = "%a, %d %b %Y %H:%M:%S GMT";
-            if (!value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()))
-                || chrono::NaiveDateTime::parse_from_str(value, HTTP_DATE)
-                    .is_ok_and(|date| date.format(HTTP_DATE).to_string() == value)
-            {
-                body["error"]["retry_after"] = json!(value);
-            }
-        }
+        body["error"]["retry_after"] = json!(header);
     }
     body
 }
@@ -491,6 +484,15 @@ fn reject_explicit_null_fields(body: &Value, fields: &[&str]) -> Result<(), Prov
     Ok(())
 }
 
+fn validate_client_metadata_values(metadata: &ClientMetadata) -> Result<(), ProviderError> {
+    if metadata.values().any(|value| !value.is_string()) {
+        return Err(ProviderError::InvalidRequest(
+            "client_metadata values must be strings".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_openai_chat_message_fields(body: &Value) -> Result<(), ProviderError> {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return Ok(());
@@ -682,6 +684,8 @@ const ANTHROPIC_COMPACT_FIELDS: &[&str] = &[
 
 const OPENAI_RESPONSES_FIELDS: &[&str] = &[
     "model",
+    "max_output_tokens",
+    "prompt_cache_retention",
     "input",
     "instructions",
     "tools",
@@ -689,6 +693,7 @@ const OPENAI_RESPONSES_FIELDS: &[&str] = &[
     "parallel_tool_calls",
     "stream",
     "store",
+    "truncation",
     "user",
     "include",
     "reasoning",
@@ -847,20 +852,74 @@ fn responses_stream_error_event(error: &ProviderError) -> Event {
     Event::default().event("error").data(body.to_string())
 }
 
-struct DownstreamEventReceiver {
-    receiver: tokio::sync::mpsc::Receiver<Event>,
+struct CancelOnDrop {
     cancellation: Arc<AtomicBool>,
+    pending: tokio::sync::oneshot::Receiver<PendingCommit>,
 }
 
-impl Drop for DownstreamEventReceiver {
+impl CancelOnDrop {
+    fn defer(prepared: PreparedChatStream) -> (PreparedChatStream, Self) {
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let mut prepared = prepared.cancel_when(cancellation.clone());
+        let pending = prepared.defer_commit();
+        (
+            prepared,
+            Self {
+                cancellation,
+                pending,
+            },
+        )
+    }
+
+    fn commit(&mut self) -> Result<(), ProviderError> {
+        if let Ok(commit) = self.pending.try_recv() {
+            commit()?;
+        }
+        Ok(())
+    }
+
+    fn json(mut self, value: Value) -> Response {
+        // Keep the guard in the body until Hyper polls again after the data frame.
+        let mut data = Some(value.to_string());
+        let body = stream::poll_fn(move |_| {
+            std::task::Poll::Ready(match data.take() {
+                Some(json) => Some(Ok(json)),
+                None => self.commit().err().map(Err),
+            })
+        });
+        (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            axum::body::Body::from_stream(body),
+        )
+            .into_response()
+    }
+}
+
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.cancellation.store(true, Ordering::Release);
     }
 }
 
-fn send_sse_event_with_backpressure(
-    sender: &tokio::sync::mpsc::Sender<Event>,
-    mut event: Event,
+struct DownstreamEventReceiver<T> {
+    delivery: CancelOnDrop,
+    receiver: tokio::sync::mpsc::Receiver<T>,
+}
+
+impl<T> DownstreamEventReceiver<T> {
+    async fn recv(&mut self) -> Result<Option<T>, ProviderError> {
+        let event = self.receiver.recv().await;
+        // Only the poll after the last body frame acknowledges the whole turn.
+        if event.is_none() {
+            self.delivery.commit()?;
+        }
+        Ok(event)
+    }
+}
+
+fn send_sse_event_with_backpressure<T>(
+    sender: &tokio::sync::mpsc::Sender<T>,
+    mut event: T,
     cancellation: &AtomicBool,
     disconnected_message: &str,
 ) -> Result<(), ProviderError> {
@@ -1227,9 +1286,7 @@ async fn login_start(
         Err(()) => return management_error(StatusCode::BAD_REQUEST, "invalid_request"),
     };
     let result = match method {
-        LoginMethod::Browser => state
-            .login
-            .start_browser()
+        LoginMethod::Browser => crate::browser_login::start(&state.login)
             .await
             .map(|started| (StatusCode::ACCEPTED, Json(started)).into_response()),
         LoginMethod::Device => state
@@ -2326,7 +2383,7 @@ fn effective_reasoning_effort_with_fallback(
 }
 
 fn generation_controls(
-    reasoning: Option<Value>,
+    mut reasoning: Option<Value>,
     safety_identifier: Option<String>,
     prompt_cache_options: Option<Value>,
     verbosity: Option<String>,
@@ -2350,8 +2407,12 @@ fn generation_controls(
             "prompt_cache_options is not supported by the Codex OAuth HTTP transport".to_string(),
         ));
     }
+    // Routes validate both effort fields together and pass the resolved wire effort separately.
+    if let Some(Value::Object(options)) = &mut reasoning {
+        options.shift_remove("effort");
+    }
     Ok(GenerationControls {
-        reasoning: reasoning.clone(),
+        reasoning,
         reasoning_summary: None,
         allow_disabled_reasoning_fallback: false,
         safety_identifier: None,
@@ -2441,11 +2502,6 @@ fn anthropic_prompt_cache_key(
     headers: &HeaderMap,
 ) -> Result<Option<String>, ProviderError> {
     if let Some(explicit) = optional_string_field(body, "prompt_cache_key")? {
-        if explicit.trim().is_empty() {
-            return Err(ProviderError::InvalidRequest(
-                "prompt_cache_key must be a non-empty string when provided".to_string(),
-            ));
-        }
         return Ok(Some(explicit));
     }
 
@@ -2527,7 +2583,7 @@ fn extract_responses_reasoning_summary(
         return Ok((Some(reasoning_val), None));
     }
     let mut cleaned = object.clone();
-    let summary_val = cleaned.remove("summary");
+    let summary_val = cleaned.shift_remove("summary");
     let reasoning_summary = match summary_val {
         None | Some(Value::Null) => None,
         Some(Value::String(summary))
@@ -2874,13 +2930,10 @@ async fn resolve_route_model_typed(
     state: &AppState,
     requested: Option<String>,
 ) -> Result<ResolvedModel, ProviderError> {
-    let provider = state.provider.clone();
-    task::spawn_blocking(move || match requested {
-        Some(model) => provider.resolve_model(Some(&model)),
-        None => provider.configured_or_default_model(),
-    })
-    .await
-    .map_err(|error| ProviderError::Request(format!("blocking provider task failed: {error}")))?
+    match requested {
+        Some(model) => state.provider.resolve_model(Some(&model)).await,
+        None => state.provider.configured_or_default_model().await,
+    }
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -2930,29 +2983,21 @@ async fn resolve_anthropic_route_model(
             "model is required".to_string(),
         ));
     }
-    let provider = state.provider.clone();
-    task::spawn_blocking(move || {
-        if let Some(model) = compact_override {
-            return provider.resolve_model(Some(&model));
+    if let Some(model) = compact_override {
+        return state.provider.resolve_model(Some(&model)).await;
+    }
+    let Some(requested) = requested else {
+        return state.provider.configured_or_default_model().await;
+    };
+    if requested.starts_with("claude-") {
+        return resolve_route_model_typed(state, env_nonempty("CODEX_AS_API_SUBAGENT_MODEL")).await;
+    }
+    match state.provider.resolve_model(Some(&requested)).await {
+        Err(ProviderError::ModelNotFound(_)) if fallback => {
+            state.provider.configured_or_default_model().await
         }
-        let Some(requested) = requested else {
-            return provider.configured_or_default_model();
-        };
-        if requested.starts_with("claude-") {
-            if let Some(model) = env_nonempty("CODEX_AS_API_SUBAGENT_MODEL") {
-                return provider.resolve_model(Some(&model));
-            }
-            return provider.configured_or_default_model();
-        }
-        match provider.resolve_model(Some(&requested)) {
-            Err(ProviderError::ModelNotFound(_)) if fallback => {
-                provider.configured_or_default_model()
-            }
-            resolved => resolved,
-        }
-    })
-    .await
-    .map_err(|error| ProviderError::Request(format!("blocking provider task failed: {error}")))?
+        resolved => resolved,
+    }
 }
 
 fn append_anthropic_usage_log(
@@ -3040,11 +3085,9 @@ fn openai_model_value(model: &ModelInfo, created: i64) -> Value {
 }
 
 async fn models(State(state): State<AppState>) -> axum::response::Response {
-    let provider = state.provider.clone();
-    let snapshot = match task::spawn_blocking(move || provider.model_catalog_snapshot()).await {
-        Ok(Ok(snapshot)) => snapshot,
-        Ok(Err(error)) => return provider_error_response(&error),
-        Err(error) => return join_error_response(error),
+    let snapshot = match state.provider.model_catalog_snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return provider_error_response(&error),
     };
     let created = snapshot.fetched_at.timestamp();
     let data: Vec<Value> = snapshot
@@ -3059,11 +3102,9 @@ async fn model_by_id(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> axum::response::Response {
-    let provider = state.provider.clone();
-    let snapshot = match task::spawn_blocking(move || provider.model_catalog_snapshot()).await {
-        Ok(Ok(snapshot)) => snapshot,
-        Ok(Err(error)) => return provider_error_response(&error),
-        Err(error) => return join_error_response(error),
+    let snapshot = match state.provider.model_catalog_snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return provider_error_response(&error),
     };
     let Some(model) = snapshot.models.iter().find(|model| model.slug == id) else {
         return (
@@ -3084,10 +3125,9 @@ async fn model_by_id(
 
 async fn health(State(state): State<AppState>) -> axum::response::Response {
     let auth_available = auth::is_auth_locally_available(state.auth_path.as_deref());
-    let provider = state.provider.clone();
-    let snapshot = match task::spawn_blocking(move || provider.model_catalog_snapshot()).await {
-        Ok(Ok(snapshot)) => snapshot,
-        Ok(Err(error)) => {
+    let snapshot = match state.provider.model_catalog_snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
             let auth_available = auth_available && !matches!(error, ProviderError::Auth(_));
             return json_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -3107,27 +3147,6 @@ async fn health(State(state): State<AppState>) -> axum::response::Response {
                     }),
                 ),
             );
-        }
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "status": "error",
-                    "auth_available": auth_available,
-                    "catalog_status": "unavailable",
-                    "catalog_fetched_at": null,
-                    "catalog_expires_at": null,
-                    "model": null,
-                    "reasoning_effort": null,
-                    "context_window": null,
-                    "auto_compact_token_limit": null,
-                    "error": {
-                        "type": "server_error",
-                        "message": "health preflight failed",
-                    },
-                })),
-            )
-                .into_response();
         }
     };
     let provider = state.provider.clone();
@@ -3286,6 +3305,10 @@ async fn chat_completions(
     validate_openai_chat_message_fields(&body).map_err(|error| provider_error_response(&error))?;
     normalize_assistant_optional_content(&mut body);
     let request: ChatCompletionRequest = parse_openai_request(body)?;
+    if let Some(metadata) = &request.client_metadata {
+        validate_client_metadata_values(metadata)
+            .map_err(|error| provider_error_response(&error))?;
+    }
     request
         .responses_lite
         .reject_explicit_null("responses_lite")
@@ -3337,54 +3360,42 @@ async fn chat_completions(
     )
     .map_err(|error| provider_error_response(&error))?;
 
+    let provider = state.provider.clone();
+    let provider_for_prepare = provider.clone();
+    let prepared = task::spawn_blocking(move || {
+        provider_for_prepare.prepare_chat_stream_for_resolved_model_with_controls(
+            &messages,
+            tools.as_deref(),
+            request.temperature,
+            reasoning_effort.as_deref(),
+            max_tokens,
+            stop.as_deref(),
+            request.prompt_cache_key.as_deref(),
+            subagent.as_deref(),
+            memgen_request,
+            previous_response_id.as_deref(),
+            resolved,
+            tool_choice.as_ref(),
+            request.service_tier.as_deref(),
+            request.text.as_ref(),
+            request.client_metadata.as_ref(),
+            request.codex_metadata,
+            responses_lite.as_ref(),
+            request.parallel_tool_calls,
+            &controls,
+        )
+    })
+    .await
+    .map_err(join_error_response)?
+    .map_err(|error| provider_error_response(&error))?;
+    let (prepared, delivery) = CancelOnDrop::defer(prepared);
+    let model_id = request_model;
     if request.stream.unwrap_or(false) {
-        let provider = state.provider.clone();
-        let model_id = request_model;
         let request_id = format!(
             "chatcmpl-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..24]
         );
         let created = chrono::Utc::now().timestamp();
-        let temperature = request.temperature;
-        let prompt_cache_key = request.prompt_cache_key.clone();
-        let tool_choice = tool_choice.clone();
-        let service_tier = request.service_tier.clone();
-        let text = request.text.clone();
-        let client_metadata = request.client_metadata.clone();
-        let codex_metadata = request.codex_metadata;
-        let responses_lite = responses_lite.clone();
-        let parallel_tool_calls = request.parallel_tool_calls;
-
-        let provider_for_prepare = provider.clone();
-        let prepared = task::spawn_blocking(move || {
-            provider_for_prepare.prepare_chat_stream_for_resolved_model_with_controls(
-                &messages,
-                tools.as_deref(),
-                temperature,
-                reasoning_effort.as_deref(),
-                max_tokens,
-                stop.as_deref(),
-                prompt_cache_key.as_deref(),
-                subagent.as_deref(),
-                memgen_request,
-                previous_response_id.as_deref(),
-                resolved,
-                tool_choice.as_ref(),
-                service_tier.as_deref(),
-                text.as_ref(),
-                client_metadata.as_ref(),
-                codex_metadata,
-                responses_lite.as_ref(),
-                parallel_tool_calls,
-                &controls,
-            )
-        })
-        .await
-        .map_err(join_error_response)?;
-        let prepared = prepared.map_err(|error| provider_error_response(&error))?;
-        let cancellation = Arc::new(AtomicBool::new(false));
-        let prepared = prepared.cancel_when(cancellation.clone());
-
         let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(32);
         let mut stream_state = OpenAiStreamState {
             request_id,
@@ -3408,7 +3419,7 @@ async fn chat_completions(
             })?;
 
         let worker_sender = sender.clone();
-        let worker_cancellation = cancellation.clone();
+        let worker_cancellation = delivery.cancellation.clone();
         let worker = task::spawn_blocking(move || {
             provider.stream_prepared_chat(prepared, |event| {
                 for chunk in stream_state.push(&event)? {
@@ -3448,68 +3459,21 @@ async fn chat_completions(
         });
 
         let event_stream = stream::unfold(
-            DownstreamEventReceiver {
-                receiver,
-                cancellation,
-            },
+            DownstreamEventReceiver { delivery, receiver },
             |mut downstream| async move {
-                downstream
-                    .receiver
-                    .recv()
-                    .await
-                    .map(|event| (Ok::<Event, std::convert::Infallible>(event), downstream))
+                let event = match downstream.recv().await {
+                    Ok(event) => event?,
+                    Err(error) => openai_stream_error_event(&error),
+                };
+                Some((Ok::<Event, std::convert::Infallible>(event), downstream))
             },
         );
         Ok(Sse::new(event_stream).into_response())
     } else {
-        let provider = state.provider.clone();
-        let model_id = request_model.clone();
-        let temperature = request.temperature;
-        let prompt_cache_key = request.prompt_cache_key.clone();
-        let service_tier = request.service_tier.clone();
-        let text = request.text.clone();
-        let client_metadata = request.client_metadata.clone();
-        let codex_metadata = request.codex_metadata;
-        let responses_lite = responses_lite.clone();
-        let parallel_tool_calls = request.parallel_tool_calls;
-
-        let result = task::spawn_blocking(move || {
-            let tools_ref = tools.as_deref();
-            let stop_ref: Option<Vec<String>> = stop;
-            let stop_slice = stop_ref.as_deref();
-
-            let prepared = provider.prepare_chat_stream_for_resolved_model_with_controls(
-                &messages,
-                tools_ref,
-                temperature,
-                reasoning_effort.as_deref(),
-                max_tokens,
-                stop_slice,
-                prompt_cache_key.as_deref(),
-                subagent.as_deref(),
-                memgen_request,
-                previous_response_id.as_deref(),
-                resolved,
-                tool_choice.as_ref(),
-                service_tier.as_deref(),
-                text.as_ref(),
-                client_metadata.as_ref(),
-                codex_metadata,
-                responses_lite.as_ref(),
-                parallel_tool_calls,
-                &controls,
-            )?;
-            provider.chat_prepared(prepared)
-        })
-        .await
-        .map_err(join_error_response)?;
-
-        let response = match result {
-            Ok(resp) => resp,
-            Err(e) => {
-                return Err(provider_error_response(&e));
-            }
-        };
+        let response = task::spawn_blocking(move || provider.chat_prepared(prepared))
+            .await
+            .map_err(join_error_response)?
+            .map_err(|error| provider_error_response(&error))?;
         if response
             .raw
             .as_ref()
@@ -3595,8 +3559,29 @@ async fn chat_completions(
                 .insert("usage".to_string(), openai_usage_value(usage));
         }
 
-        Ok(Json(result_obj).into_response())
+        Ok(delivery.json(result_obj))
     }
+}
+
+fn consume_native_sdk_hints(body: &Value) -> Result<Option<&'static str>, ProviderError> {
+    let max_tokens = body.get("max_output_tokens");
+    if max_tokens.is_some_and(|value| positive_js_safe_integer(value).is_none()) {
+        return Err(ProviderError::InvalidRequest(
+            "max_output_tokens must be a positive integer".to_string(),
+        ));
+    }
+    let retention = body.get("prompt_cache_retention");
+    if retention.is_some_and(|value| value != "24h") {
+        return Err(ProviderError::InvalidRequest(
+            "prompt_cache_retention must be \"24h\"".to_string(),
+        ));
+    }
+    Ok(match (max_tokens, retention) {
+        (Some(_), Some(_)) => Some("max_output_tokens, prompt_cache_retention"),
+        (Some(_), None) => Some("max_output_tokens"),
+        (None, Some(_)) => Some("prompt_cache_retention"),
+        (None, None) => None,
+    })
 }
 
 async fn openai_responses(
@@ -3609,6 +3594,8 @@ async fn openai_responses(
         .map_err(|error| provider_error_response(&error))?;
     reject_unknown_top_level_fields(&body, OPENAI_RESPONSES_FIELDS)
         .map_err(|error| provider_error_response(&error))?;
+    let ignored_fields =
+        consume_native_sdk_hints(&body).map_err(|error| provider_error_response(&error))?;
     reject_explicit_null_fields(
         &body,
         &[
@@ -3645,8 +3632,16 @@ async fn openai_responses(
             }
         }
     }
+    if !body["truncation"].is_null() && body["truncation"] != "disabled" {
+        return Err(provider_error_response(&ProviderError::InvalidRequest(
+            "truncation is not supported by the private Codex OAuth transport".to_string(),
+        )));
+    }
     if let Some(user) = body.get("user") {
-        if user.as_str().is_none_or(|u| u.trim().is_empty()) {
+        if user
+            .as_str()
+            .is_none_or(|u| u.trim_matches(ASCII_WHITESPACE).is_empty())
+        {
             return Err(provider_error_response(&ProviderError::InvalidRequest(
                 "user must be a non-empty string when provided".to_string(),
             )));
@@ -3696,35 +3691,35 @@ async fn openai_responses(
         false,
     )
     .map_err(|error| provider_error_response(&error))?;
-    let tool_choice = match body.get("tool_choice").filter(|v| !v.is_null()) {
-        None => None,
-        Some(Value::String(s)) => Some(Value::String(s.clone())),
-        Some(Value::Object(obj)) => {
-            if obj.get("type").and_then(Value::as_str) == Some("function")
-                && obj.get("function").is_some()
-            {
-                parse_openai_tool_choice(Some(&Value::Object(obj.clone())))
-                    .map_err(|error| provider_error_response(&error))?
-            } else {
-                Some(Value::Object(obj.clone()))
-            }
+    let tool_choice = match body.get("tool_choice") {
+        Some(choice)
+            if matches!(
+                choice["type"].as_str(),
+                Some("web_search" | "web_search_preview")
+            ) =>
+        {
+            Some(json!({"type":"web_search"}))
         }
-        Some(_) => {
-            return Err(provider_error_response(&ProviderError::InvalidRequest(
-                "tool_choice must be a string or object".to_string(),
-            )));
+        Some(choice) if choice["type"] == "function" && choice.get("function").is_some() => {
+            parse_openai_tool_choice(Some(choice))
+                .map_err(|error| provider_error_response(&error))?
         }
+        choice => choice.cloned(),
     };
     let include = match body.get("include").filter(|v| !v.is_null()) {
         None => None,
         Some(Value::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let s = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
-                    provider_error_response(&ProviderError::InvalidRequest(
-                        "include must be an array of non-empty strings".to_string(),
-                    ))
-                })?;
+                let s = item
+                    .as_str()
+                    .filter(|s| !s.is_empty() && !s.contains(ASCII_WHITESPACE))
+                    .ok_or_else(|| {
+                        provider_error_response(&ProviderError::InvalidRequest(
+                            "include must be an array of non-empty strings without whitespace"
+                                .to_string(),
+                        ))
+                    })?;
                 out.push(s.to_string());
             }
             Some(out)
@@ -3764,16 +3759,9 @@ async fn openai_responses(
     let client_metadata = match body.get("client_metadata").filter(|v| !v.is_null()) {
         None => None,
         Some(Value::Object(obj)) => {
-            let mut map = HashMap::new();
-            for (k, v) in obj {
-                let s = v.as_str().ok_or_else(|| {
-                    provider_error_response(&ProviderError::InvalidRequest(
-                        "client_metadata values must be strings".to_string(),
-                    ))
-                })?;
-                map.insert(k.clone(), s.to_string());
-            }
-            Some(map)
+            validate_client_metadata_values(obj)
+                .map_err(|error| provider_error_response(&error))?;
+            Some(obj.clone())
         }
         Some(_) => {
             return Err(provider_error_response(&ProviderError::InvalidRequest(
@@ -3848,24 +3836,20 @@ async fn openai_responses(
     .map_err(join_error_response)?
     .map_err(|error| provider_error_response(&error))?;
 
-    if stream {
-        let cancellation = Arc::new(AtomicBool::new(false));
-        let prepared = prepared.cancel_when(cancellation.clone());
-        let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(32);
+    let (prepared, delivery) = CancelOnDrop::defer(prepared);
+    let mut response = if stream {
+        let (sender, receiver) = tokio::sync::mpsc::channel(32);
         let worker_sender = sender.clone();
-        let worker_cancellation = cancellation.clone();
+        let worker_cancellation = delivery.cancellation.clone();
         let worker = task::spawn_blocking(move || {
             provider.stream_prepared_native_responses(prepared, |event| {
-                let event_type = event
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("message");
+                let event_type = event["type"].as_str().unwrap();
                 let payload_text = serde_json::to_string(&event).map_err(|error| {
                     ProviderError::Request(format!("failed to serialize SSE event: {error}"))
                 })?;
                 send_sse_event_with_backpressure(
                     &worker_sender,
-                    Event::default().event(event_type).data(payload_text),
+                    Ok(Event::default().event(event_type).data(payload_text)),
                     &worker_cancellation,
                     "OpenAI Responses SSE client disconnected",
                 )
@@ -3880,30 +3864,40 @@ async fn openai_responses(
                 ))),
             };
             if let Some(error) = error {
-                let _ = sender.send(responses_stream_error_event(&error)).await;
+                let _ = sender.send(Err(error)).await;
             }
         });
-        let event_stream = stream::unfold(
-            DownstreamEventReceiver {
-                receiver,
-                cancellation,
-            },
-            |mut downstream| async move {
-                downstream
-                    .receiver
-                    .recv()
-                    .await
-                    .map(|event| (Ok::<Event, std::convert::Infallible>(event), downstream))
-            },
-        );
-        Ok(Sse::new(event_stream).into_response())
+        let mut downstream = DownstreamEventReceiver { delivery, receiver };
+        let first = downstream
+            .receiver
+            .recv()
+            .await
+            .expect("native responses always emit response.completed or an error")
+            .map_err(|error| provider_error_response(&error))?;
+        let remaining = stream::unfold(downstream, |mut downstream| async move {
+            let event = downstream
+                .recv()
+                .await
+                .transpose()?
+                .and_then(|event| event)
+                .unwrap_or_else(|error| responses_stream_error_event(&error));
+            Some((Ok::<Event, std::convert::Infallible>(event), downstream))
+        });
+        Sse::new(stream::iter([Ok(first)]).chain(remaining)).into_response()
     } else {
         let result = task::spawn_blocking(move || provider.create_native_response(prepared))
             .await
             .map_err(join_error_response)?
             .map_err(|error| provider_error_response(&error))?;
-        Ok(Json(result).into_response())
+        delivery.json(result)
+    };
+    if let Some(fields) = ignored_fields {
+        response.headers_mut().insert(
+            "x-codex-as-api-ignored-fields",
+            axum::http::HeaderValue::from_static(fields),
+        );
     }
+    Ok(response)
 }
 
 async fn openai_responses_compact(
@@ -4660,9 +4654,9 @@ async fn anthropic_messages(
 ) -> Result<axum::response::Response, axum::response::Response> {
     let mut body = anthropic_json(payload)?;
     if let Some(obj) = body.as_object_mut() {
-        obj.remove("temperature");
-        obj.remove("top_p");
-        obj.remove("top_k");
+        obj.shift_remove("temperature");
+        obj.shift_remove("top_p");
+        obj.shift_remove("top_k");
     }
     reject_unsupported_proxy_extension_presence(&body, true)
         .map_err(|error| anthropic_provider_error_response(&error))?;
@@ -4847,55 +4841,41 @@ async fn anthropic_messages(
 
     let max_tokens = None;
 
-    let tool_choice_val: Option<Value> = tool_choice;
-    let text_val: Option<Value> = text;
     let responses_lite_val = body.get("responses_lite").cloned();
-
+    let provider = state.provider.clone();
+    let log_cache_key = prompt_cache_key.clone();
+    let provider_for_prepare = provider.clone();
+    let prepared = task::spawn_blocking(move || {
+        provider_for_prepare.prepare_chat_stream_for_resolved_model_with_controls(
+            &messages,
+            tools.as_deref(),
+            None,
+            reasoning_effort.as_deref(),
+            max_tokens,
+            stop.as_deref(),
+            prompt_cache_key.as_deref(),
+            subagent.as_deref(),
+            memgen_request,
+            None,
+            resolved,
+            tool_choice.as_ref(),
+            service_tier.as_deref(),
+            text.as_ref(),
+            None,
+            Some(false),
+            responses_lite_val.as_ref(),
+            parallel_tool_calls,
+            &controls,
+        )
+    })
+    .await
+    .map_err(join_error_response)?
+    .map_err(|error| anthropic_provider_error_response(&error))?;
+    let (prepared, delivery) = CancelOnDrop::defer(prepared.provenance_only());
     if stream {
-        let provider = state.provider.clone();
-        let log_cache_key = prompt_cache_key.clone();
-
-        let prepared = task::spawn_blocking({
-            let provider = provider.clone();
-            move || {
-                let tools_ref = tools.as_deref();
-                let stop_ref = stop.as_deref();
-                let tc_ref = tool_choice_val.as_ref();
-                let text_ref = text_val.as_ref();
-
-                provider.prepare_chat_stream_for_resolved_model_with_controls(
-                    &messages,
-                    tools_ref,
-                    None,
-                    reasoning_effort.as_deref(),
-                    max_tokens,
-                    stop_ref,
-                    prompt_cache_key.as_deref(),
-                    subagent.as_deref(),
-                    memgen_request,
-                    None,
-                    resolved,
-                    tc_ref,
-                    service_tier.as_deref(),
-                    text_ref,
-                    None,
-                    Some(false),
-                    responses_lite_val.as_ref(),
-                    parallel_tool_calls,
-                    &controls,
-                )
-            }
-        })
-        .await
-        .map_err(join_error_response)?;
-
-        let prepared = prepared.map_err(|error| anthropic_provider_error_response(&error))?;
-
-        let cancellation = Arc::new(AtomicBool::new(false));
-        let prepared = prepared.cancel_when(cancellation.clone());
         let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(32);
         let worker_sender = sender.clone();
-        let worker_cancellation = cancellation.clone();
+        let worker_cancellation = delivery.cancellation.clone();
         let thinking_display = thinking_controls.display;
         let backend_model_for_stream = backend_model.clone();
         let worker = task::spawn_blocking(move || {
@@ -4964,55 +4944,21 @@ async fn anthropic_messages(
         });
 
         let event_stream = stream::unfold(
-            DownstreamEventReceiver {
-                receiver,
-                cancellation,
-            },
+            DownstreamEventReceiver { delivery, receiver },
             |mut downstream| async move {
-                downstream
-                    .receiver
-                    .recv()
-                    .await
-                    .map(|event| (Ok::<Event, std::convert::Infallible>(event), downstream))
+                let event = match downstream.recv().await {
+                    Ok(event) => event?,
+                    Err(error) => anthropic_stream_error_event(&error),
+                };
+                Some((Ok::<Event, std::convert::Infallible>(event), downstream))
             },
         );
         Ok(Sse::new(event_stream).into_response())
     } else {
-        let provider = state.provider.clone();
-        let log_cache_key = prompt_cache_key.clone();
-        let result = task::spawn_blocking(move || {
-            let tools_ref = tools.as_deref();
-            let stop_ref = stop.as_deref();
-            let tc_ref = tool_choice_val.as_ref();
-            let text_ref = text_val.as_ref();
-
-            let prepared = provider.prepare_chat_stream_for_resolved_model_with_controls(
-                &messages,
-                tools_ref,
-                None,
-                reasoning_effort.as_deref(),
-                max_tokens,
-                stop_ref,
-                prompt_cache_key.as_deref(),
-                subagent.as_deref(),
-                memgen_request,
-                None,
-                resolved,
-                tc_ref,
-                service_tier.as_deref(),
-                text_ref,
-                None,
-                Some(false),
-                responses_lite_val.as_ref(),
-                parallel_tool_calls,
-                &controls,
-            )?;
-            provider.chat_prepared(prepared)
-        })
-        .await
-        .map_err(join_error_response)?;
-
-        let response = result.map_err(|error| anthropic_provider_error_response(&error))?;
+        let response = task::spawn_blocking(move || provider.chat_prepared(prepared))
+            .await
+            .map_err(join_error_response)?
+            .map_err(|error| anthropic_provider_error_response(&error))?;
 
         let out = internal_response_to_anthropic_with_options(
             &response,
@@ -5038,7 +4984,7 @@ async fn anthropic_messages(
             })
             .await;
         }
-        Ok(Json(out).into_response())
+        Ok(delivery.json(out))
     }
 }
 
@@ -5048,6 +4994,7 @@ mod live_catalog_tests {
     use axum::extract::Query;
     use axum::http::header::CONTENT_TYPE;
     use base64::Engine;
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
     use std::sync::Mutex;
@@ -5215,7 +5162,7 @@ mod live_catalog_tests {
         ] {
             let error = ProviderError::UpstreamHttp {
                 status,
-                retry_after: Some(value.parse().unwrap()),
+                retry_after: auth::RetryAfter::parse(value),
                 message: format!(
                     "context_length_exceeded Bearer firstSecret Authorization: Basic secondSecret eyJabc.xyz.sig \
                      sk-0123456789abcdefSecret Authorization: authSecret\nCookie: sid=thirdSecret; x=fourthSecret\n\
@@ -7462,8 +7409,11 @@ mod tests {
         assert!(!cancellation.load(Ordering::Acquire));
 
         let mut downstream = DownstreamEventReceiver {
+            delivery: CancelOnDrop {
+                cancellation: cancellation.clone(),
+                pending: tokio::sync::oneshot::channel().1,
+            },
             receiver,
-            cancellation: cancellation.clone(),
         };
         assert!(downstream.receiver.recv().await.is_some());
         tokio::time::timeout(Duration::from_secs(1), worker)
@@ -7642,7 +7592,6 @@ mod tests {
             "type": "response.completed",
             "response": {
                 "id": state.completed_response_id(),
-                "output": [],
                 "usage": state.response_usage()
             }
         });
@@ -7785,9 +7734,15 @@ mod tests {
     }
 
     async fn start_recording_upstream() -> (String, RecordingState, JoinHandle<()>) {
+        start_recording_upstream_with_models(test_models().await).await
+    }
+
+    async fn start_recording_upstream_with_models(
+        models: Json<Value>,
+    ) -> (String, RecordingState, JoinHandle<()>) {
         let state = RecordingState::default();
         let app = Router::new()
-            .route("/models", get(test_models))
+            .route("/models", get(move || async move { models }))
             .route("/responses", post(record_responses_request))
             .route("/responses/compact", post(record_compact_request))
             .with_state(state.clone());
@@ -7801,6 +7756,7 @@ mod tests {
 
     #[derive(Clone)]
     struct GatedSseState {
+        active_body: Arc<Semaphore>,
         early_emitted: Arc<Semaphore>,
         release_completion: Arc<Semaphore>,
     }
@@ -7809,7 +7765,6 @@ mod tests {
         let body_stream = stream::unfold((0u8, state), |(stage, state)| async move {
             match stage {
                 0 => {
-                    state.early_emitted.add_permits(1);
                     let event = json!({
                         "type": "response.output_text.delta",
                         "delta": "early"
@@ -7823,8 +7778,11 @@ mod tests {
                     ))
                 }
                 1 => {
-                    let permit = state.release_completion.acquire().await.unwrap();
-                    permit.forget();
+                    {
+                        let _active = state.active_body.acquire().await.unwrap();
+                        state.early_emitted.add_permits(1);
+                        state.release_completion.acquire().await.unwrap().forget();
+                    }
                     let output_item = json!({
                         "type": "response.output_item.done",
                         "item": {
@@ -7838,7 +7796,6 @@ mod tests {
                         "response": {
                             "id": "resp-incremental",
                             "end_turn": true,
-                            "output": [],
                             "usage": {
                                 "input_tokens": 2,
                                 "output_tokens": 1,
@@ -7866,6 +7823,7 @@ mod tests {
 
     async fn start_gated_sse_upstream() -> (String, GatedSseState, JoinHandle<()>) {
         let state = GatedSseState {
+            active_body: Arc::new(Semaphore::new(1)),
             early_emitted: Arc::new(Semaphore::new(0)),
             release_completion: Arc::new(Semaphore::new(0)),
         };
@@ -7902,7 +7860,7 @@ mod tests {
     }
 
     async fn fixed_status_response(State(status): State<StatusCode>) -> impl IntoResponse {
-        (status, "upstream rejected request")
+        (status, [("retry-after", "23")], "upstream rejected request")
     }
 
     async fn start_fixed_status_upstream(status: u16) -> (String, JoinHandle<()>) {
@@ -9208,6 +9166,51 @@ mod tests {
             &model_for_settings(Some(100_000), Some(0), None, None),
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn nested_ultra_reaches_the_wire_as_the_resolved_effort() {
+        let mut model = live_model("live-model", 1, false);
+        model["supported_reasoning_levels"][4] = json!({"effort":"xhigh", "description":"xhigh"});
+        model["multi_agent_reasoning_effort"] = json!("xhigh");
+        let (upstream, recording, upstream_handle) =
+            start_recording_upstream_with_models(Json(json!({"models": [model]}))).await;
+        let (api, auth_path, api_handle) =
+            start_api_server(&upstream, "live-model", test_codex_config(None, None, None)).await;
+        let client = reqwest::Client::new();
+        for (route, mut body) in [
+            ("responses", json!({"input":"hello"})),
+            (
+                "chat/completions",
+                json!({"messages":[{"role":"user","content":"hello"}]}),
+            ),
+        ] {
+            body["reasoning"] = json!({"effort":"ultra", "context":"current_turn"});
+            let url = format!("{api}/v1/{route}");
+            for stream in [false, true] {
+                body["stream"] = json!(stream);
+                let response = client.post(&url).json(&body).send().await.unwrap();
+                let status = response.status();
+                let text = response.text().await.unwrap();
+                assert_eq!(
+                    status,
+                    reqwest::StatusCode::OK,
+                    "{route} stream={stream}: {text}"
+                );
+            }
+            body["reasoning_effort"] = json!("xhigh");
+            let conflict = client.post(&url).json(&body).send().await.unwrap();
+            assert_eq!(conflict.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+        let requests = recording.requests();
+        assert_eq!(requests.len(), 4);
+        for request in requests {
+            assert_eq!(request.body["reasoning"]["effort"], "xhigh");
+            assert_eq!(request.body["reasoning"]["context"], "current_turn");
+        }
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -12543,6 +12546,9 @@ mod tests {
         .await;
         let client = reqwest::Client::new();
 
+        let image = json!({"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": "A".repeat(1024 * 1024)
+        }});
         // Turn 1 (non-streaming): emits signed thinking block + tool_use block.
         let turn1 = client
             .post(format!("{api_url}/v1/messages"))
@@ -12551,7 +12557,7 @@ mod tests {
                 "model": "claude-sonnet-4-5",
                 "max_tokens": 256,
                 "system": "Use tools carefully.",
-                "messages": [{"role": "user", "content": "Find rust docs."}],
+                "messages": [{"role": "user", "content": [image, {"type":"text", "text":"Find rust docs."}]}],
                 "tools": [{
                     "name": "lookup",
                     "description": "Lookup docs",
@@ -12586,7 +12592,7 @@ mod tests {
                 "max_tokens": 256,
                 "stream": true,
                 "system": "Use tools carefully.",
-                "messages": [{"role": "user", "content": "Find rust docs."}],
+                "messages": [{"role": "user", "content": [image, {"type":"text", "text":"Find rust docs."}]}],
                 "tools": [{
                     "name": "lookup",
                     "description": "Lookup docs",
@@ -12691,6 +12697,15 @@ mod tests {
                 }
             ])
         );
+
+        let replay = client
+            .post(format!("{api_url}/v1/responses"))
+            .json(&json!({"model":"gpt-5.6-sol", "input":"next", "previous_response_id":"resp-recorded"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(replay.text().await.unwrap().contains("unknown"));
 
         // /v1/messages/compact replays matching signature and filters cross-model signature.
         let other_model_sig = crate::reasoning_signature::encode_reasoning_signature(
@@ -12933,6 +12948,632 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_responses_media_golden() {
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/native-responses-media.json"
+        ))
+        .unwrap();
+        let mut media = live_model("media", 1, true);
+        media["input_modalities"] = json!(["text", "image", "audio"]);
+        media["comp_hash"] = json!("revision-A");
+        let models = Json(json!({"models": [media, live_model("silent", 2, false)]}));
+        let (upstream_url, recording, upstream_handle) =
+            start_recording_upstream_with_models(models).await;
+        let (api_url, auth_path, api_handle) =
+            start_api_server(&upstream_url, "media", test_codex_config(None, None, None)).await;
+        let client = reqwest::Client::new();
+        let url = format!("{api_url}/v1/responses");
+        let catalog: Value = client
+            .get(format!("{api_url}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let model = &catalog["data"][0];
+        assert_eq!(model["input_modalities"], media["input_modalities"]);
+        assert_eq!(model["use_responses_lite"], true);
+        assert_eq!(model["comp_hash"], "revision-A");
+
+        let mut base = golden["request"].clone();
+        base["model"] = json!("media");
+        let cases = golden["rejected"].as_array().unwrap();
+        let result = &golden["result"];
+        let message = json!({"type":"message", "role":"user", "content":[result["output"][2]]});
+        for patch in cases.iter().chain(&[
+            json!({"model":"silent", "input":[result]}),
+            json!({"model":"silent", "input":[message]}),
+        ]) {
+            let mut body = base.clone();
+            body.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            let res = client.post(&url).json(&body).send().await.unwrap();
+            assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST, "{patch}");
+            if patch.get("truncation").is_some() {
+                assert_eq!(
+                    res.json::<Value>().await.unwrap()["error"]["message"],
+                    "truncation is not supported by the private Codex OAuth transport"
+                );
+            }
+        }
+        assert!(recording.requests().is_empty());
+        recording.set_response_output(golden["output"].as_array().unwrap().clone());
+        let mut full = golden["normalized"].as_array().unwrap().clone();
+        let mut body = base.clone();
+        for (index, (hints, ignored)) in [
+            (golden["hints"].clone(), golden["ignored"].as_str()),
+            (golden["hints"].clone(), golden["ignored"].as_str()),
+            (golden["accepted"].clone(), None),
+            (
+                json!({"max_output_tokens": 9007199254740991_i64}),
+                Some("max_output_tokens"),
+            ),
+            (
+                json!({"prompt_cache_retention":"24h"}),
+                Some("prompt_cache_retention"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request = body.clone();
+            if index == 0 {
+                request.as_object_mut().unwrap().shift_remove("include");
+                request["truncation"] = json!("disabled");
+            } else if index == 1 {
+                request["include"] = json!(["reasoning.encrypted_content"]);
+                request["truncation"] = Value::Null;
+            }
+            request["stream"] = json!(index == 1);
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(hints.as_object().unwrap().clone());
+            let res = client.post(&url).json(&request).send().await.unwrap();
+            assert_eq!(res.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                res.headers()
+                    .get("x-codex-as-api-ignored-fields")
+                    .map(|v| v.to_str().unwrap()),
+                ignored
+            );
+            let text = res.text().await.unwrap();
+            let wire = &recording.requests()[index];
+            assert_eq!(wire.body["input"], json!(full));
+            assert_eq!(wire.body["store"], false);
+            assert_eq!(wire.body["stream"], true);
+            assert_eq!(wire.body["tools"][0]["strict"], false);
+            assert_eq!(wire.body["tools"][1]["type"], "web_search");
+            assert_eq!(wire.body["include"], golden["include"]);
+            assert_eq!(wire.body["prompt_cache_key"], base["prompt_cache_key"]);
+            for key in [
+                "max_output_tokens",
+                "prompt_cache_retention",
+                "truncation",
+                "client_metadata",
+                "previous_response_id",
+            ] {
+                assert!(wire.body.get(key).is_none());
+            }
+            assert!(wire
+                .headers
+                .get(crate::model_capabilities::LITE_HEADER_NAME)
+                .is_none());
+            for key in ["session-id", "thread-id", "x-client-request-id"] {
+                assert_eq!(
+                    wire.headers[key],
+                    golden["session_header"].as_str().unwrap()
+                );
+            }
+            if index == 0 {
+                let completed: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(completed["output"], golden["output"]);
+                full.extend(completed["output"].as_array().unwrap().clone());
+                full.extend([result.clone(), message.clone()]);
+                body["input"] = json!(full);
+            } else if index == 1 {
+                assert!(text.contains("event: response.completed"));
+            } else if index == 2 {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&text).unwrap()["output"],
+                    golden["output"]
+                );
+                assert_eq!(wire.body["tool_choice"], json!({"type":"web_search"}));
+                assert!(wire.body.get("instructions").is_none());
+            }
+        }
+        body["codex_metadata"] = json!(false);
+        body["client_metadata"] = json!({
+            "session_id": base["prompt_cache_key"], "z": "0", "10": "1", "2": "2", "a": "3",
+            "thread_id": golden["thread_id"]
+        });
+        for _ in 0..2 {
+            let res = client.post(&url).json(&body).send().await.unwrap();
+            assert_eq!(res.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                recording.requests().last().unwrap().body["client_metadata"].to_string(),
+                body["client_metadata"].to_string()
+            );
+        }
+        let recorded = recording.requests();
+        let wire = recorded.last().unwrap();
+        assert_eq!(
+            wire.headers["session-id"],
+            golden["session_header"].as_str().unwrap()
+        );
+        for key in ["thread-id", "x-client-request-id"] {
+            assert_eq!(wire.headers[key], golden["thread_header"].as_str().unwrap());
+        }
+        body.as_object_mut()
+            .unwrap()
+            .extend(golden["unicode_session"].as_object().unwrap().clone());
+        let res = client.post(&url).json(&body).send().await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let recorded = recording.requests();
+        let wire = recorded.last().unwrap();
+        assert_eq!(wire.body["prompt_cache_key"], body["prompt_cache_key"]);
+        for (key, value) in golden["unicode_headers"].as_object().unwrap() {
+            assert_eq!(wire.headers[key.as_str()], value.as_str().unwrap());
+        }
+        for entry in body["include"].as_array().unwrap() {
+            assert!(wire.body["include"].as_array().unwrap().contains(entry));
+        }
+        for choice in golden["function_choices"].as_array().unwrap() {
+            base["tool_choice"] = choice.clone();
+            let res = client.post(&url).json(&base).send().await.unwrap();
+            assert_eq!(res.status(), reqwest::StatusCode::OK, "{choice}");
+            assert_eq!(
+                recording.requests().last().unwrap().body["tool_choice"],
+                golden["function_choices"][0]
+            );
+        }
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_response_chain_model_switch_matches_full_replay() {
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/native-responses-media.json"
+        ))
+        .unwrap();
+        let case = &golden["cross_model"];
+        let source = case["source"].as_str().unwrap();
+        let mut models = [
+            live_model(source, 1, false),
+            live_model(case["target"].as_str().unwrap(), 2, false),
+        ];
+        for model in &mut models {
+            model["comp_hash"] = json!("revision-A");
+        }
+        let (upstream_url, recording, upstream_handle) =
+            start_recording_upstream_with_models(Json(json!({"models": models}))).await;
+        let (api_url, auth_path, api_handle) =
+            start_api_server(&upstream_url, source, test_codex_config(None, None, None)).await;
+        let client = reqwest::Client::new();
+        let url = format!("{api_url}/v1/responses");
+        recording.set_response_output(case["output"].as_array().unwrap().clone());
+        let first: Value = client
+            .post(&url)
+            .json(&json!({"model":source,"input":"first"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let prefix = recording.requests()[0].body["input"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let mut replay = prefix.clone();
+        assert_eq!(first["output"], case["output"]);
+        recording.set_completed_response_id(json!("resp-branch"));
+        recording.set_response_output(vec![]);
+        replay.extend_from_slice(first["output"].as_array().unwrap());
+        let mut expected = prefix;
+        expected.extend_from_slice(case["expected"].as_array().unwrap());
+        for branch in [
+            json!({"model":case["target"], "input":[], "previous_response_id":first["id"]}),
+            json!({"model":case["target"], "input":replay}),
+        ] {
+            let res = client.post(&url).json(&branch).send().await.unwrap();
+            assert_eq!(res.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                recording.requests().last().unwrap().body["input"],
+                json!(expected)
+            );
+        }
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_responses_commit_only_consistent_indexed_output() {
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/native-responses-media.json"
+        ))
+        .unwrap();
+        let (upstream_url, recording, upstream_handle) = start_recording_upstream().await;
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_url,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let url = format!("{api_url}/v1/responses");
+        let body = json!({"model":"gpt-5.5", "input":"first", "responses_lite":false});
+        let mut output = golden["output"].clone();
+        output[0]["model"] = body["model"].clone();
+        recording.set_response_output(vec![]);
+        recording.set_response_prefix_events(output.as_array().unwrap().iter().enumerate().rev().map(|(index, item)| {
+            json!({"type":"response.output_item.done", "output_index":index, "item":item})
+        }).collect());
+        let first: Value = client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(first["output"], output);
+        let mut next = body.clone();
+        next["previous_response_id"] = first["id"].clone();
+        next["input"] = json!([]);
+        recording.set_emit_completed(false);
+        recording.set_trailing_event(
+            json!({"type":"response.completed", "response":{"id":"valid", "output":output}}),
+        );
+        let second: Value = client
+            .post(&url)
+            .json(&next)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(second["output"], output);
+        assert_eq!(
+            &recording.requests()[1].body["input"].as_array().unwrap()[1..],
+            golden["output"].as_array().unwrap()
+        );
+        let (completed, prefix) = golden["valid_stream"]
+            .as_array()
+            .unwrap()
+            .split_last()
+            .unwrap();
+        recording.set_response_prefix_events(prefix.to_vec());
+        recording.set_trailing_event(completed.clone());
+        let valid: Value = client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(valid["output"], completed["response"]["output"]);
+        assert_eq!(valid["usage"], completed["response"]["usage"]);
+        assert_eq!(valid["id"], completed["response"]["id"]);
+        let mut expected = recording.requests().last().unwrap().body["input"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let output = valid["output"].as_array().unwrap();
+        let mut replay = body.clone();
+        replay["input"] = json!([expected.as_slice(), output].concat());
+        expected.extend_from_slice(&output[1..]); // The model from done is incompatible.
+        next["previous_response_id"] = valid["id"].clone();
+        recording.set_response_prefix_events(vec![]);
+        recording.set_trailing_event(
+            json!({"type":"response.completed", "response":{"id":"replay", "output":[]}}),
+        );
+        for branch in [&next, &replay] {
+            let res = client.post(&url).json(branch).send().await.unwrap();
+            assert_eq!(res.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                recording.requests().last().unwrap().body["input"],
+                json!(expected)
+            );
+        }
+        for stream in golden["invalid_streams"].as_array().unwrap() {
+            let (completed, prefix) = stream.as_array().unwrap().split_last().unwrap();
+            recording.set_response_prefix_events(prefix.to_vec());
+            recording.set_trailing_event(completed.clone());
+            let rejected = client.post(&url).json(&body).send().await.unwrap();
+            assert_eq!(
+                rejected.status(),
+                reqwest::StatusCode::BAD_GATEWAY,
+                "{stream}"
+            );
+            next["previous_response_id"] = completed["response"]["id"].clone();
+            let unknown = client.post(&url).json(&next).send().await.unwrap();
+            assert_eq!(unknown.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn responses_stream_preserves_http_errors_before_first_event() {
+        for status in [400, 429, 502, 503] {
+            let (upstream_url, upstream_handle) = start_fixed_status_upstream(status).await;
+            let (api_url, auth_path, api_handle) = start_api_server(
+                &upstream_url,
+                "gpt-5.5",
+                test_codex_config(None, None, None),
+            )
+            .await;
+            let response = reqwest::Client::new()
+                .post(format!("{api_url}/v1/responses"))
+                .json(&json!({"model":"gpt-5.5", "input":"test", "stream":true}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+            let hint = matches!(status, 429 | 503).then_some("23");
+            assert_eq!(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .map(|h| h.to_str().unwrap()),
+                hint
+            );
+            let body = response.json::<Value>().await.unwrap();
+            assert_eq!(body["error"]["type"], "upstream_error");
+            assert_eq!(body["error"]["retry_after"].as_str(), hint);
+            api_handle.abort();
+            upstream_handle.abort();
+            std::fs::remove_file(auth_path).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn responses_stream_preserves_sse_error_status_and_retry_after() {
+        let (upstream_url, recording, upstream_handle) = start_recording_upstream().await;
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_url,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let request = || {
+            client
+                .post(format!("{api_url}/v1/responses"))
+                .json(&json!({"model":"gpt-5.5", "input":"test", "stream":true}))
+                .send()
+        };
+        for (status, nested, hint) in [
+            (429, json!(17), "17"),
+            (503, json!("7\r\n"), "23"),
+            (429, json!("7\0"), "23"),
+            (429, json!("oops"), "23"),
+            (429, json!(0.5), "23"),
+            (
+                429,
+                json!("\tWed, 21 Oct 2015 07:28:00 GMT "),
+                "Wed, 21 Oct 2015 07:28:00 GMT",
+            ),
+            (429, json!("Thu, 21 Oct 2015 07:28:00 GMT"), "23"),
+        ] {
+            let event = json!({
+                "type": "error", "status": (status == 429).then_some(status), "status_code": 503,
+                "headers": {"RETRY-AFTER": " \t23 "},
+                "error": {"message": "limited refresh-token", "headers": {"ReTrY-AfTeR": nested}},
+            });
+            recording.set_response_prefix_events(vec![event.clone()]);
+            let early = request().await.unwrap();
+            assert_eq!(early.status().as_u16(), status);
+            assert_eq!(early.headers()[CONTENT_TYPE], "application/json");
+            assert_eq!(
+                early
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|h| h.to_str().ok()),
+                Some(hint),
+                "{nested}"
+            );
+            let body = early.json::<Value>().await.unwrap();
+            assert_eq!(body["error"]["type"], "upstream_error");
+            assert_eq!(body["error"]["retry_after"], hint);
+            assert!(!body.to_string().contains("refresh-token"));
+
+            recording.set_response_prefix_events(vec![
+                json!({"type":"response.created", "response":{}}),
+                event,
+            ]);
+            let late = request().await.unwrap();
+            assert_eq!(late.status(), reqwest::StatusCode::OK);
+            let text = late.text().await.unwrap();
+            let events = parse_sse_json_events(&text);
+            assert_eq!(events[0]["type"], "response.created");
+            assert_eq!(events[1]["type"], "error");
+            assert_eq!(events[1]["error"]["retry_after"], hint);
+            assert!(!text.contains("refresh-token"));
+        }
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    fn open_responses_request(api_url: &str, stream: bool) -> std::net::TcpStream {
+        use std::io::Write;
+
+        let host = api_url.strip_prefix("http://").unwrap();
+        let mut client = std::net::TcpStream::connect(host).unwrap();
+        let body = json!({"model":"gpt-5.5","input":"hello","stream":stream}).to_string();
+        write!(
+            client,
+            "POST /v1/responses HTTP/1.1\r\nHost: {host}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        client
+    }
+
+    async fn stalled_responses_probe(stream: bool, fill_channel: bool) {
+        use std::io::Read;
+        use std::time::Duration;
+
+        let (upstream, recording, upstream_handle) = start_recording_upstream().await;
+        let (api, auth, server) =
+            start_api_server(&upstream, "gpt-5.5", test_codex_config(None, None, None)).await;
+        let mut prefix = Vec::new();
+        let mut reasoning = json!({
+            "type":"reasoning", "id":"rs-stalled", "summary":[], "encrypted_content":"stalled"
+        });
+        let padding = "x".repeat(8 * 1024 * 1024);
+        if stream {
+            prefix.push(json!({"type":"response.created", "response":{"padding":padding}}));
+        } else {
+            reasoning["summary"] = json!([{"type":"summary_text", "text":padding}]);
+        }
+        if fill_channel {
+            // 31 progress events plus output_item.done fill the queue before completed.
+            prefix.extend(vec![
+                json!({"type":"response.in_progress","response":{}});
+                31
+            ]);
+        }
+        recording.set_response_prefix_events(prefix);
+        recording.set_response_output(vec![reasoning]);
+        let mut socket = open_responses_request(&api, stream);
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut head = [0; 2048];
+        socket.read_exact(&mut head).unwrap();
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.starts_with("HTTP/1.1 200"));
+        if stream {
+            assert!(head.contains("event: response.created"));
+            // Leave the client stalled while the producer reaches response.completed.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        } else {
+            assert!(head.contains("application/json"));
+        }
+        let mut socket = Some(socket);
+        if !fill_channel {
+            drop(socket.take());
+        }
+        recording.set_response_prefix_events(vec![]);
+        recording.set_response_output(vec![]);
+        let result = reqwest::Client::new()
+            .post(format!("{api}/v1/responses"))
+            .json(&json!({
+                "model":"gpt-5.5", "input":"next",
+                "previous_response_id": if fill_channel { "unrelated" } else { "resp-recorded" }
+            }))
+            .timeout(Duration::from_secs(1))
+            .send()
+            .await;
+        drop(socket);
+        server.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth).unwrap();
+        assert_eq!(result.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_responses_disconnect_discards_queued_completion() {
+        for stream in [true, false] {
+            stalled_responses_probe(stream, false).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_responses_backpressure_does_not_lock_chain_store() {
+        stalled_responses_probe(true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_on_cold_catalog_disconnect() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (api, auth, server) = start_api_server(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let timeout = Duration::from_secs(2);
+        // A cancelled load must also let the next request start a fresh flight.
+        for _ in 0..2 {
+            let client = open_responses_request(&api, false);
+            let (mut socket, _) = tokio::time::timeout(timeout, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"GET /models?"));
+            drop(client);
+            let eof = tokio::time::timeout(timeout, socket.read(&mut [0])).await;
+            assert_eq!(
+                eof.expect("catalog socket remained open after disconnect")
+                    .unwrap(),
+                0
+            );
+        }
+        server.abort();
+        std::fs::remove_file(auth).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_on_nonstream_responses_tcp_disconnect() {
+        use std::time::Duration;
+
+        let (upstream_url, gated, upstream_handle) = start_gated_sse_upstream().await;
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_url,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let client = open_responses_request(&api_url, false);
+        tokio::time::timeout(Duration::from_secs(2), gated.early_emitted.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        drop(client);
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), gated.active_body.acquire())
+            .await
+            .is_ok();
+        gated.release_completion.add_permits(2);
+        let replay = reqwest::Client::new()
+            .post(format!("{api_url}/v1/responses"))
+            .json(&json!({
+                "model": "gpt-5.5", "input": "next", "previous_response_id": "resp-incremental"
+            }))
+            .send()
+            .await
+            .unwrap();
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+        assert!(cancelled, "upstream body remained open after disconnect");
+        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn openai_responses_and_responses_compact_endpoints_route_to_upstream() {
         let (upstream_url, recording, upstream_handle) = start_recording_upstream().await;
         let (api_url, auth_path, api_handle) = start_api_server(
@@ -12990,6 +13631,21 @@ mod tests {
         assert_eq!(compact_json["object"], "response.compaction");
         assert!(compact_json["output"].is_array());
         assert_eq!(recording.requests().len(), 3);
+
+        recording
+            .set_response_prefix_events(vec![json!({"type":"response.created", "response":7})]);
+        let failed = client
+            .post(format!("{api_url}/v1/responses"))
+            .json(&json!({"model":"gpt-5.5", "input":"test", "stream":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(failed.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(
+            failed.json::<Value>().await.unwrap()["error"]["type"],
+            "upstream_protocol_error"
+        );
 
         api_handle.abort();
         upstream_handle.abort();
@@ -13061,7 +13717,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mid_err.status(), reqwest::StatusCode::OK);
+        assert_eq!(mid_err.headers()[CONTENT_TYPE], "text/event-stream");
         let mid_err_text = mid_err.text().await.unwrap();
+        assert!(mid_err_text.starts_with("event: response.output_item.done\n"));
+        assert_eq!(
+            mid_err_text
+                .matches("event: response.output_item.done\n")
+                .count(),
+            1
+        );
         assert!(mid_err_text.contains("event: error\n"));
         assert!(mid_err_text.contains("\"type\":\"error\""));
         assert!(!mid_err_text.contains("data: [DONE]"));

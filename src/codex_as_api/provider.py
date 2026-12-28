@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import math
@@ -7,6 +8,7 @@ import os
 import pathlib
 import platform
 import re
+import socket
 import threading
 import time
 import unicodedata
@@ -14,20 +16,25 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import weakref
 from collections import OrderedDict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
+from contextlib import closing, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any, NoReturn, cast
 
 from . import __version__
 from .auth import (
+    _RETRY_AFTER_STATUSES,
     ChatGPTOAuthCatalogUnavailableError,
     ChatGPTOAuthError,
     ChatGPTOAuthInvalidRequestError,
     ChatGPTOAuthProtocolError,
     ChatGPTOAuthRefreshError,
     ChatGPTOAuthUpstreamError,
+    _parse_retry_after,
     redact_text,
     refresh_after_unauthorized,
     token_for_request,
@@ -61,6 +68,7 @@ from .model_capabilities import (
     ModelCapability,
     ModelCatalogCache,
     ModelCatalogSnapshot,
+    _RegisterCancel,
     apply_model_capability_fields,
     build_codex_client_metadata,
     resolve_codex_metadata_enabled,
@@ -76,9 +84,8 @@ from .protocol import (
 from .reasoning_signature import (
     extract_reasoning_item_for_model,
     is_reasoning_model_compatible,
-    validate_replayable_reasoning_item,
 )
-from .strict_json import strict_json_loads
+from .strict_json import as_js_safe_integer, strict_json_loads
 
 CHATGPT_OAUTH_DEFAULT_BASE_URL = "https://chatgpt.com/backend-api/codex"
 CHATGPT_OAUTH_DEFAULT_TIMEOUT = 300.0
@@ -156,6 +163,8 @@ _UNSUPPORTED_RESPONSE_EVENT_TYPES = frozenset(
     }
 )
 RESPONSE_CHAIN_CAPACITY = 256
+RESPONSE_CHAIN_MAX_BYTES = 64 * 1024 * 1024
+_ASCII_WHITESPACE = " \t\n\r\v\f"
 _CODEX_CLI_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z.-]+)?$")
 _PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _UPSTREAM_CONTRACT_PATH = _PROJECT_ROOT / "config" / "codex-upstream-contract.json"
@@ -168,7 +177,27 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+class _TrackedRequest(urllib.request.Request):
+    track_socket: Callable[[socket.socket], None]
+
+
+class _TransportHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    # Keep urllib's proxy and TLS setup, but track the socket before sendall.
+    def do_open(self, http_class: Any, req: urllib.request.Request, **kwargs: Any) -> http.client.HTTPResponse:
+        if not isinstance(req, _TrackedRequest):
+            return super().do_open(http_class, req, **kwargs)
+
+        track_socket = req.track_socket
+
+        class Connection(http_class):
+            def connect(self) -> None:
+                super().connect()
+                track_socket(self.sock)
+
+        return super().do_open(Connection, req, **kwargs)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler(), _TransportHandler())
 
 
 def _urlopen_no_redirect(request: urllib.request.Request, *, timeout: float) -> Any:
@@ -190,39 +219,127 @@ def _load_codex_compatibility_version() -> str:
 CODEX_COMPATIBILITY_VERSION = _load_codex_compatibility_version()
 
 
+class _VerifiedSources(dict[str, str]):
+    """One request's snapshot. Abandoned preparations release their pins on collection."""
+
+    _finish: weakref.finalize | None = None
+
+    def release(self) -> None:
+        if self._finish is not None:
+            self._finish()
+
+
+def _history_size(value: Any) -> int:
+    """Count UTF-8 bytes of JSON keys and strings without encoding a copy."""
+    if isinstance(value, str):
+        if value.isascii():
+            return len(value)
+        return sum(1 + (n >= 0x80) + (n >= 0x800) + (n >= 0x10000) for n in map(ord, value))
+    if isinstance(value, list):
+        return sum(_history_size(item) for item in value)
+    if isinstance(value, dict):
+        return sum(_history_size(key) + _history_size(item) for key, item in value.items())
+    return 0
+
+
+@dataclass(frozen=True, slots=True)
+class _ResponseChain:
+    history: list[dict[str, Any]] | None
+    history_bytes: int
+    provenance: set[tuple[str, str]]
+    comp_hash: str | None
+
+
+@dataclass(slots=True)
+class _ReasoningEntry:
+    source: str
+    live_chains: int = 0
+    in_flight: int = 0
+
+
+def _reasoning_keys(items: Sequence[dict[str, Any]]) -> set[str]:
+    return {
+        item["encrypted_content"] for item in items if item.get("type") == "reasoning" and item.get("encrypted_content")
+    }
+
+
 class _ResponseChainStore:
     """Thread-safe, process-local replay history for public response IDs."""
 
-    def __init__(self) -> None:
+    def __init__(self, active_response_lock: threading.RLock | None = None) -> None:
         self._lock = threading.RLock()
-        self._chains: OrderedDict[
-            tuple[str, str],
-            tuple[list[dict[str, Any]], list[dict[str, Any]], str | None],
-        ] = OrderedDict()
+        self._active_response_lock = active_response_lock or nullcontext()
+        self._chains: OrderedDict[tuple[str, str], _ResponseChain] = OrderedDict()
+        self._history_bytes = 0
+        self._reasoning: dict[tuple[str, str], _ReasoningEntry] = {}
+
+    def reasoning_source(
+        self, account_id: str, encrypted: str, pins: set[tuple[str, str]] | None = None,
+    ) -> str | None:
+        with self._lock:
+            key = (account_id, encrypted)
+            entry = self._reasoning.get(key)
+            if not entry or not entry.live_chains:
+                return None
+            if pins is not None:
+                entry.in_flight += 1
+                pins.add(key)
+            return entry.source
+
+    def _prune(self, key: tuple[str, str], entry: _ReasoningEntry) -> None:
+        if not entry.live_chains and not entry.in_flight:
+            del self._reasoning[key]
+
+    def _finish(self, keys: set[tuple[str, str]]) -> None:
+        with self._lock:
+            for key in keys:
+                entry = self._reasoning[key]
+                entry.in_flight -= 1
+                self._prune(key, entry)
+
+    def _release(self, chain: _ResponseChain) -> None:
+        self._history_bytes -= chain.history_bytes
+        for key in chain.provenance:
+            entry = self._reasoning[key]
+            entry.live_chains -= 1
+            self._prune(key, entry)
 
     def resolve(
         self,
-        response_id: str,
+        response_id: str | None,
         *,
         account_id: str,
         current_comp_hash: str | None = None,
-    ) -> list[dict[str, Any]]:
+        request_input: Sequence[dict[str, Any]] = (),
+    ) -> tuple[list[dict[str, Any]], _VerifiedSources]:
         with self._lock:
-            key = (account_id, response_id)
-            chain = self._chains.get(key)
-            if chain is None:
-                raise ChatGPTOAuthInvalidRequestError("previous_response_id is unknown or has been evicted")
-            request_input, response_output, source_comp_hash = chain
-            if (
-                source_comp_hash is not None
-                and current_comp_hash is not None
-                and source_comp_hash != current_comp_hash
-            ):
-                raise ChatGPTOAuthInvalidRequestError(
-                    "previous_response_id requires compaction because the model compatibility hash changed"
-                )
-            self._chains.move_to_end(key)
-            return deepcopy([*request_input, *response_output])
+            key = None
+            items = list(request_input)
+            if response_id is not None:
+                key = (account_id, _validate_previous_response_id(response_id))
+                chain = self._chains.get(key)
+                if chain is None or chain.history is None:
+                    raise ChatGPTOAuthInvalidRequestError("previous_response_id is unknown or has been evicted")
+                if (
+                    chain.comp_hash is not None
+                    and current_comp_hash is not None
+                    and chain.comp_hash != current_comp_hash
+                ):
+                    raise ChatGPTOAuthInvalidRequestError(
+                        "previous_response_id requires compaction because the model compatibility hash changed"
+                    )
+                items = deepcopy(chain.history) + items
+            pins: set[tuple[str, str]] = set()
+            verified_sources = _VerifiedSources()
+            for encrypted in _reasoning_keys(items):
+                source = self.reasoning_source(account_id, encrypted, pins)
+                if source is not None:
+                    verified_sources[encrypted] = source
+            if pins:
+                verified_sources._finish = weakref.finalize(verified_sources, self._finish, pins)
+            if key is not None:
+                self._chains.move_to_end(key)
+            return items, verified_sources
 
     def commit(
         self,
@@ -231,18 +348,55 @@ class _ResponseChainStore:
         response_output: Sequence[dict[str, Any]],
         *,
         account_id: str,
+        request_model: str,
         comp_hash: str | None = None,
+        verified_sources: _VerifiedSources | None = None,
+        check_active: Callable[[], None] | None = None,
+        provenance_only: bool = False,
     ) -> None:
+        history = None if provenance_only else deepcopy([*request_input, *response_output])
+        history_bytes = _history_size(history)
+        input_keys = _reasoning_keys(request_input)
+        # Only completed output can replace a model. Other requests' pins are not evidence.
+        output_sources = {
+            (account_id, item["encrypted_content"]): item.get("model", request_model)
+            for item in response_output if item.get("type") == "reasoning" and item.get("encrypted_content")
+        }
+        provenance = set(output_sources)
         with self._lock:
-            key = (account_id, response_id)
-            self._chains[key] = (
-                deepcopy(list(request_input)),
-                deepcopy(list(response_output)),
-                comp_hash,
-            )
-            self._chains.move_to_end(key)
-            while len(self._chains) > RESPONSE_CHAIN_CAPACITY:
-                self._chains.popitem(last=False)
+            for encrypted in input_keys:
+                key = (account_id, encrypted)
+                entry = self._reasoning.get(key)
+                if (verified_sources and encrypted in verified_sources) or (entry and entry.live_chains):
+                    provenance.add(key)
+            chain = _ResponseChain(history, history_bytes, provenance, comp_hash)
+            # Cancellation and publication share this boundary; lock the store first.
+            with self._active_response_lock:
+                if check_active is not None:
+                    check_active()
+                for key in provenance:
+                    entry = self._reasoning.get(key)
+                    if entry is None:
+                        self._reasoning[key] = _ReasoningEntry(output_sources[key], live_chains=1)
+                    else:
+                        entry.source = output_sources.get(key, entry.source)
+                        entry.live_chains += 1
+                key = (account_id, response_id)
+                previous = self._chains.pop(key, None)
+                self._chains[key] = chain
+                self._history_bytes += history_bytes
+            if verified_sources is not None:
+                verified_sources.release()
+            if previous is not None:
+                self._release(previous)
+            if len(self._chains) > RESPONSE_CHAIN_CAPACITY:
+                _, evicted = self._chains.popitem(last=False)
+                self._release(evicted)
+            while history is not None and self._history_bytes > RESPONSE_CHAIN_MAX_BYTES:
+                oldest = next(k for k, entry in self._chains.items() if entry.history is not None)
+                if oldest == key:  # Keep the newest replay even if it alone exceeds the budget.
+                    break
+                self._release(self._chains.pop(oldest))
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,12 +406,70 @@ class PreparedChatRequest:
     snapshot: ModelCatalogSnapshot
     capability: ModelCapability
     extra_headers: dict[str, str] = field(default_factory=dict)
+    verified_sources: _VerifiedSources = field(default_factory=_VerifiedSources)
+
+
+@dataclass(slots=True)
+class _ResponseDelivery:
+    provider: ChatGPTOAuthProvider
+    state: _SseRequest | None = None
+    provenance_only: bool = False
+
+    def settle(self, delivered: bool) -> None:
+        state, self.state = self.state, None
+        if state is None:
+            return
+        if not delivered:
+            self.provider._cancel_sse_request(state)
+            return
+        with self.provider._active_response_lock:
+            self.provider._active_responses.discard(state)
+            pending, state.pending = state.pending, None
+            active = not state.cancelled and state.epoch == self.provider._cancel_epoch
+        if active and pending is not None:
+            self.provider._commit_response(state, *pending, provenance_only=self.provenance_only)
+        else:
+            state.release_sources()
+
+
+@dataclass(eq=False)
+class _SseRequest:
+    epoch: int
+    cancelled: bool = False
+    defer_commit: bool = False
+    pending: tuple[PreparedChatRequest, dict[str, Any], list[dict[str, Any]]] | None = None
+    sources: _VerifiedSources | None = None
+    transport: Any = None
+    cancel_catalog: Callable[[], None] | None = None
+
+    def close_transport(self) -> None:
+        if cancel := self.cancel_catalog:
+            cancel()
+        if self.transport is not None:
+            _close_transport(self.transport)
+
+    def release_sources(self) -> None:
+        if self.sources is not None:
+            self.sources.release()
+
+
+def _close_transport(transport: Any) -> None:
+    # Before headers the transport is the socket itself. Once reading the
+    # response body, shutdown must precede close() to wake a blocked read1().
+    sock = transport if isinstance(transport, socket.socket) else _response_socket(transport)
+    if sock is not None:
+        with suppress(OSError):  # The reader may already have closed the socket.
+            sock.shutdown(socket.SHUT_RDWR)
+    transport.close()
 
 
 class _TransportHeaders(dict[str, str]):
-    def __init__(self, *args: Any, catalog_key: CatalogKey | None = None, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self, headers: dict[str, str], catalog_key: CatalogKey | None, sse_request: _SseRequest | None,
+    ) -> None:
+        super().__init__(headers)
         self.catalog_key = catalog_key
+        self.sse_request = sse_request
 
 
 def validate_codex_cli_version_environment() -> None:
@@ -431,6 +643,8 @@ def _http_error_body(
         body = raw.decode("utf-8", "replace")
     except (OSError, ValueError, TimeoutError, http.client.HTTPException):
         return "could not read upstream error body"
+    finally:
+        exc.close()
     return redact_text(body, *token_values)
 
 
@@ -458,15 +672,17 @@ def codex_session_headers(payload: dict[str, Any]) -> dict[str, str]:
     if not isinstance(metadata, dict):
         metadata = {}
 
-    def non_empty(value: Any) -> str | None:
-        return value if isinstance(value, str) and value.strip() else None
+    def header_value(value: Any) -> str | None:
+        if not isinstance(value, str) or not (trimmed := value.strip(" ")):
+            return None
+        if value.isascii() and value == trimmed:
+            return value
+        return hashlib.sha256(f"codex-as-api:session-header:{value}".encode()).hexdigest()
 
-    session_id = non_empty(metadata.get("session_id")) or non_empty(payload.get("prompt_cache_key"))
+    session_id = header_value(metadata.get("session_id")) or header_value(payload.get("prompt_cache_key"))
     if session_id is None:
         return {}
-    thread_id = non_empty(metadata.get("thread_id")) or session_id
-    if any(ch in value for value in (session_id, thread_id) for ch in ("\r", "\n")):
-        return {}
+    thread_id = header_value(metadata.get("thread_id")) or session_id
     return {"session-id": session_id, "thread-id": thread_id, "x-client-request-id": thread_id}
 
 
@@ -521,36 +737,125 @@ class ChatGPTOAuthProvider:
         self._version_resolver: CodexVersionResolver | CodexVersionProvider = (
             default_codex_version_resolver if version_resolver is None else version_resolver
         )
-        self._active_response_lock = threading.Lock()
-        self._active_responses: set[Any] = set()
+        self._active_response_lock = threading.RLock()
+        self._cancel_epoch = 0
+        self._active_responses: set[_SseRequest] = set()
         self._model_catalog_cache = ModelCatalogCache()
-        self._response_chains = _ResponseChainStore()
+        self._catalog_request: ContextVar[_RegisterCancel | None] = ContextVar("catalog_request", default=None)
+        self._response_chains = _ResponseChainStore(self._active_response_lock)
 
     def _resolve_client_version(self) -> str:
         return resolve_codex_cli_version(self._version_resolver)
 
     def cancel_current_requests(self) -> None:
         with self._active_response_lock:
-            responses = list(self._active_responses)
+            self._cancel_epoch += 1
+            responses, self._active_responses = self._active_responses, set()
         failures: list[Exception] = []
         for response in responses:
             try:
-                response.close()
+                response.close_transport()
             except Exception as exc:  # noqa: BLE001 - close every active response before reporting
                 failures.append(exc)
+        # Releasing a pin can wait for the chain store. Wake every socket first.
+        for response in responses:
+            response.release_sources()
         if failures:
             raise RuntimeError(
                 f"failed to close {len(failures)} active response(s); first failure: {failures[0]}"
             ) from failures[0]
 
+    def _sse_request(self, delivery: _ResponseDelivery | None = None) -> _SseRequest:
+        with self._active_response_lock:
+            state = _SseRequest(self._cancel_epoch, defer_commit=delivery is not None)
+            if delivery is not None:
+                delivery.state = state
+            return state
+
+    def _cancel_sse_request(self, state: _SseRequest) -> None:
+        with self._active_response_lock:
+            state.cancelled = True
+            self._active_responses.discard(state)
+        try:
+            state.close_transport()
+        finally:
+            state.release_sources()
+
+    def _check_sse_active(self, state: _SseRequest) -> None:
+        with self._active_response_lock:
+            if state.cancelled or state.epoch != self._cancel_epoch:
+                raise ChatGPTOAuthError("ChatGPT OAuth SSE stream cancelled")
+
+    @contextmanager
+    def _active_sse(
+        self, state: _SseRequest, sources: _VerifiedSources | None = None,
+    ) -> Iterator[_SseRequest]:
+        try:
+            with self._active_response_lock:
+                self._check_sse_active(state)
+                state.sources = sources
+                self._active_responses.add(state)
+            yield state
+        finally:
+            if state.pending is None:
+                with self._active_response_lock:
+                    self._active_responses.discard(state)
+                if sources is not None:
+                    sources.release()
+
+    def _track_sse_transport(self, state: _SseRequest, transport: Any) -> None:
+        with self._active_response_lock:
+            self._check_sse_active(state)
+            state.transport = transport
+
+    def _complete_response(
+        self, state: _SseRequest, prepared: PreparedChatRequest, response: dict[str, Any], output: list[dict[str, Any]],
+    ) -> None:
+        if state.defer_commit:
+            state.pending = prepared, response, output
+        else:
+            self._commit_response(state, prepared, response, output)
+
+    def _commit_response(
+        self, state: _SseRequest, prepared: PreparedChatRequest, response: dict[str, Any], output: list[dict[str, Any]],
+        *, provenance_only: bool = False,
+    ) -> None:
+        try:
+            self._response_chains.commit(
+                response["id"], prepared.replay_input, output,
+                account_id=prepared.snapshot.account_id,
+                comp_hash=prepared.capability.comp_hash,
+                request_model=response.get("model") or prepared.capability.slug,
+                verified_sources=prepared.verified_sources,
+                check_active=lambda: self._check_sse_active(state),
+                provenance_only=provenance_only,
+            )
+        finally:
+            prepared.verified_sources.release()
+
+    def _resolve_responses_model(
+        self, requested: str | None, state: _SseRequest,
+    ) -> tuple[ModelCatalogSnapshot, ModelCapability]:
+        def subscribe(cancel: Callable[[], None]) -> None:
+            with self._active_response_lock:
+                self._check_sse_active(state)
+                state.cancel_catalog = cancel
+
+        with self._active_sse(state):
+            token = self._catalog_request.set(subscribe)
+            try:
+                return self.resolve_model(requested)
+            finally:
+                self._catalog_request.reset(token)
+                state.cancel_catalog = None
+
     def get_model_catalog(self) -> ModelCatalogSnapshot:
         token = token_for_request(self.auth_json_path)
         version = self._resolve_client_version()
         key = (token.account_id, self.base_url, version)
-        return self._model_catalog_cache.get(
-            key,
-            lambda: self._fetch_model_catalog(token, version),
-            ttl_seconds=self.catalog_ttl,
+        return self._model_catalog_cache._get(
+            key, lambda track: self._fetch_model_catalog(token, version, track), self.catalog_ttl,
+            self._catalog_request.get(),
         )
 
     def resolve_model(
@@ -573,7 +878,13 @@ class ChatGPTOAuthProvider:
         )
         return catalog, capability
 
-    def _fetch_model_catalog(self, initial_token: Any, version: str) -> CatalogLoadResult:
+    def _fetch_model_catalog(
+        self, initial_token: Any, version: str, track: _RegisterCancel | None = None,
+    ) -> CatalogLoadResult:
+        def track_socket(sock: socket.socket) -> None:
+            if track is not None:
+                track(lambda: _close_transport(sock))
+
         token = initial_token
         initial_account_id = initial_token.account_id
         token_values: tuple[str | None, ...] = (None,)
@@ -583,7 +894,8 @@ class ChatGPTOAuthProvider:
             headers = self._headers(token, client_version=version)
             headers["Accept"] = "application/json"
             token_values = (token.access_token, token.refresh_token, token.id_token, token.account_id)
-            request = urllib.request.Request(url, headers=headers, method="GET")
+            request = _TrackedRequest(url, headers=headers, method="GET")
+            request.track_socket = track_socket
             deadline = time.monotonic() + self.catalog_timeout
             try:
                 remaining = deadline - time.monotonic()
@@ -655,9 +967,10 @@ class ChatGPTOAuthProvider:
         prompt_cache_options: dict[str, Any] | None = None,
         verbosity: str | None = None,
         _resolved_model: tuple[ModelCatalogSnapshot, ModelCapability] | None = None,
+        _delivery: _ResponseDelivery | None = None,
     ) -> PreparedChatRequest:
         """Prepare and validate one request without opening an upstream stream."""
-        return self._prepare_responses_request(
+        prepared = self._prepare_responses_request(
             messages,
             model=model,
             tools=tools,
@@ -683,6 +996,9 @@ class ChatGPTOAuthProvider:
             verbosity=verbosity,
             _resolved_model=_resolved_model,
         )
+        if _delivery is not None:
+            self._sse_request(_delivery).sources = prepared.verified_sources
+        return prepared
 
     def chat(
         self,
@@ -713,6 +1029,7 @@ class ChatGPTOAuthProvider:
         prompt_cache_options: dict[str, Any] | None = None,
         verbosity: str | None = None,
         _prepared_request: PreparedChatRequest | None = None,
+        _sse_request: _SseRequest | None = None,
     ) -> AssistantResponse:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -751,6 +1068,7 @@ class ChatGPTOAuthProvider:
             prompt_cache_options=prompt_cache_options,
             verbosity=verbosity,
             _prepared_request=_prepared_request,
+            _sse_request=_sse_request,
         ):
             raw_events.append(dict(event))
             if event.get("type") == "content":
@@ -841,7 +1159,9 @@ class ChatGPTOAuthProvider:
         prompt_cache_options: dict[str, Any] | None = None,
         verbosity: str | None = None,
         _prepared_request: PreparedChatRequest | None = None,
+        _sse_request: _SseRequest | None = None,
     ) -> Iterator[dict[str, Any]]:
+        state = _sse_request or self._sse_request()
         if _prepared_request is None:
             prepared = self._prepare_responses_request(
                 messages,
@@ -870,21 +1190,28 @@ class ChatGPTOAuthProvider:
             )
         else:
             prepared = _prepared_request
-        payload = deepcopy(prepared.payload)
-        replay_input = list(prepared.replay_input)
-        extra_headers = _responses_transport_headers(
-            payload,
-            catalog_key=prepared.snapshot.key,
-        )
-        if subagent is not None:
-            extra_headers["x-openai-subagent"] = _validate_header_token(subagent, "subagent")
-        if memgen_request is not None:
-            extra_headers["x-openai-memgen-request"] = "true" if memgen_request else "false"
-        stream = self._post_sse(
-            "/responses",
-            payload,
-            extra_headers=extra_headers,
-        )
+        yield from self._stream_chat_payload(prepared, subagent, memgen_request, state)
+
+    def _stream_chat_payload(
+        self, prepared: PreparedChatRequest, subagent: str | None, memgen_request: bool | None,
+        state: _SseRequest | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        with self._active_sse(state or self._sse_request(), prepared.verified_sources) as state:
+            payload = deepcopy(prepared.payload)
+            extra_headers = _responses_transport_headers(payload, catalog_key=prepared.snapshot.key, sse_request=state)
+            if subagent is not None:
+                extra_headers["x-openai-subagent"] = _validate_header_token(subagent, "subagent")
+            if memgen_request is not None:
+                extra_headers["x-openai-memgen-request"] = "true" if memgen_request else "false"
+            with closing(self._post_sse("/responses", payload, extra_headers=extra_headers)) as events:
+                for event in self._chat_events(prepared, state, events):
+                    self._check_sse_active(state)
+                    yield event
+                    self._check_sse_active(state)
+
+    def _chat_events(
+        self, prepared: PreparedChatRequest, state: _SseRequest, events: Generator[dict[str, Any], None, None],
+    ) -> Iterator[dict[str, Any]]:
         final_output: list[dict[str, Any]] = []
         reasoning_summary_parts: list[str] = []
         reasoning_raw_parts: list[str] = []
@@ -900,8 +1227,9 @@ class ChatGPTOAuthProvider:
         saw_reasoning_summary_delta = False
         saw_reasoning_raw_delta = False
         saw_function_tool_call = False
-        for event in stream:
+        for event in events:
             _validate_response_event(event)
+            self._check_sse_active(state)
             typ = event.get("type")
             if typ == "response.output_item.added":
                 item = event.get("item")
@@ -1068,20 +1396,14 @@ class ChatGPTOAuthProvider:
                     if active_reasoning_item_id is not None:
                         raw_delta_event["item_id"] = active_reasoning_item_id
                     yield raw_delta_event
-            elif typ == "response.failed":
-                raise ChatGPTOAuthUpstreamError(
-                    None,
-                    response_failure_message(event, "failed"),
-                )
             elif typ == "response.incomplete":
                 raise ChatGPTOAuthUpstreamError(
                     None,
                     response_failure_message(event, "incomplete"),
                 )
             elif typ == "response.completed":
-                response = _validated_completed_response(event)
+                response = event["response"]
                 usage = response.get("usage")
-                _usage_from_response(usage)
                 display_output = deepcopy(final_output)
                 for item in display_output:
                     tool = _tool_call_from_response_item(item)
@@ -1123,13 +1445,6 @@ class ChatGPTOAuthProvider:
                     raise ChatGPTOAuthProtocolError(
                         "response.completed reasoning content does not match streamed reasoning content"
                     )
-                self._response_chains.commit(
-                    response["id"],
-                    replay_input,
-                    final_output,
-                    account_id=prepared.snapshot.account_id,
-                    comp_hash=prepared.capability.comp_hash,
-                )
                 end_turn = response.get("end_turn")
                 finish_event: dict[str, Any] = {
                     "type": "finish",
@@ -1147,6 +1462,8 @@ class ChatGPTOAuthProvider:
                 }
                 if usage is not None:
                     finish_event["usage"] = usage
+                events.close()
+                self._complete_response(state, prepared, response, final_output)
                 yield finish_event
                 return
         raise ChatGPTOAuthProtocolError("ChatGPT OAuth response stream ended before response.completed")
@@ -1278,22 +1595,13 @@ class ChatGPTOAuthProvider:
             _validate_response_event(event)
             typ = event.get("type")
             if typ == "response.output_item.done":
-                item = event.get("item")
-                if not isinstance(item, dict):
-                    raise ChatGPTOAuthProtocolError("response.output_item.done must contain an object item")
-                output_items.append(item)
-            elif typ == "response.failed":
-                raise ChatGPTOAuthUpstreamError(
-                    None,
-                    response_failure_message(event, "failed"),
-                )
+                output_items.append(event["item"])
             elif typ == "response.incomplete":
                 raise ChatGPTOAuthUpstreamError(
                     None,
                     response_failure_message(event, "incomplete"),
                 )
             elif typ == "response.completed":
-                _validated_completed_response(event)
                 return output_items
         raise ChatGPTOAuthProtocolError("ChatGPT OAuth response stream ended before response.completed")
 
@@ -1321,30 +1629,22 @@ class ChatGPTOAuthProvider:
             messages,
             backend_model=request_model,
         )
-        if previous_response_id is not None:
-            validated_previous_response_id = _validate_previous_response_id(previous_response_id)
-            input_items = (
-                self._response_chains.resolve(
-                    validated_previous_response_id,
-                    account_id=snapshot.account_id,
-                    current_comp_hash=capability.comp_hash,
-                )
-                + input_items
-            )
+        input_items, verified_sources = self._response_chains.resolve(
+            previous_response_id, account_id=snapshot.account_id, current_comp_hash=capability.comp_hash,
+            request_input=input_items,
+        )
+        verified_sources.release()
         tools_payload = [] if tools is None else [_tool_schema_to_response_dict(tool) for tool in tools]
         payload = {
             "model": request_model,
-            "input": input_items,
+            "input": _wire_input(input_items, request_model, verified_sources),
             "tools": tools_payload,
             "parallel_tool_calls": False,
         }
         if base_instructions:
             payload["instructions"] = base_instructions
         if prompt_cache_key is not None:
-            payload["prompt_cache_key"] = _validate_non_empty_string(
-                prompt_cache_key,
-                "prompt_cache_key",
-            )
+            payload["prompt_cache_key"] = _session_identifier(prompt_cache_key, "prompt_cache_key")
         _finalize_responses_payload(
             payload,
             capability=capability,
@@ -1411,7 +1711,9 @@ class ChatGPTOAuthProvider:
         include: Sequence[str] | None = None,
         _resolved_model: tuple[ModelCatalogSnapshot, ModelCapability] | None = None,
     ) -> Iterator[dict[str, Any]]:
+        state = self._sse_request()
         prepared = self._native_responses_payload(
+            _sse_request=state,
             model=model,
             input=input,
             instructions=instructions,
@@ -1438,33 +1740,21 @@ class ChatGPTOAuthProvider:
             include=include,
             _resolved_model=_resolved_model,
         )
-        yield from self._stream_responses_payload(prepared)
+        yield from self._stream_responses_payload(prepared, state)
 
     def create_response(
         self,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        prepared = self._native_responses_payload(**kwargs)
-        output_items: list[dict[str, Any]] = []
-        completed_response: dict[str, Any] | None = None
-        for event in self._stream_responses_payload(prepared):
-            if event.get("type") == "response.output_item.done" and isinstance(event.get("item"), dict):
-                output_items.append(deepcopy(event["item"]))
-            elif event.get("type") == "response.completed" and isinstance(event.get("response"), dict):
+        state = kwargs.pop("_sse_request", None) or self._sse_request()
+        prepared = self._native_responses_payload(_sse_request=state, **kwargs)
+        for event in self._stream_responses_payload(prepared, state):
+            if event["type"] == "response.completed":
                 completed_response = dict(event["response"])
-        if completed_response is None:
-            raise ChatGPTOAuthProtocolError("ChatGPT OAuth response stream ended before response.completed")
-        if not isinstance(completed_response.get("output"), list) or not completed_response["output"]:
-            completed_response["output"] = output_items
-        if not isinstance(completed_response.get("object"), str):
-            completed_response["object"] = "response"
-        if not isinstance(completed_response.get("model"), str):
-            completed_response["model"] = prepared.payload["model"]
-        if not isinstance(completed_response.get("output_text"), str):
-            completed_response["output_text"] = _text_from_response_items(
-                completed_response["output"]
-            )
-        return completed_response
+                if not isinstance(completed_response.get("output_text"), str):
+                    completed_response["output_text"] = _text_from_response_items(completed_response["output"])
+                return completed_response
+        raise ChatGPTOAuthProtocolError("ChatGPT OAuth response stream ended before response.completed")
 
     def compact_responses(
         self,
@@ -1490,27 +1780,14 @@ class ChatGPTOAuthProvider:
     ) -> dict[str, Any]:
         snapshot, capability = _resolved_model or self.resolve_model(model)
         request_model = capability.slug
-        input_items = normalize_native_responses_input(
-            input,
-            target_model=request_model,
-            allow_empty=previous_response_id is not None,
-        )
-        if previous_response_id is not None:
-            validated_previous_response_id = _validate_previous_response_id(previous_response_id)
-            input_items = (
-                self._response_chains.resolve(
-                    validated_previous_response_id,
-                    account_id=snapshot.account_id,
-                    current_comp_hash=capability.comp_hash,
-                )
-                + input_items
-            )
+        input_items, verified_sources = self._native_replay_input(input, previous_response_id, snapshot, capability)
+        verified_sources.release()
         tools_payload = normalize_native_responses_tools(tools)
         if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
             raise ChatGPTOAuthInvalidRequestError("parallel_tool_calls must be a boolean")
         payload: dict[str, Any] = {
             "model": request_model,
-            "input": input_items,
+            "input": _wire_input(input_items, request_model, verified_sources),
             "tools": tools_payload,
             "parallel_tool_calls": parallel_tool_calls is True,
         }
@@ -1520,10 +1797,7 @@ class ChatGPTOAuthProvider:
             if instructions:
                 payload["instructions"] = instructions
         if prompt_cache_key is not None:
-            payload["prompt_cache_key"] = _validate_non_empty_string(
-                prompt_cache_key,
-                "prompt_cache_key",
-            )
+            payload["prompt_cache_key"] = _session_identifier(prompt_cache_key, "prompt_cache_key")
         _finalize_responses_payload(
             payload,
             capability=capability,
@@ -1566,70 +1840,125 @@ class ChatGPTOAuthProvider:
     def _stream_responses_payload(
         self,
         prepared: PreparedChatRequest,
+        state: _SseRequest | None = None,
     ) -> Iterator[dict[str, Any]]:
-        payload = prepared.payload
-        replay_input = prepared.replay_input
-        final_output: list[dict[str, Any]] = []
-        for event in self._post_sse(
-            "/responses",
-            payload,
-            extra_headers=_responses_transport_headers(
-                payload,
-                catalog_key=prepared.snapshot.key,
-                extra_headers=prepared.extra_headers,
-            ),
-            catalog_key=prepared.snapshot.key,
-        ):
+        with self._active_sse(state or self._sse_request(), prepared.verified_sources) as state:
+            payload = prepared.payload
+            headers = _responses_transport_headers(
+                payload, catalog_key=prepared.snapshot.key, extra_headers=prepared.extra_headers, sse_request=state,
+            )
+            stream = self._post_sse("/responses", payload, extra_headers=headers, catalog_key=prepared.snapshot.key)
+            with closing(stream) as events:
+                yield from self._response_events(prepared, state, events)
+
+    def _response_events(
+        self, prepared: PreparedChatRequest, state: _SseRequest, events: Generator[dict[str, Any], None, None],
+    ) -> Iterator[dict[str, Any]]:
+        done: dict[int, dict[str, Any]] = {}
+        for event in events:
             _validate_response_event(event)
+            self._check_sse_active(state)
             typ = event.get("type")
             if typ not in _RESPONSE_EVENT_TYPES:
                 continue
             if typ == "response.output_item.done":
-                item = event.get("item")
-                if not isinstance(item, dict):
-                    raise ChatGPTOAuthProtocolError("response.output_item.done must contain an object item")
-                final_output.append(deepcopy(item))
-            elif typ == "response.failed":
-                raise ChatGPTOAuthUpstreamError(
-                    None,
-                    response_failure_message(event, "failed"),
-                )
+                index = int(event.get("output_index", len(done)))
+                if index in done:
+                    raise ChatGPTOAuthProtocolError("response.output_item.done has duplicate output_index")
+                done[index] = deepcopy(event["item"])
             elif typ == "response.incomplete":
                 raise ChatGPTOAuthUpstreamError(
                     None,
                     response_failure_message(event, "incomplete"),
                 )
             elif typ == "response.completed":
-                response = _validated_completed_response(event)
-                raw_output = response.get("output")
-                completed_output = (
-                    deepcopy(raw_output)
-                    if isinstance(raw_output, list) and len(raw_output) > 0
-                    else deepcopy(final_output)
-                )
-                chain_output = final_output if final_output else completed_output
-                self._response_chains.commit(
-                    response["id"],
-                    replay_input,
-                    chain_output,
-                    account_id=prepared.snapshot.account_id,
-                    comp_hash=prepared.capability.comp_hash,
-                )
+                response = event["response"]
+                if "output" in response:
+                    completed_output = response["output"]
+                    if not isinstance(completed_output, list):
+                        raise ChatGPTOAuthProtocolError("response.completed response.output must be an array")
+                    for item in completed_output:
+                        if not isinstance(item, dict):
+                            raise ChatGPTOAuthProtocolError("response.output items must be objects")
+                        _validate_response_output_item(item)
+                    committed_output = completed_output.copy()
+                    for index, item in done.items():
+                        completed = completed_output[index] if index < len(completed_output) else None
+                        if completed is None or any(
+                            not _json_equal(completed[key], value)
+                            if key in completed else not (item["type"] == "reasoning" and key == "model")
+                            for key, value in item.items()
+                        ):
+                            raise ChatGPTOAuthProtocolError(
+                                f"response.output disagrees with output_item.done at index {index}"
+                            )
+                        if item["type"] == "reasoning" and "model" in item and "model" not in completed:
+                            committed_output[index] = {**completed, "model": item["model"]}
+                else:
+                    if done and max(done) >= len(done):
+                        raise ChatGPTOAuthProtocolError("response.output_item.done has a gap in output_index")
+                    committed_output = [done[index] for index in range(len(done))]
+                model = response.get("model") or prepared.capability.slug
                 completed_response = dict(response)
-                if not isinstance(completed_response.get("object"), str):
+                if completed_response.get("object") is None:
                     completed_response["object"] = "response"
-                if not isinstance(completed_response.get("status"), str):
-                    completed_response["status"] = "completed"
-                if not isinstance(completed_response.get("model"), str):
-                    completed_response["model"] = prepared.capability.slug
-                completed_response["output"] = completed_output
-                yield {
-                    **event,
-                    "response": completed_response,
-                }
+                completed_response.setdefault("status", "completed")
+                completed_response["model"] = model
+                completed_response.setdefault("output", committed_output)
+                events.close()
+                self._complete_response(state, prepared, response, committed_output)
+                yield {**event, "response": completed_response}
                 return
+            self._check_sse_active(state)
             yield event
+            self._check_sse_active(state)
         raise ChatGPTOAuthProtocolError("ChatGPT OAuth response stream ended before response.completed")
+
+    def _set_session_fields(
+        self,
+        payload: dict[str, Any],
+        prompt_cache_key: str | None,
+        client_metadata: dict[str, str] | None,
+        codex_metadata: bool | None,
+    ) -> None:
+        if client_metadata is not None:
+            if not isinstance(client_metadata, dict) or any(
+                not isinstance(k, str) or not isinstance(v, str) for k, v in client_metadata.items()
+            ):
+                raise ChatGPTOAuthInvalidRequestError(
+                    "client_metadata must be an object mapping strings to strings"
+                )
+            for key in (SESSION_ID_KEY, THREAD_ID_KEY):
+                if key in client_metadata:
+                    _session_identifier(client_metadata[key], f"client_metadata.{key}")
+        metadata = dict(client_metadata) if client_metadata is not None else None
+        if resolve_codex_metadata_enabled(codex_metadata):
+            try:
+                metadata = build_codex_client_metadata(
+                    auth_json_path=self.auth_json_path,
+                    existing=metadata,
+                )
+            except ValueError as exc:
+                raise ChatGPTOAuthInvalidRequestError(str(exc)) from exc
+        if prompt_cache_key is not None:
+            payload["prompt_cache_key"] = _session_identifier(prompt_cache_key, "prompt_cache_key")
+        elif metadata is not None and SESSION_ID_KEY in metadata:
+            payload["prompt_cache_key"] = metadata[SESSION_ID_KEY]
+        if metadata is not None:
+            payload["client_metadata"] = metadata
+
+    def _native_replay_input(
+        self,
+        input_value: object,
+        previous_response_id: str | None,
+        snapshot: ModelCatalogSnapshot,
+        capability: ModelCapability,
+    ) -> tuple[list[dict[str, Any]], _VerifiedSources]:
+        items = _native_replay_items(input_value, allow_empty=previous_response_id is not None)
+        return self._response_chains.resolve(
+            previous_response_id, account_id=snapshot.account_id, current_comp_hash=capability.comp_hash,
+            request_input=items,
+        )
 
     def _native_responses_payload(
         self,
@@ -1659,127 +1988,80 @@ class ChatGPTOAuthProvider:
         verbosity: str | None = None,
         include: Sequence[str] | None = None,
         _resolved_model: tuple[ModelCatalogSnapshot, ModelCapability] | None = None,
+        _sse_request: _SseRequest | None = None,
     ) -> PreparedChatRequest:
-        snapshot, capability = _resolved_model or self.resolve_model(model)
+        snapshot, capability = _resolved_model or self._resolve_responses_model(
+            model, _sse_request or self._sse_request(),
+        )
         request_model = capability.slug
-        input_items = normalize_native_responses_input(
-            input,
-            target_model=request_model,
-            allow_empty=previous_response_id is not None,
-        )
-        if previous_response_id is not None:
-            validated_previous_response_id = _validate_previous_response_id(previous_response_id)
-            input_items = (
-                self._response_chains.resolve(
-                    validated_previous_response_id,
-                    account_id=snapshot.account_id,
-                    current_comp_hash=capability.comp_hash,
-                )
-                + input_items
-            )
-        tools_payload = normalize_native_responses_tools(tools)
-        if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
-            raise ChatGPTOAuthInvalidRequestError("parallel_tool_calls must be a boolean")
-        include_list: list[str] = []
-        if include is not None:
-            for item in include:
-                if not isinstance(item, str) or not item.strip():
-                    raise ChatGPTOAuthInvalidRequestError("include must contain only non-empty strings")
-                if item not in include_list:
-                    include_list.append(item)
-        if (
-            any(tool.get("type") == "web_search" for tool in tools_payload)
-            and "web_search_call.action.sources" not in include_list
-        ):
-            include_list.append("web_search_call.action.sources")
-        payload: dict[str, Any] = {
-            "model": request_model,
-            "input": input_items,
-            "tools": tools_payload,
-            "tool_choice": "auto" if tool_choice is None else tool_choice,
-            "parallel_tool_calls": parallel_tool_calls is True,
-            "stream": True,
-            "store": False,
-            "include": include_list,
-        }
-        if instructions is not None:
-            if not isinstance(instructions, str):
-                raise ChatGPTOAuthInvalidRequestError("instructions must be a string when provided")
-            if instructions:
-                payload["instructions"] = instructions
-        if client_metadata is not None:
-            if not isinstance(client_metadata, dict) or any(
-                not isinstance(k, str) or not isinstance(v, str) for k, v in client_metadata.items()
-            ):
-                raise ChatGPTOAuthInvalidRequestError(
-                    "client_metadata must be an object mapping strings to strings"
-                )
-            validated_metadata = dict(client_metadata)
-            for key in (SESSION_ID_KEY, THREAD_ID_KEY):
-                if key in validated_metadata and not validated_metadata[key].strip():
-                    raise ChatGPTOAuthInvalidRequestError(
-                        f"client_metadata.{key} must be a non-empty string when provided"
-                    )
-            metadata: dict[str, str] | None = validated_metadata
-        else:
-            metadata = None
-        if resolve_codex_metadata_enabled(codex_metadata):
-            try:
-                metadata = build_codex_client_metadata(
-                    auth_json_path=self.auth_json_path,
-                    existing=metadata,
-                )
-            except ValueError as exc:
-                raise ChatGPTOAuthInvalidRequestError(str(exc)) from exc
-        effective_prompt_cache_key = prompt_cache_key
-        if effective_prompt_cache_key is None and metadata is not None:
-            session_id = metadata.get(SESSION_ID_KEY)
-            if isinstance(session_id, str) and session_id.strip():
-                effective_prompt_cache_key = session_id
-        if effective_prompt_cache_key is not None:
-            payload["prompt_cache_key"] = _validate_non_empty_string(
-                effective_prompt_cache_key,
-                "prompt_cache_key",
-            )
-        if metadata is not None:
-            payload["client_metadata"] = metadata
-        _finalize_responses_payload(
-            payload,
-            capability=capability,
-            reasoning_effort=reasoning_effort,
-            reasoning_mode=reasoning_mode,
-            reasoning_context=reasoning_context,
-            reasoning_summary=reasoning_summary,
-            allow_disabled_fallback=allow_disabled_fallback,
-            text=text,
-            verbosity=verbosity,
-            service_tier=service_tier,
-            responses_lite=responses_lite,
-            safety_identifier=safety_identifier,
-            prompt_cache_options=prompt_cache_options,
-        )
-        extra_headers: dict[str, str] = {}
-        if subagent is not None:
+        input_items, verified_sources = self._native_replay_input(input, previous_response_id, snapshot, capability)
+        try:
+            tools_payload = normalize_native_responses_tools(tools)
+            if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
+                raise ChatGPTOAuthInvalidRequestError("parallel_tool_calls must be a boolean")
+            include_list = list(dict.fromkeys(include or ()))
             if (
-                not isinstance(subagent, str)
-                or not subagent
-                or not all("!" <= character <= "~" for character in subagent)
+                any(tool.get("type") == "web_search" for tool in tools_payload)
+                and "web_search_call.action.sources" not in include_list
             ):
-                raise ChatGPTOAuthInvalidRequestError(
-                    "subagent must contain only visible ASCII characters without spaces"
-                )
-            extra_headers["x-openai-subagent"] = subagent
-        if memgen_request is not None:
-            if not isinstance(memgen_request, bool):
-                raise ChatGPTOAuthInvalidRequestError("memgen_request must be a boolean when provided")
-            extra_headers["x-openai-memgen-request"] = "true" if memgen_request else "false"
-        return PreparedChatRequest(
-            payload=payload,
-            replay_input=tuple(deepcopy(input_items)),
-            snapshot=snapshot,
-            capability=capability,
-            extra_headers=extra_headers,
-        )
+                include_list.append("web_search_call.action.sources")
+            payload: dict[str, Any] = {
+                "model": request_model,
+                "input": _wire_input(input_items, request_model, verified_sources),
+                "tools": tools_payload,
+                "tool_choice": "auto" if tool_choice is None else tool_choice,
+                "parallel_tool_calls": parallel_tool_calls is True,
+                "stream": True,
+                "store": False,
+                "include": include_list,
+            }
+            if instructions is not None:
+                if not isinstance(instructions, str):
+                    raise ChatGPTOAuthInvalidRequestError("instructions must be a string when provided")
+                if instructions:
+                    payload["instructions"] = instructions
+            self._set_session_fields(payload, prompt_cache_key, client_metadata, codex_metadata)
+            _finalize_responses_payload(
+                payload,
+                capability=capability,
+                reasoning_effort=reasoning_effort,
+                reasoning_mode=reasoning_mode,
+                reasoning_context=reasoning_context,
+                reasoning_summary=reasoning_summary,
+                allow_disabled_fallback=allow_disabled_fallback,
+                text=text,
+                verbosity=verbosity,
+                service_tier=service_tier,
+                responses_lite=responses_lite,
+                safety_identifier=safety_identifier,
+                prompt_cache_options=prompt_cache_options,
+            )
+            extra_headers: dict[str, str] = {}
+            if subagent is not None:
+                if (
+                    not isinstance(subagent, str)
+                    or not subagent
+                    or not all("!" <= character <= "~" for character in subagent)
+                ):
+                    raise ChatGPTOAuthInvalidRequestError(
+                        "subagent must contain only visible ASCII characters without spaces"
+                    )
+                extra_headers["x-openai-subagent"] = subagent
+            if memgen_request is not None:
+                if not isinstance(memgen_request, bool):
+                    raise ChatGPTOAuthInvalidRequestError("memgen_request must be a boolean when provided")
+                extra_headers["x-openai-memgen-request"] = "true" if memgen_request else "false"
+            return PreparedChatRequest(
+                payload=payload,
+                replay_input=tuple(deepcopy(input_items)),
+                verified_sources=verified_sources,
+                snapshot=snapshot,
+                capability=capability,
+                extra_headers=extra_headers,
+            )
+        except BaseException:
+            verified_sources.release()
+            raise
 
     def _responses_payload(
         self,
@@ -1876,79 +2158,52 @@ class ChatGPTOAuthProvider:
                 backend_model=request_model,
                 preserve_system_positions=True,
             )
-        if previous_response_id is not None:
-            validated_previous_response_id = _validate_previous_response_id(previous_response_id)
-            input_items = (
-                self._response_chains.resolve(
-                    validated_previous_response_id,
-                    account_id=snapshot.account_id,
-                    current_comp_hash=capability.comp_hash,
-                )
-                + input_items
-            )
-        tools_payload = [] if tools is None else [_tool_schema_to_response_dict(tool) for tool in tools]
-        payload: dict[str, Any] = {
-            "model": request_model,
-            "input": input_items,
-            "tools": tools_payload,
-            "tool_choice": "auto" if tool_choice is None else tool_choice,
-            "parallel_tool_calls": parallel_tool_calls is True,
-            "stream": True,
-            "store": False,
-            "include": [],
-        }
-        if instructions:
-            payload["instructions"] = instructions
-        if any(tool.get("type") == "web_search" for tool in payload["tools"]):
-            payload["include"] = ["web_search_call.action.sources"]
-        metadata = dict(client_metadata) if client_metadata is not None else None
-        if metadata is not None:
-            for key in (SESSION_ID_KEY, THREAD_ID_KEY):
-                if key in metadata and not metadata[key].strip():
-                    raise ChatGPTOAuthInvalidRequestError(
-                        f"client_metadata.{key} must be a non-empty string when provided"
-                    )
-        if resolve_codex_metadata_enabled(codex_metadata):
-            try:
-                metadata = build_codex_client_metadata(
-                    auth_json_path=self.auth_json_path,
-                    existing=metadata,
-                )
-            except ValueError as exc:
-                raise ChatGPTOAuthInvalidRequestError(str(exc)) from exc
-        effective_prompt_cache_key = prompt_cache_key
-        if effective_prompt_cache_key is None and metadata is not None:
-            session_id = metadata.get(SESSION_ID_KEY)
-            if isinstance(session_id, str) and session_id.strip():
-                effective_prompt_cache_key = session_id
-        if effective_prompt_cache_key is not None:
-            payload["prompt_cache_key"] = _validate_non_empty_string(
-                effective_prompt_cache_key,
-                "prompt_cache_key",
-            )
-        if metadata is not None:
-            payload["client_metadata"] = metadata
-        _finalize_responses_payload(
-            payload,
-            capability=capability,
-            reasoning_effort=reasoning_effort,
-            reasoning_mode=reasoning_mode,
-            reasoning_context=reasoning_context,
-            reasoning_summary=reasoning_summary,
-            allow_disabled_fallback=allow_disabled_fallback,
-            text=text,
-            verbosity=verbosity,
-            service_tier=service_tier,
-            responses_lite=responses_lite,
-            safety_identifier=safety_identifier,
-            prompt_cache_options=prompt_cache_options,
+        input_items, verified_sources = self._response_chains.resolve(
+            previous_response_id, account_id=snapshot.account_id, current_comp_hash=capability.comp_hash,
+            request_input=input_items,
         )
-        return PreparedChatRequest(
-            payload=payload,
-            replay_input=tuple(deepcopy(input_items)),
-            snapshot=snapshot,
-            capability=capability,
-        )
+        try:
+            tools_payload = [] if tools is None else [_tool_schema_to_response_dict(tool) for tool in tools]
+            payload: dict[str, Any] = {
+                "model": request_model,
+                "input": _wire_input(input_items, request_model, verified_sources),
+                "tools": tools_payload,
+                "tool_choice": "auto" if tool_choice is None else tool_choice,
+                "parallel_tool_calls": parallel_tool_calls is True,
+                "stream": True,
+                "store": False,
+                "include": [],
+            }
+            if instructions:
+                payload["instructions"] = instructions
+            if any(tool.get("type") == "web_search" for tool in payload["tools"]):
+                payload["include"] = ["web_search_call.action.sources"]
+            self._set_session_fields(payload, prompt_cache_key, client_metadata, codex_metadata)
+            _finalize_responses_payload(
+                payload,
+                capability=capability,
+                reasoning_effort=reasoning_effort,
+                reasoning_mode=reasoning_mode,
+                reasoning_context=reasoning_context,
+                reasoning_summary=reasoning_summary,
+                allow_disabled_fallback=allow_disabled_fallback,
+                text=text,
+                verbosity=verbosity,
+                service_tier=service_tier,
+                responses_lite=responses_lite,
+                safety_identifier=safety_identifier,
+                prompt_cache_options=prompt_cache_options,
+            )
+            return PreparedChatRequest(
+                payload=payload,
+                replay_input=tuple(deepcopy(input_items)),
+                verified_sources=verified_sources,
+                snapshot=snapshot,
+                capability=capability,
+            )
+        except BaseException:
+            verified_sources.release()
+            raise
 
     def _headers(
         self,
@@ -1997,22 +2252,20 @@ class ChatGPTOAuthProvider:
         payload: dict[str, Any],
         extra_headers: dict[str, str] | None = None,
         catalog_key: CatalogKey | None = None,
-    ) -> Iterator[dict[str, Any]]:
+    ) -> Generator[dict[str, Any], None, None]:
         if catalog_key is None:
             catalog_key = getattr(extra_headers, "catalog_key", None)
-        yield from self._request_sse(
-            path,
-            payload,
-            extra_headers=extra_headers,
-            catalog_key=catalog_key,
-        )
+        state = getattr(extra_headers, "sse_request", None)
+        with nullcontext(state) if state is not None else self._active_sse(self._sse_request()) as active:
+            yield from self._request_sse(path, payload, extra_headers, catalog_key, active)
 
     def _request_sse(
         self,
         path: str,
         payload: dict[str, Any],
-        extra_headers: dict[str, str] | None = None,
-        catalog_key: CatalogKey | None = None,
+        extra_headers: dict[str, str] | None,
+        catalog_key: CatalogKey | None,
+        state: _SseRequest,
     ) -> Iterator[dict[str, Any]]:
         token_values: tuple[str | None, ...] = (None,)
         resolved_client_version = (
@@ -2027,74 +2280,70 @@ class ChatGPTOAuthProvider:
             if extra_headers:
                 headers.update(extra_headers)
             token_values = (token.access_token, token.refresh_token, token.id_token, token.account_id)
-            req = urllib.request.Request(
+            req = _TrackedRequest(
                 self.base_url + path,
                 data=json.dumps(payload).encode("utf-8"),
                 headers=headers,
                 method="POST",
             )
+            req.track_socket = lambda sock: self._track_sse_transport(state, sock)
             error_deadline = time.monotonic() + self.timeout
+            self._check_sse_active(state)
             try:
                 with _urlopen_no_redirect(req, timeout=self.timeout) as response:
+                    self._track_sse_transport(state, response)
                     if catalog_key is not None:
                         self._model_catalog_cache.invalidate_on_etag_mismatch(
-                            catalog_key,
-                            response.headers.get("X-Models-Etag"),
+                            catalog_key, response.headers.get("X-Models-Etag"),
                         )
-                    with self._active_response_lock:
-                        self._active_responses.add(response)
                     block: list[str] = []
-                    try:
-                        while True:
-                            raw_line = response.readline()
-                            if raw_line == b"":
-                                if block:
-                                    event = _decode_sse_block(block)
-                                    if event is not None:
-                                        if event.get("type") in {
-                                            "error",
-                                            "response.failed",
-                                            "response.incomplete",
-                                        }:
-                                            event = _redact_failure_event(event, token_values)
-                                        yield event
-                                return
-                            try:
-                                line = raw_line.decode("utf-8").rstrip("\r\n")
-                            except UnicodeDecodeError as exc:
-                                raise ChatGPTOAuthProtocolError(
-                                    "ChatGPT OAuth SSE response was not valid UTF-8"
-                                ) from exc
-                            if line == "":
-                                event = _decode_sse_block(block)
-                                block = []
-                                if event is not None:
-                                    if event.get("type") in {
-                                        "error",
-                                        "response.failed",
-                                        "response.incomplete",
-                                    }:
-                                        event = _redact_failure_event(event, token_values)
-                                    yield event
-                                continue
+                    encoding = "utf-8-sig"
+                    for raw_line in _sse_lines(response):
+                        self._check_sse_active(state)
+                        try:
+                            line = raw_line.decode(encoding)
+                        except UnicodeDecodeError as exc:
+                            raise ChatGPTOAuthProtocolError(
+                                "ChatGPT OAuth SSE response was not valid UTF-8"
+                            ) from exc
+                        encoding = "utf-8"
+                        if line:
                             block.append(line)
-                    finally:
-                        with self._active_response_lock:
-                            self._active_responses.discard(response)
+                            continue
+                        event = _decode_sse_block(block)
+                        block.clear()
+                        if event is not None:
+                            event_type = event.get("type")
+                            if isinstance(event_type, str) and event_type in {
+                                "error",
+                                "response.failed",
+                                "response.incomplete",
+                            }:
+                                event = _redact_failure_event(event, token_values)
+                            self._check_sse_active(state)
+                            yield event
+                            self._check_sse_active(state)
+            except (AttributeError, ValueError):
+                # Concurrent close can clear HTTPResponse.fp inside read1().
+                self._check_sse_active(state)
+                raise
             except urllib.error.HTTPError as exc:
                 if exc.code == 401 and attempt == 0:
                     exc.close()
+                    self._check_sse_active(state)
                     refresh_after_unauthorized(token)
                     continue
-                redacted = _http_error_body(exc, token_values, deadline=error_deadline)
+                with closing(exc):
+                    self._track_sse_transport(state, exc)
+                    redacted = _http_error_body(exc, token_values, deadline=error_deadline)
+                    self._check_sse_active(state)
                 raise ChatGPTOAuthUpstreamError(
                     exc.code,
                     f"ChatGPT OAuth request failed: HTTP {exc.code}: {redacted}",
                     exc.headers.get("Retry-After") if exc.headers else None,
                 ) from exc
-            except ChatGPTOAuthError:
-                raise
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                self._check_sse_active(state)
                 raise ChatGPTOAuthUpstreamError(
                     None,
                     f"ChatGPT OAuth transport failed: {redact_text(str(exc), *token_values)}",
@@ -2256,9 +2505,11 @@ class ChatGPTOAuthProvider:
         raise AssertionError("unreachable ChatGPT OAuth transcribe retry state")
 
 
-def _validate_non_empty_string(value: object, field: str) -> str:
-    if not isinstance(value, str) or not value.strip():
+def _session_identifier(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value.strip(" "):
         raise ChatGPTOAuthInvalidRequestError(f"{field} must be a non-empty string")
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        raise ChatGPTOAuthInvalidRequestError(f"{field} must not contain control characters")
     return value
 
 
@@ -2278,10 +2529,9 @@ def _require_catalog_account(
 
 
 def _validate_previous_response_id(value: object) -> str:
-    response_id = _validate_non_empty_string(value, "previous_response_id")
-    if response_id.strip() == "":
-        raise ChatGPTOAuthInvalidRequestError("previous_response_id must be a non-empty string")
-    return response_id
+    if not isinstance(value, str) or not value or value.strip(_ASCII_WHITESPACE) != value:
+        raise ChatGPTOAuthInvalidRequestError("previous_response_id must be a non-empty trimmed string")
+    return value
 
 
 def _reject_safety_identifier(_value: object) -> None:
@@ -2439,8 +2689,27 @@ def _inspection_text_from_response_items(items: Sequence[dict[str, Any]]) -> str
     return _text_from_response_items(items).strip()
 
 
+def _sse_lines(response: http.client.HTTPResponse) -> Iterator[bytes]:
+    pending = bytearray()
+    skip_lf = False
+    while chunk := response.read1(8192):
+        if skip_lf:
+            chunk = chunk.removeprefix(b"\n")
+        skip_lf = chunk.endswith(b"\r")
+        start = 0
+        for end in re.finditer(rb"\r\n?|\n", chunk):
+            pending.extend(chunk[start:end.start()])
+            yield bytes(pending)
+            pending.clear()
+            start = end.end()
+        pending.extend(chunk[start:])
+    if pending:
+        yield bytes(pending)
+    yield b""  # EOF also dispatches an unterminated event block.
+
+
 def _decode_sse_block(lines: list[str]) -> dict[str, Any] | None:
-    data_lines = [line[5:].strip() for line in lines if line.startswith("data:")]
+    data_lines = [line[5:].strip(_ASCII_WHITESPACE) for line in lines if line.startswith("data:")]
     if not data_lines:
         return None
     joined = "\n".join(data_lines)
@@ -2455,6 +2724,54 @@ def _decode_sse_block(lines: list[str]) -> dict[str, Any] | None:
     return event
 
 
+def _non_negative_safe_integer(value: object) -> int | None:
+    number = as_js_safe_integer(value)
+    return number if number is not None and number >= 0 else None
+
+
+def _event_retry_after(*scopes: dict[str, Any]) -> str | None:
+    for scope in scopes:
+        headers = scope.get("headers")
+        if not isinstance(headers, dict):
+            continue
+        for key, value in headers.items():
+            if key.lower() != "retry-after":
+                continue
+            if isinstance(value, str):
+                if (hint := _parse_retry_after(value)) is not None:
+                    return hint
+            elif (seconds := _non_negative_safe_integer(value)) is not None:
+                return str(seconds)
+    return None
+
+
+def _response_failure(event: dict[str, Any], reason: str) -> ChatGPTOAuthUpstreamError:
+    response = event.get("response")
+    if not isinstance(response, dict):
+        response = {}
+    event_error = event.get("error")
+    if not isinstance(event_error, dict):
+        event_error = {}
+    response_error = response.get("error")
+    if not isinstance(response_error, dict):
+        response_error = {}
+    response_status = response.get("status")
+    statuses = (
+        event.get("status"), event.get("status_code"),
+        event_error.get("status"), event_error.get("status_code"),
+        response_error.get("status"), response_error.get("status_code"),
+        response_status if type(response_status) in (int, float) else response.get("status_code"),
+    )
+    status = _non_negative_safe_integer(next((s for s in statuses if s is not None), None))
+    message = response_failure_message(event, reason)
+    if status is None or not 400 <= status <= 599:
+        return ChatGPTOAuthUpstreamError(None, message)
+    error = ChatGPTOAuthUpstreamError(status, message)
+    if status in _RETRY_AFTER_STATUSES:
+        error.retry_after = _event_retry_after(event_error, response_error, response, event)
+    return error
+
+
 def _validate_response_event(event: object) -> dict[str, Any]:
     if not isinstance(event, dict):
         raise ChatGPTOAuthProtocolError("ChatGPT OAuth SSE event must be a JSON object")
@@ -2462,17 +2779,42 @@ def _validate_response_event(event: object) -> dict[str, Any]:
     if not isinstance(event_type, str):
         raise ChatGPTOAuthProtocolError("ChatGPT OAuth SSE event requires a string type")
     if event_type == "error":
-        raise ChatGPTOAuthUpstreamError(
-            None,
-            response_failure_message(event, "error"),
-        )
+        raise _response_failure(event, "error")
     if event_type in _UNSUPPORTED_RESPONSE_EVENT_TYPES:
         raise ChatGPTOAuthProtocolError("ChatGPT OAuth SSE event has an unsupported semantic type")
     if event_type not in _RESPONSE_EVENT_TYPES:
         return event
+    for key in ("sequence_number", "output_index", "content_index", "summary_index", "partial_image_index"):
+        if key in event and _non_negative_safe_integer(event[key]) is None:
+            raise ChatGPTOAuthProtocolError(f"{event_type} has invalid {key}")
+    item_id = event.get("item_id")
+    if event_type == "response.reasoning_summary_text.done":
+        if (
+            not isinstance(item_id, str)
+            or not item_id.strip(_ASCII_WHITESPACE)
+            or not isinstance(event.get("text"), str)
+            or "summary_index" not in event
+        ):
+            raise ChatGPTOAuthProtocolError(
+                "response.reasoning_summary_text.done requires non-blank item_id, string text and integer summary_index"
+            )
+        return event
+    if item_id is not None and (not isinstance(item_id, str) or not item_id):
+        raise ChatGPTOAuthProtocolError(f"{event_type} item_id must be a non-empty string when provided")
+    if (
+        event_type in {"response.output_text.delta", "response.output_text.done"}
+        and event.get("logprobs") is not None
+        and not isinstance(event["logprobs"], list)
+    ):
+        raise ChatGPTOAuthProtocolError(f"{event_type} logprobs must be an array when provided")
+    if event_type == "response.failed":
+        raise _response_failure(event, "failed")
     if event_type == "response.created":
         if not isinstance(event.get("response"), dict):
             raise ChatGPTOAuthProtocolError("response.created must contain an object response")
+    elif event_type in {"response.in_progress", "response.queued"}:
+        if event.get("response") is not None and not isinstance(event["response"], dict):
+            raise ChatGPTOAuthProtocolError(f"{event_type} response must be an object when provided")
     elif event_type == "response.output_item.added":
         item = event.get("item")
         if not isinstance(item, dict):
@@ -2490,64 +2832,37 @@ def _validate_response_event(event: object) -> dict[str, Any]:
         part_type = part.get("type")
         if part_type != "output_text":
             raise ChatGPTOAuthProtocolError(f"{event_type} has an unsupported semantic part type")
-        if not isinstance(part.get("text"), str):
-            raise ChatGPTOAuthProtocolError(f"{event_type} output_text part requires a text string")
-        if "annotations" in part and not isinstance(part["annotations"], list):
-            raise ChatGPTOAuthProtocolError(f"{event_type} output_text annotations must be an array")
-        if "logprobs" in part and not isinstance(part["logprobs"], list):
-            raise ChatGPTOAuthProtocolError(f"{event_type} output_text logprobs must be an array")
-    elif event_type == "response.output_text.delta":
-        delta = event.get("delta")
-        if not isinstance(delta, str):
-            raise ChatGPTOAuthProtocolError(f"{event_type} requires a delta string")
+        _validate_output_text(part, f"{event_type} output_text")
+    elif event_type in {"response.output_text.delta", "response.function_call_arguments.delta"}:
+        if not isinstance(event.get("delta"), str):
+            raise ChatGPTOAuthProtocolError(f"{event_type} requires a string delta")
+    elif event_type in {"response.output_text.done", "response.reasoning_text.done"}:
+        if not isinstance(event.get("text"), str):
+            raise ChatGPTOAuthProtocolError(f"{event_type} requires a string text")
+    elif event_type == "response.function_call_arguments.done":
+        if event.get("arguments") is not None and not isinstance(event["arguments"], str):
+            raise ChatGPTOAuthProtocolError(f"{event_type} arguments must be a string when provided")
+        name = event.get("name")
+        if name is not None and (not isinstance(name, str) or not name):
+            raise ChatGPTOAuthProtocolError(f"{event_type} name must be a non-empty string when provided")
+    elif event_type == "response.image_generation_call.partial_image":
+        if event.get("partial_image_b64") is not None and not isinstance(event["partial_image_b64"], str):
+            raise ChatGPTOAuthProtocolError(f"{event_type} partial_image_b64 must be a string when provided")
     elif event_type == "response.reasoning_summary_text.delta":
-        delta = event.get("delta")
-        summary_index = event.get("summary_index")
-        item_id = event.get("item_id")
-        if (
-            not isinstance(delta, str)
-            or not isinstance(summary_index, int)
-            or isinstance(summary_index, bool)
-            or (item_id is not None and not isinstance(item_id, str))
-        ):
+        if not isinstance(event.get("delta"), str) or "summary_index" not in event:
             raise ChatGPTOAuthProtocolError(
                 "response.reasoning_summary_text.delta requires a string delta and integer summary_index"
             )
-    elif event_type == "response.reasoning_summary_text.done":
-        item_id = event.get("item_id")
-        text = event.get("text")
-        summary_index = event.get("summary_index")
-        if (
-            not isinstance(item_id, str)
-            or not isinstance(text, str)
-            or not isinstance(summary_index, int)
-            or isinstance(summary_index, bool)
-        ):
-            raise ChatGPTOAuthProtocolError(
-                "response.reasoning_summary_text.done requires string item_id/text and integer summary_index"
-            )
     elif event_type == "response.reasoning_text.delta":
-        delta = event.get("delta")
-        content_index = event.get("content_index")
-        item_id = event.get("item_id")
-        if (
-            not isinstance(delta, str)
-            or not isinstance(content_index, int)
-            or isinstance(content_index, bool)
-            or (item_id is not None and not isinstance(item_id, str))
-        ):
+        if not isinstance(event.get("delta"), str) or "content_index" not in event:
             raise ChatGPTOAuthProtocolError(
                 "response.reasoning_text.delta requires a string delta and integer content_index"
             )
-    elif event_type == "response.reasoning_summary_part.added":
-        value = event.get("summary_index")
-        item_id = event.get("item_id")
-        if (
-            not isinstance(value, int)
-            or isinstance(value, bool)
-            or (item_id is not None and not isinstance(item_id, str))
-        ):
+    elif event_type in {"response.reasoning_summary_part.added", "response.reasoning_summary_part.done"}:
+        if event_type == "response.reasoning_summary_part.added" and "summary_index" not in event:
             raise ChatGPTOAuthProtocolError("response.reasoning_summary_part.added requires integer summary_index")
+        if "part" in event:
+            _validate_response_output_item({"type": "reasoning", "summary": [event["part"]]})
     elif event_type == "response.completed":
         _validated_completed_response(event)
     return event
@@ -2578,9 +2893,11 @@ def _validate_added_response_output_item(item: dict[str, Any]) -> None:
             part_type = part.get("type")
             if not isinstance(part_type, str):
                 raise ChatGPTOAuthProtocolError(f"response.output_item.added message content[{index}] is invalid")
+            if part_type == "output_text":
+                _validate_output_text(part, f"response.output_item.added message content[{index}]")
+                continue
             value_field = {
                 "input_text": "text",
-                "output_text": "text",
                 "input_image": "image_url",
                 "input_audio": "audio_url",
             }.get(part_type)
@@ -2658,11 +2975,26 @@ def _validate_response_output_item(item: dict[str, Any]) -> None:
         part_type = part.get("type")
         if part_type != "output_text":
             raise ChatGPTOAuthProtocolError("response message content has an unsupported type")
-        if not isinstance(part.get("text"), str):
-            raise ChatGPTOAuthProtocolError(f"response message content[{index}] requires string text")
+        _validate_output_text(part, f"response message content[{index}]")
+
+
+def _validate_output_text(part: dict[str, Any], path: str) -> None:
+    if not isinstance(part.get("text"), str):
+        raise ChatGPTOAuthProtocolError(f"{path} requires string text")
+    if "prompt_cache_breakpoint" in part:
+        raise ChatGPTOAuthProtocolError(f"{path} cannot contain prompt_cache_breakpoint")
+    for key in ("annotations", "logprobs"):
+        if part.get(key) is not None and not isinstance(part[key], list):
+            raise ChatGPTOAuthProtocolError(f"{path}.{key} must be an array or null")
 
 
 def _validate_response_item_optional_fields(item: dict[str, Any], item_type: str) -> None:
+    if item.get("prompt_cache_breakpoint") is not None or any(
+        isinstance(part, dict) and part.get("prompt_cache_breakpoint") is not None
+        for parts in (item.get("content"), item.get("summary"), item.get("output")) if isinstance(parts, list)
+        for part in parts
+    ):
+        raise ChatGPTOAuthProtocolError(f"{item_type} cannot contain prompt_cache_breakpoint")
     item_id = item.get("id")
     if item_id is not None and not isinstance(item_id, str):
         raise ChatGPTOAuthProtocolError(f"{item_type} id must be a string or null")
@@ -2693,15 +3025,25 @@ def _validate_response_item_optional_fields(item: dict[str, Any], item_type: str
         if value is not None and not isinstance(value, str):
             raise ChatGPTOAuthProtocolError(f"{item_type} {field} must be a string or null")
 
+    if item_type in {"message", "function_call_output"} and item.get("status") not in (
+        None, "in_progress", "completed", "incomplete",
+    ):
+        raise ChatGPTOAuthProtocolError(f"{item_type} status must be in_progress, completed, incomplete, or null")
     if item_type == "message":
         phase = item.get("phase")
-        if phase is not None and phase not in {"commentary", "final_answer"}:
+        if phase is not None and phase not in ("commentary", "final_answer"):
             raise ChatGPTOAuthProtocolError(
                 "message phase must be commentary, final_answer, or null"
             )
     elif item_type == "reasoning":
+        if item_id == "":
+            raise ChatGPTOAuthProtocolError("reasoning id must be a non-empty string when provided")
+        if "model" in item and not _is_trimmed_string(item["model"]):
+            raise ChatGPTOAuthProtocolError("reasoning model must be a non-empty trimmed string")
+        nullable_string("status")
         nullable_string("encrypted_content")
     elif item_type == "function_call":
+        nullable_string("status")
         nullable_string("namespace")
         encrypted_args = item.get("encrypted_function_args")
         if encrypted_args is not None and (
@@ -2717,13 +3059,38 @@ def _validate_response_item_optional_fields(item: dict[str, Any], item_type: str
         nullable_string("revised_prompt")
 
 
+def _json_equal(left: object, right: object) -> bool:
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right, strict=True))
+    # JSON numbers compare by value, but Python also equates booleans with 0 and 1.
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
+def _is_trimmed_string(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value.strip(_ASCII_WHITESPACE) == value
+
+
 def _validated_completed_response(event: dict[str, Any]) -> dict[str, Any]:
     response = event.get("response")
     if not isinstance(response, dict):
         raise ChatGPTOAuthProtocolError("response.completed must contain a response with a non-empty id")
-    response_id = response.get("id")
-    if not isinstance(response_id, str) or response_id == "":
-        raise ChatGPTOAuthProtocolError("response.completed must contain a response with a non-empty id")
+    if not _is_trimmed_string(response.get("id")):
+        raise ChatGPTOAuthProtocolError(
+            "response.completed must contain a response with a non-empty id without surrounding whitespace"
+        )
+    if response.get("object") not in (None, "response"):
+        raise ChatGPTOAuthProtocolError("response.completed response.object must be 'response' when provided")
+    if response.get("model") is not None and not _is_trimmed_string(response["model"]):
+        raise ChatGPTOAuthProtocolError("response.completed response.model must be a non-empty trimmed string")
+    if response.get("status", "completed") != "completed":
+        raise ChatGPTOAuthProtocolError("response.completed response.status must be 'completed' when provided")
+    for key in ("error", "incomplete_details"):
+        if response.get(key) is not None:
+            raise ChatGPTOAuthProtocolError(f"response.completed response.{key} must be null when provided")
+    if response.get("output_text") is not None and not isinstance(response["output_text"], str):
+        raise ChatGPTOAuthProtocolError("response.completed response.output_text must be a string or null")
     if response.get("end_turn") is not None and not isinstance(response["end_turn"], bool):
         raise ChatGPTOAuthProtocolError("response.completed response.end_turn must be a boolean or null")
     _usage_from_response(response.get("usage"))
@@ -2973,7 +3340,7 @@ def _finalize_responses_payload(
         effective_effort,
         reasoning_mode=reasoning_mode,
         reasoning_context=reasoning_context,
-        include_encrypted_content=include_encrypted_content,
+        include_encrypted_content=False,
     )
     reasoning = payload.get("reasoning")
     if reasoning_summary in {"summarized", "auto"}:
@@ -3001,8 +3368,6 @@ def _finalize_responses_payload(
         if not isinstance(reasoning, dict):
             raise ChatGPTOAuthInvalidRequestError("reasoning must be an object")
         reasoning["summary"] = effective_summary
-        if include_encrypted_content:
-            _ensure_reasoning_encrypted_content(payload)
     elif isinstance(reasoning, dict):
         reasoning.pop("summary", None)
     if include_encrypted_content:
@@ -3047,9 +3412,14 @@ def _input_image_parts(value: object) -> Iterator[dict[str, Any]]:
     if not isinstance(input_items, list):
         return
     for item in input_items:
-        if not isinstance(item, dict) or item.get("type") != "message":
+        if not isinstance(item, dict):
             continue
-        content = item.get("content")
+        if item.get("type") == "message":
+            content = item.get("content")
+        elif item.get("type") == "function_call_output":
+            content = item.get("output")
+        else:
+            continue
         if not isinstance(content, list):
             continue
         for part in content:
@@ -3175,6 +3545,8 @@ def _apply_responses_lite_payload(payload: dict[str, Any], tools_payload: Sequen
     input_items = payload.get("input")
     if not isinstance(input_items, list):
         raise ChatGPTOAuthInvalidRequestError("Responses Lite input must be an array")
+    if any(item.get("type") == "image_generation_call" for item in input_items):
+        raise ChatGPTOAuthInvalidRequestError("Responses Lite cannot replay image_generation_call")
     developer_items: list[dict[str, Any]] = [
         {
             "type": "additional_tools",
@@ -3212,6 +3584,7 @@ def _ensure_reasoning_encrypted_content(payload: dict[str, Any]) -> None:
         raise ChatGPTOAuthInvalidRequestError("include must be an array")
     if "reasoning.encrypted_content" not in include:
         include.append("reasoning.encrypted_content")
+    include.sort()
 
 
 def _responses_transport_headers(
@@ -3219,11 +3592,12 @@ def _responses_transport_headers(
     *,
     catalog_key: CatalogKey | None = None,
     extra_headers: dict[str, str] | None = None,
+    sse_request: _SseRequest | None = None,
 ) -> _TransportHeaders:
     headers = dict(extra_headers) if extra_headers else {}
     if payload.pop("_codex_as_api_responses_lite", False) is True:
         headers[LITE_HEADER_NAME] = LITE_HEADER_VALUE
-    return _TransportHeaders(headers, catalog_key=catalog_key)
+    return _TransportHeaders(headers, catalog_key, sse_request)
 
 
 def _compact_raw_events(events: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -3454,11 +3828,82 @@ def _web_search_event_from_response_item(
     }
 
 
+def _native_content_parts(
+    parts: list[Any], location: str, *, default_text_type: str | None = None,
+) -> list[dict[str, Any]]:
+    normalized = []
+    for index, raw in enumerate(parts):
+        path = f"{location}[{index}]"
+        if not isinstance(raw, dict):
+            raise ChatGPTOAuthInvalidRequestError(f"{path} must be an object")
+        part = deepcopy(raw)
+        kind = part.get("type")
+        if kind == "text" and default_text_type:
+            part["type"] = kind = default_text_type
+        if kind == "output_text":
+            try:
+                _validate_output_text(part, path)
+            except ChatGPTOAuthProtocolError as exc:
+                raise ChatGPTOAuthInvalidRequestError(str(exc)) from exc
+            normalized.append(part)
+            continue
+        if kind == "input_text":
+            if not isinstance(part.get("text"), str):
+                raise ChatGPTOAuthInvalidRequestError(f"{path}.text must be a string")
+        elif kind == "input_image":
+            if not isinstance(part.get("image_url"), str) or not part["image_url"].strip(_ASCII_WHITESPACE):
+                raise ChatGPTOAuthInvalidRequestError(f"{path}.image_url must be a non-empty string")
+            detail = part.get("detail")
+            if detail is not None and (not isinstance(detail, str) or detail not in KNOWN_IMAGE_DETAILS):
+                raise ChatGPTOAuthInvalidRequestError("image detail must be one of: auto, low, high, original")
+        elif kind == "input_audio":
+            if not isinstance(part.get("audio_url"), str) or not part["audio_url"].strip(_ASCII_WHITESPACE):
+                raise ChatGPTOAuthInvalidRequestError(f"{path}.audio_url must be a non-empty string")
+        else:
+            raise ChatGPTOAuthInvalidRequestError(f"{path}.type {kind!r} is not supported")
+        normalized.append(part)
+    return normalized
+
+
+def _replay_reasoning(
+    item: dict[str, Any],
+    target_model: str | None,
+    verified_sources: dict[str, str] | None = None,
+) -> bool:
+    encrypted = item.get("encrypted_content")
+    if not encrypted or not target_model:
+        return True
+    verified = verified_sources.get(encrypted) if verified_sources is not None else None
+    source = verified if verified is not None else item.get("model")
+    return source is None or is_reasoning_model_compatible(source, target_model)
+
+
+def _wire_input(
+    items: list[dict[str, Any]],
+    target_model: str | None,
+    verified_sources: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    # Keep the model hint on its replay item, never on the wire.
+    return [
+        {k: v for k, v in item.items() if k != "model"} if item.get("type") == "reasoning" else item
+        for item in items
+        if item.get("type") != "reasoning" or _replay_reasoning(item, target_model, verified_sources)
+    ]
+
+
 def normalize_native_responses_input(
     input_value: object,
     *,
     target_model: str | None = None,
     allow_empty: bool = False,
+) -> list[dict[str, Any]]:
+    return _wire_input(_native_replay_items(input_value, allow_empty=allow_empty), target_model)
+
+
+def _native_replay_items(
+    input_value: object,
+    *,
+    allow_empty: bool,
 ) -> list[dict[str, Any]]:
     if isinstance(input_value, str):
         return [
@@ -3485,6 +3930,16 @@ def normalize_native_responses_input(
             item_type = "message"
         else:
             raise ChatGPTOAuthInvalidRequestError(f"input[{index}] requires a string type or role")
+        # Validate replay against the completed output, without projecting to chat events.
+        try:
+            if item_type in {"web_search_call", "function_call", "image_generation_call", "reasoning"}:
+                _validate_response_output_item(raw_item)
+                items.append(deepcopy(raw_item))
+                continue
+            elif item_type in {"message", "function_call_output"}:
+                _validate_response_item_optional_fields(raw_item, item_type)
+        except ChatGPTOAuthProtocolError as exc:
+            raise ChatGPTOAuthInvalidRequestError(f"input[{index}] is invalid: {exc}") from exc
         if item_type == "message":
             role = raw_item.get("role")
             if not isinstance(role, str) or role not in {"user", "assistant", "system", "developer"}:
@@ -3496,70 +3951,15 @@ def normalize_native_responses_input(
             if isinstance(raw_content, str):
                 content_parts: list[dict[str, Any]] = [{"type": default_text_type, "text": raw_content}]
             elif isinstance(raw_content, list):
-                content_parts = []
-                for part_index, part in enumerate(raw_content):
-                    if not isinstance(part, dict):
-                        raise ChatGPTOAuthInvalidRequestError(
-                            f"input[{index}].content[{part_index}] must be an object"
-                        )
-                    part_type = part.get("type")
-                    if part_type in {"input_text", "output_text", "text"}:
-                        if not isinstance(part.get("text"), str):
-                            raise ChatGPTOAuthInvalidRequestError(
-                                f"input[{index}].content[{part_index}].text must be a string"
-                            )
-                        normalized_type = default_text_type if part_type == "text" else part_type
-                        content_parts.append({"type": normalized_type, "text": part["text"]})
-                    elif part_type == "input_image":
-                        image_url = part.get("image_url")
-                        if not isinstance(image_url, str) or not image_url.strip():
-                            raise ChatGPTOAuthInvalidRequestError(
-                                f"input[{index}].content[{part_index}].image_url must be a non-empty string"
-                            )
-                        image_part: dict[str, Any] = {"type": "input_image", "image_url": image_url}
-                        if part.get("detail") is not None:
-                            detail = part["detail"]
-                            if not isinstance(detail, str) or detail not in KNOWN_IMAGE_DETAILS:
-                                raise ChatGPTOAuthInvalidRequestError(
-                                    "image detail must be one of: auto, low, high, original"
-                                )
-                            image_part["detail"] = detail
-                        content_parts.append(image_part)
-                    else:
-                        raise ChatGPTOAuthInvalidRequestError(
-                            f"input[{index}].content[{part_index}].type {part_type!r} is not supported"
-                        )
+                content_parts = _native_content_parts(
+                    raw_content, f"input[{index}].content", default_text_type=default_text_type
+                )
             else:
                 raise ChatGPTOAuthInvalidRequestError(f"input[{index}].content must be a string or array")
-            message_item: dict[str, Any] = {"type": "message", "role": role, "content": content_parts}
-            if isinstance(raw_item.get("id"), str) and raw_item["id"]:
-                message_item["id"] = raw_item["id"]
-            if isinstance(raw_item.get("status"), str) and raw_item["status"]:
-                message_item["status"] = raw_item["status"]
-            items.append(message_item)
-            continue
-        if item_type == "function_call":
-            if (
-                not isinstance(raw_item.get("call_id"), str)
-                or not raw_item["call_id"]
-                or not isinstance(raw_item.get("name"), str)
-                or not raw_item["name"]
-                or not isinstance(raw_item.get("arguments"), str)
-            ):
-                raise ChatGPTOAuthInvalidRequestError(
-                    f"input[{index}] function_call requires string call_id, name, and arguments"
-                )
-            call_item: dict[str, Any] = {
-                "type": "function_call",
-                "call_id": raw_item["call_id"],
-                "name": raw_item["name"],
-                "arguments": raw_item["arguments"],
-            }
-            if isinstance(raw_item.get("id"), str) and raw_item["id"]:
-                call_item["id"] = raw_item["id"]
-            if isinstance(raw_item.get("status"), str) and raw_item["status"]:
-                call_item["status"] = raw_item["status"]
-            items.append(call_item)
+            items.append({
+                **raw_item, "type": "message", "role": "developer" if role == "system" else role,
+                "content": content_parts,
+            })
             continue
         if item_type == "function_call_output":
             if not isinstance(raw_item.get("call_id"), str) or not raw_item["call_id"]:
@@ -3570,44 +3970,10 @@ def normalize_native_responses_input(
                 raise ChatGPTOAuthInvalidRequestError(
                     f"input[{index}] function_call_output requires string or array output"
                 )
-            output_item: dict[str, Any] = {
-                "type": "function_call_output",
-                "call_id": raw_item["call_id"],
-                "output": deepcopy(raw_item["output"]),
-            }
-            if isinstance(raw_item.get("id"), str) and raw_item["id"]:
-                output_item["id"] = raw_item["id"]
-            if isinstance(raw_item.get("status"), str) and raw_item["status"]:
-                output_item["status"] = raw_item["status"]
-            items.append(output_item)
-            continue
-        if item_type == "reasoning":
-            rest_item = deepcopy(raw_item)
-            item_model: str | None = None
-            if "model" in rest_item:
-                raw_model = rest_item.pop("model")
-                if not isinstance(raw_model, str) or not raw_model or raw_model.strip() != raw_model:
-                    raise ChatGPTOAuthInvalidRequestError(
-                        f"input[{index}].model must be a non-empty trimmed string"
-                    )
-                item_model = raw_model
-            encrypted_content = rest_item.get("encrypted_content")
-            if isinstance(encrypted_content, str) and encrypted_content:
-                try:
-                    validated = validate_replayable_reasoning_item({**rest_item, "type": "reasoning"})
-                except ValueError as exc:
-                    raise ChatGPTOAuthInvalidRequestError(str(exc)) from exc
-                if (
-                    item_model is not None
-                    and target_model
-                    and not is_reasoning_model_compatible(item_model, target_model)
-                ):
-                    continue
-                items.append(validated)
-                continue
-            rest_item["type"] = "reasoning"
-            _validate_compacted_history_item(rest_item, index=index, source="input")
-            items.append(rest_item)
+            output = raw_item["output"]
+            if isinstance(output, list):
+                output = _native_content_parts(output, f"input[{index}].output")
+            items.append({**raw_item, "output": output})
             continue
         if item_type in {"compaction", "compaction_summary", "context_compaction", "agent_message"}:
             _validate_compacted_history_item(raw_item, index=index, source="input")
@@ -3629,13 +3995,15 @@ def normalize_native_responses_tools(
         if not isinstance(tool, dict):
             raise ChatGPTOAuthInvalidRequestError(f"tools[{index}] must be an object")
         typ = tool.get("type")
+        if not isinstance(typ, str) or not typ:
+            raise ChatGPTOAuthInvalidRequestError(f"tools[{index}].type must be a non-empty string")
         if typ == "function":
             raw_nested = tool.get("function")
             if raw_nested is not None and not isinstance(raw_nested, dict):
                 raise ChatGPTOAuthInvalidRequestError(f"tools[{index}].function must be an object")
             fn_source = raw_nested if isinstance(raw_nested, dict) else tool
             name = fn_source.get("name")
-            if not isinstance(name, str) or not name.strip():
+            if not isinstance(name, str) or not name.strip(_ASCII_WHITESPACE):
                 raise ChatGPTOAuthInvalidRequestError(
                     f"tools[{index}] function tool requires a non-empty name"
                 )
@@ -3842,15 +4210,15 @@ def _tool_call_from_response_item(item: dict[str, Any]) -> ToolCall | None:
     if item_type != "function_call":
         return None
     name = item.get("name")
-    if not isinstance(name, str):
-        raise ChatGPTOAuthProtocolError(f"{item.get('type')} requires a string name")
+    if not isinstance(name, str) or not name:
+        raise ChatGPTOAuthProtocolError("function_call requires a non-empty string name")
     field = "arguments"
     raw_args = item.get(field)
     if not isinstance(raw_args, str):
         raise ChatGPTOAuthProtocolError(f"{item_type} requires a string {field}")
     call_id = item.get("call_id")
-    if not isinstance(call_id, str):
-        raise ChatGPTOAuthProtocolError(f"{item_type} requires a string call_id")
+    if not isinstance(call_id, str) or not call_id:
+        raise ChatGPTOAuthProtocolError("function_call requires a non-empty string call_id")
     return ToolCall(id=call_id, name=name, arguments=raw_args)
 
 
@@ -3906,20 +4274,9 @@ def _usage_from_response(value: Any) -> Usage | None:
         raise ChatGPTOAuthProtocolError(
             "response usage contains unsupported token aliases: " + ", ".join(unsupported_aliases)
         )
-    prompt = value.get("input_tokens")
-    completion = value.get("output_tokens")
-    total = value.get("total_tokens")
-    if (
-        not isinstance(prompt, int)
-        or isinstance(prompt, bool)
-        or prompt < 0
-        or not isinstance(completion, int)
-        or isinstance(completion, bool)
-        or completion < 0
-    ):
-        raise ChatGPTOAuthProtocolError("response usage requires non-negative integer input_tokens and output_tokens")
-    if not isinstance(total, int) or isinstance(total, bool) or total < 0:
-        raise ChatGPTOAuthProtocolError("response usage requires non-negative integer total_tokens")
+    prompt = _usage_integer(value.get("input_tokens"), "input_tokens")
+    completion = _usage_integer(value.get("output_tokens"), "output_tokens")
+    total = _usage_integer(value.get("total_tokens"), "total_tokens")
     if total != prompt + completion:
         raise ChatGPTOAuthProtocolError("response usage total_tokens must equal input_tokens plus output_tokens")
     token_details = value.get("input_tokens_details")
@@ -3957,6 +4314,7 @@ def _usage_from_response(value: Any) -> Usage | None:
 
 
 def _usage_integer(value: object, field: str) -> int:
-    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-        raise ChatGPTOAuthProtocolError(f"response usage {field} must be a non-negative integer")
-    return value
+    count = _non_negative_safe_integer(value)
+    if count is None:
+        raise ChatGPTOAuthProtocolError(f"response usage requires non-negative integer {field}")
+    return count

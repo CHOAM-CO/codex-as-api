@@ -27,7 +27,10 @@ import { MessageRole } from "./messages.js";
 import {
   ChatGPTOAuthProvider,
   type CodexVersionProvider,
+  isNonBlankString,
   requireSubagentHeaderValue,
+  responseDeliveries,
+  type ResponseDelivery,
   usageFromResponse,
   validateCollectedReasoningItemEvent,
   validateImageContentItems,
@@ -47,6 +50,7 @@ import {
 } from "./anthropic-adapter.js";
 import { loadCodexConfig, type CodexConfig } from "./codex-config.js";
 import {
+  catalogSignal,
   resolveCodexMetadataEnabled,
   resolveResponsesLiteMode,
   type ModelCapability,
@@ -59,7 +63,7 @@ import {
   REALTIME_CALL_ROUTE,
   type RealtimeCallSessionPayload,
 } from "./realtime.js";
-import { decodeUtf8Strict, parseJsonStrict } from "./utf8-json.js";
+import { decodeUtf8Strict, parseJsonStrict, stringifyJson } from "./utf8-json.js";
 import { isReasoningModelCompatible } from "./reasoning-signature.js";
 import { localAuthStatus } from "./auth.js";
 import { DeviceLoginManager } from "./device-login.js";
@@ -239,6 +243,7 @@ const OPENAI_RESPONSES_FIELDS = new Set<string>([
   "temperature",
   "top_p",
   "max_output_tokens",
+  "prompt_cache_retention",
   "truncation",
   "multi_agent",
   "programmatic_tool_calling",
@@ -503,20 +508,34 @@ function isAcceptedJsonContentType(value: string | undefined): boolean {
     || (mediaType.startsWith("application/") && mediaType.endsWith("+json"));
 }
 
-function downstreamAbortController(res: Response): {
-  controller: AbortController;
-  dispose: () => void;
-} {
+function downstreamAbortController(res: Response, delivery: ResponseDelivery = {}) {
   const controller = new AbortController();
+  const { req } = res;
+  responseDeliveries.set(controller.signal, delivery);
+  let delivered = false;
   const onClose = () => {
-    if (!res.writableEnded) {
-      controller.abort(new Error("downstream client disconnected"));
-    }
+    if (!delivered) controller.abort(new Error("downstream client disconnected"));
   };
-  res.once("close", onClose);
+  const finished = new Promise<void>(resolve => {
+    res.once("finish", () => {
+      // Node can emit finish on a failed end() after the socket was destroyed.
+      delivered = !req.socket.destroyed && !controller.signal.aborted;
+      resolve();
+    });
+    res.once("close", () => {
+      onClose();
+      resolve();
+    });
+  });
+  req.once("aborted", onClose);
+  if (res.destroyed || req.aborted || req.socket.destroyed) onClose();
   return {
     controller,
-    dispose: () => res.off("close", onClose),
+    finished,
+    dispose: () => {
+      req.off("aborted", onClose);
+      delivery.settle?.(delivered);
+    },
   };
 }
 
@@ -795,18 +814,9 @@ export function createApp(opts?: CreateAppOptions): express.Express {
     res.setHeader("Access-Control-Expose-Headers", "Retry-After, retry-after-ms");
     next();
   });
-  const jsonBodyParser = express.json({
+  const jsonBodyParser = express.raw({
     limit: REQUEST_BODY_LIMIT_BYTES,
     type: ["application/json", "application/*+json"],
-    verify: (_req, _res, buffer) => {
-      try {
-        parseJsonStrict(decodeUtf8Strict(buffer));
-      } catch {
-        throw new ChatGPTOAuthInvalidRequestError(
-          "request body must be valid strict JSON",
-        );
-      }
-    },
   });
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.method === "POST" && req.path === AUDIO_TRANSCRIPTIONS_ROUTE) {
@@ -849,7 +859,15 @@ export function createApp(opts?: CreateAppOptions): express.Express {
       );
       return;
     }
-    jsonBodyParser(req, res, next);
+    jsonBodyParser(req, res, err => {
+      if (err || !Buffer.isBuffer(req.body)) return next(err);
+      try {
+        req.body = parseJsonStrict(decodeUtf8Strict(req.body));
+      } catch {
+        return next(new ChatGPTOAuthInvalidRequestError("request body must be valid strict JSON"));
+      }
+      next();
+    });
   });
 
   app.get("/health", async (_req: Request, res: Response) => {
@@ -1019,6 +1037,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
   app.post(
     "/v1/chat/completions",
     async (req: Request, res: Response) => {
+      const downstream = downstreamAbortController(res);
       try {
         const body = requireRequestBody(req.body);
         assertAllowedTopLevelFields(body, CHAT_COMPLETION_FIELDS, "/v1/chat/completions");
@@ -1056,7 +1075,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
         const toolChoice = optionalToolChoice(body.tool_choice);
         const temperature = optionalFiniteNumber(body.temperature, "temperature");
         rejectUnsupportedTransportControls({ stop, temperature });
-        const promptCacheKey = resolvePromptCacheKey(body.prompt_cache_key);
+        const promptCacheKey = optionalString(body.prompt_cache_key, "prompt_cache_key");
         const previousResponseId = resolvePreviousResponseId(body.previous_response_id);
         const serviceTier = optionalString(body.service_tier, "service_tier");
         const clientMetadata = optionalStringRecord(body.client_metadata, "client_metadata");
@@ -1095,6 +1114,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
         );
 
         const chatOpts = {
+          signal: downstream.controller.signal,
           model: requestModel,
           tools,
           toolChoice,
@@ -1120,13 +1140,9 @@ export function createApp(opts?: CreateAppOptions): express.Express {
         if (stream) {
           // ChatGPTOAuthProvider builds and validates the deterministic request
           // synchronously, before Express commits streaming response headers.
-          const downstream = downstreamAbortController(res);
           let responseStream: AsyncGenerator<StreamEvent> | undefined;
           try {
-            responseStream = await provider.createChatStream(messages, {
-              ...chatOpts,
-              signal: downstream.controller.signal,
-            });
+            responseStream = await provider.createChatStream(messages, chatOpts);
           res.setHeader("Content-Type", "text/event-stream");
           res.setHeader("Cache-Control", "no-cache");
           res.setHeader("Connection", "keep-alive");
@@ -1332,7 +1348,6 @@ export function createApp(opts?: CreateAppOptions): express.Express {
           await writeWithBackpressure(res, "data: [DONE]\n\n", downstream.controller.signal);
           res.end();
           } finally {
-            downstream.dispose();
             await responseStream?.return(undefined);
           }
         } else {
@@ -1401,12 +1416,16 @@ export function createApp(opts?: CreateAppOptions): express.Express {
 
           res.json(result);
         }
+        await downstream.finished;
       } catch (err) {
+        if (downstream.controller.signal.aborted) return;
         if (res.headersSent) {
           writeOpenAIStreamError(err, res);
         } else {
           handleError(err, res);
         }
+      } finally {
+        downstream.dispose();
       }
     },
   );
@@ -1414,11 +1433,15 @@ export function createApp(opts?: CreateAppOptions): express.Express {
   app.post(
     "/v1/responses",
     async (req: Request, res: Response) => {
+      const downstream = downstreamAbortController(res);
       try {
         const body = requireRequestBody(req.body);
         assertAllowedTopLevelFields(body, OPENAI_RESPONSES_FIELDS, "/v1/responses");
         rejectExplicitNullFields(body, [
           "model",
+          "metadata",
+          "temperature",
+          "top_p",
           "input",
           "parallel_tool_calls",
           "prompt_cache_key",
@@ -1429,23 +1452,32 @@ export function createApp(opts?: CreateAppOptions): express.Express {
         ]);
         rejectUnsupportedGenerationFeatures(body, { allowHostedTools: true });
         validateStoreOption(body.store);
-        optionalString(body.user, "user");
+        if (body.user != null && !isNonBlankString(body.user)) {
+          throw new ChatGPTOAuthInvalidRequestError("user must be a non-empty string");
+        }
         if (body.truncation != null && body.truncation !== "disabled") {
           throw new ChatGPTOAuthInvalidRequestError(
             "truncation is not supported by the private Codex OAuth transport",
           );
         }
-        const maxTokens = optionalPositiveInteger(body.max_output_tokens, "max_output_tokens");
+        const ignoredFields = consumeNativeSdkHints(body);
         const temperature = optionalFiniteNumber(body.temperature, "temperature");
-        rejectUnsupportedTransportControls({ maxTokens, temperature });
+        rejectUnsupportedTransportControls({ temperature });
         if (!Object.hasOwn(body, "input")) {
           throw new ChatGPTOAuthInvalidRequestError("input is required");
         }
-        const instructions = optionalString(body.instructions, "instructions");
+        const instructions = body.instructions ?? undefined;
+        if (instructions !== undefined && typeof instructions !== "string") {
+          throw new ChatGPTOAuthInvalidRequestError("instructions must be a string when provided");
+        }
         const tools = optionalRecordArray(body.tools, "tools");
         const toolChoice = optionalResponsesToolChoice(body.tool_choice);
-        const include = optionalStringArray(body.include, "include");
-        const promptCacheKey = resolvePromptCacheKey(body.prompt_cache_key);
+        const include = body.include ?? undefined;
+        if (include !== undefined && (!Array.isArray(include)
+          || include.some(item => typeof item !== "string" || !item || /[ \t\n\r\v\f]/.test(item)))) {
+          throw new ChatGPTOAuthInvalidRequestError("include must be an array of non-empty strings without whitespace");
+        }
+        const promptCacheKey = optionalString(body.prompt_cache_key, "prompt_cache_key");
         const previousResponseId = resolvePreviousResponseId(body.previous_response_id);
         const serviceTier = optionalString(body.service_tier, "service_tier");
         const clientMetadata = optionalStringRecord(body.client_metadata, "client_metadata");
@@ -1471,7 +1503,10 @@ export function createApp(opts?: CreateAppOptions): express.Express {
           "memgen_request",
           "x-openai-memgen-request",
         );
-        const preparedModel = await provider.prepareModel(requestedModel ?? model);
+        const preparedModel = await catalogSignal.run(
+          downstream.controller.signal, () => provider.prepareModel(requestedModel ?? model),
+        );
+        if (downstream.controller.signal.aborted) return;
         const requestModel = preparedModel.slug;
         const {
           reasoning: reasoningWithoutSummary,
@@ -1484,6 +1519,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
           preparedModel.capability,
         );
         const responsesOpts = {
+          signal: downstream.controller.signal,
           model: requestModel,
           input: body.input as string | Record<string, unknown>[],
           instructions,
@@ -1507,40 +1543,42 @@ export function createApp(opts?: CreateAppOptions): express.Express {
         };
 
         if (stream) {
-          const downstream = downstreamAbortController(res);
-          let responseStream: AsyncGenerator<Record<string, unknown>> | undefined;
+          const responseStream = await provider.createResponsesStream(responsesOpts);
           try {
-            responseStream = await provider.createResponsesStream({
-              ...responsesOpts,
-              signal: downstream.controller.signal,
-            });
+            const first = await responseStream.next();
+            if (first.done) {
+              throw new ChatGPTOAuthProtocolError("ChatGPT OAuth response stream ended before response.completed");
+            }
+            if (ignoredFields) res.setHeader("x-codex-as-api-ignored-fields", ignoredFields);
             res.setHeader("Content-Type", "text/event-stream");
             res.setHeader("Cache-Control", "no-cache");
             res.setHeader("Connection", "keep-alive");
-
-            for await (const event of responseStream) {
-              const eventType = typeof event.type === "string" ? event.type : "message";
-              await writeWithBackpressure(
-                res,
-                `event: ${eventType}\ndata: ${JSON.stringify(event)}\n\n`,
-                downstream.controller.signal,
-              );
-            }
+            const writeEvent = (event: Record<string, unknown>) => writeWithBackpressure(
+              res,
+              `event: ${event.type}\ndata: ${stringifyJson(event)}\n\n`,
+              downstream.controller.signal,
+            );
+            await writeEvent(first.value);
+            for await (const event of responseStream) await writeEvent(event);
             res.end();
           } finally {
-            downstream.dispose();
-            await responseStream?.return(undefined);
+            await responseStream.return(undefined);
           }
         } else {
           const response = await provider.createResponse(responsesOpts);
-          res.json(response);
+          if (ignoredFields) res.setHeader("x-codex-as-api-ignored-fields", ignoredFields);
+          res.type("json").send(stringifyJson(response));
         }
+        await downstream.finished;
       } catch (err) {
+        if (downstream.controller.signal.aborted) return;
         if (res.headersSent) {
           writeResponsesStreamError(err, res);
         } else {
           handleError(err, res);
         }
+      } finally {
+        downstream.dispose();
       }
     },
   );
@@ -1564,7 +1602,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
         }
         const instructions = optionalString(body.instructions, "instructions");
         const tools = optionalRecordArray(body.tools, "tools");
-        const promptCacheKey = resolvePromptCacheKey(body.prompt_cache_key);
+        const promptCacheKey = optionalString(body.prompt_cache_key, "prompt_cache_key");
         const previousResponseId = resolvePreviousResponseId(body.previous_response_id);
         const serviceTier = optionalString(body.service_tier, "service_tier");
         const clientMetadata = optionalStringRecord(body.client_metadata, "client_metadata");
@@ -1784,7 +1822,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
         responsesLite,
         tools: tools ?? undefined,
         promptCacheKey:
-          resolvePromptCacheKey(body.prompt_cache_key)
+          optionalString(body.prompt_cache_key, "prompt_cache_key")
           ?? (
             claudeCodeSessionId == null
               ? undefined
@@ -1858,6 +1896,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
   });
 
   app.post("/v1/messages", async (req: Request, res: Response) => {
+    const downstream = downstreamAbortController(res, { provenanceOnly: true });
     try {
       const claudeCodeSessionId = resolveClaudeCodeSessionId(req);
       const rawBody = requireRequestBody(req.body);
@@ -1880,9 +1919,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
       const responsesLite = optionalBooleanOrString(body.responses_lite, "responses_lite");
       const stream = optionalBoolean(body.stream, "stream") ?? false;
       const requestId = `msg_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
-      const explicitPromptCacheKey = resolvePromptCacheKey(
-        body.prompt_cache_key,
-      );
+      const explicitPromptCacheKey = optionalString(body.prompt_cache_key, "prompt_cache_key");
       const promptCacheKey = explicitPromptCacheKey
         ?? (
           claudeCodeSessionId == null
@@ -1964,6 +2001,7 @@ export function createApp(opts?: CreateAppOptions): express.Express {
         backendModel: requestModel,
       };
       const chatOpts = {
+        signal: downstream.controller.signal,
         model: requestModel,
         tools: tools ?? undefined,
         toolChoice: toolChoice ?? undefined,
@@ -1989,13 +2027,9 @@ export function createApp(opts?: CreateAppOptions): express.Express {
       if (stream) {
         // Keep deterministic request-shape failures as normal Anthropic JSON
         // errors instead of committing an SSE 200 response first.
-        const downstream = downstreamAbortController(res);
         let responseStream: AsyncGenerator<StreamEvent> | undefined;
         try {
-          responseStream = await provider.createChatStream(messages, {
-            ...chatOpts,
-            signal: downstream.controller.signal,
-          });
+          responseStream = await provider.createChatStream(messages, chatOpts);
           res.setHeader("Content-Type", "text/event-stream");
           res.setHeader("Cache-Control", "no-cache");
           res.setHeader("Connection", "keep-alive");
@@ -2031,7 +2065,6 @@ export function createApp(opts?: CreateAppOptions): express.Express {
           }
           res.end();
         } finally {
-          downstream.dispose();
           await responseStream?.return(undefined);
         }
       } else {
@@ -2049,8 +2082,12 @@ export function createApp(opts?: CreateAppOptions): express.Express {
         }
         res.json(result);
       }
+      await downstream.finished;
     } catch (err) {
+      if (downstream.controller.signal.aborted) return;
       handleAnthropicError(err, res);
+    } finally {
+      downstream.dispose();
     }
   });
 
@@ -2059,18 +2096,11 @@ export function createApp(opts?: CreateAppOptions): express.Express {
       sendRequestTransportError(req, res, 413, "request body exceeds 50 MiB");
       return;
     }
-    const normalized = isRecord(err) && err.type === "entity.parse.failed"
-      ? new ChatGPTOAuthInvalidRequestError("request body must be valid JSON")
-      : err;
     if (["/v1/messages", "/v1/messages/count_tokens", "/v1/messages/compact"].includes(req.path)) {
-      handleAnthropicError(normalized, res);
+      handleAnthropicError(err, res);
       return;
     }
-    if (isRecord(err) && err.type === "entity.parse.failed") {
-      handleError(normalized, res);
-      return;
-    }
-    handleError(normalized, res);
+    handleError(err, res);
   });
 
   return app;
@@ -2133,19 +2163,9 @@ function compactReasoningEffort(
   return requestedEffort ?? raw.effort;
 }
 
-function resolvePromptCacheKey(value: unknown): string | undefined {
-  if (value == null) return undefined;
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new ChatGPTOAuthInvalidRequestError(
-      "prompt_cache_key must be a non-empty string when provided",
-    );
-  }
-  return value;
-}
-
 function resolvePreviousResponseId(value: unknown): string | undefined {
   if (value == null) return undefined;
-  if (typeof value !== "string" || value.trim().length === 0) {
+  if (!isNonBlankString(value)) {
     throw new ChatGPTOAuthInvalidRequestError(
       "previous_response_id must be a non-empty string when provided",
     );
@@ -3723,16 +3743,25 @@ function rejectUnsupportedGenerationFeatures(
   }
 }
 
+function consumeNativeSdkHints(body: Record<string, unknown>): string {
+  const ignored: string[] = [];
+  if (Object.hasOwn(body, "max_output_tokens")) {
+    requiredPositiveInteger(body.max_output_tokens, "max_output_tokens");
+    ignored.push("max_output_tokens");
+  }
+  if (Object.hasOwn(body, "prompt_cache_retention")) {
+    if (body.prompt_cache_retention !== "24h") {
+      throw new ChatGPTOAuthInvalidRequestError('prompt_cache_retention must be "24h"');
+    }
+    ignored.push("prompt_cache_retention");
+  }
+  return ignored.join(", ");
+}
+
 function rejectUnsupportedTransportControls(opts: {
-  maxTokens?: number;
   stop?: string[];
   temperature?: number;
 }): void {
-  if (opts.maxTokens != null) {
-    throw new ChatGPTOAuthInvalidRequestError(
-      "max_tokens and max_completion_tokens are not supported by the private Codex OAuth transport",
-    );
-  }
   if (opts.stop != null) {
     throw new ChatGPTOAuthInvalidRequestError(
       "stop is not supported by the private Codex OAuth transport",
@@ -3825,31 +3854,19 @@ function extractResponsesReasoningSummary(rawReasoning: unknown): {
 function optionalResponsesToolChoice(
   value: unknown,
 ): string | Record<string, unknown> | undefined {
-  if (value == null) return undefined;
-  if (typeof value === "string") {
-    if (!["auto", "none", "required"].includes(value)) {
-      throw new ChatGPTOAuthInvalidRequestError(
-        "tool_choice must be one of: auto, none, required, or a tool selection object",
-      );
+  if (isRecord(value)) {
+    if (value.type === "web_search" || value.type === "web_search_preview") {
+      return { type: "web_search" };
     }
-    return value;
-  }
-  if (!isRecord(value)) {
-    throw new ChatGPTOAuthInvalidRequestError("tool_choice must be a string or object when provided");
-  }
-  if (value.type === "web_search" || value.type === "web_search_preview") {
-    return { type: "web_search" };
-  }
-  if (value.type === "function") {
-    if (typeof value.name === "string" && value.name.length > 0) {
-      return { type: "function", name: value.name };
+    if (value.type === "function" && !Object.hasOwn(value, "function")) {
+      assertRecordFields(value, new Set(["type", "name"]), "tool_choice");
+      if (typeof value.name !== "string" || !value.name) {
+        throw new ChatGPTOAuthInvalidRequestError("tool_choice function selection requires a non-empty name");
+      }
+      return value;
     }
-    if (isRecord(value.function) && typeof value.function.name === "string" && value.function.name.length > 0) {
-      return { type: "function", name: value.function.name };
-    }
-    throw new ChatGPTOAuthInvalidRequestError("tool_choice function selection requires a non-empty name");
   }
-  throw new ChatGPTOAuthInvalidRequestError("tool_choice object has an unsupported type");
+  return optionalToolChoice(value);
 }
 
 function normalizeStop(stop: unknown): string[] | undefined {

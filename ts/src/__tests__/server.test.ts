@@ -6553,6 +6553,56 @@ describe("GPT-5.6 HTTP pipeline", () => {
 });
 
 describe("Anthropic /v1/messages encrypted reasoning HTTP round-trip and OpenAI stream compatibility", () => {
+  it("retains only reasoning provenance across /v1/messages image turns", async () => {
+    const auth = writeAuthFile();
+    try {
+      await withRecordingUpstream(async (baseUrl, requests) => {
+        const provider = new ChatGPTOAuthProvider({ model: "gpt-5.5", baseUrl, authJsonPath: auth.authPath });
+        const item = { type: "reasoning", id: "rs_1", encrypted_content: "encrypted",
+          summary: [{ type: "summary_text", text: "Inspect" }] };
+        (provider as unknown as {
+          postSSE(path: string, payload: Record<string, unknown>): AsyncGenerator;
+        }).postSSE = async function* (path, body) {
+          requests.push({ method: "POST", path, headers: {}, body });
+          if (requests.length === 1) yield { type: "response.output_item.done", item };
+          yield { type: "response.output_item.done", item: {
+            type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }],
+          } };
+          yield { type: "response.completed", response: { id: `r${requests.length}`, end_turn: true,
+            usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } };
+        };
+        await withServer(provider, async (url) => {
+          const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(1024 * 1024) } };
+          const user = { role: "user", content: [image] };
+          const post = (path: string, body: unknown) => fetch(url + path, {
+            method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+          });
+          const opts = { model: "claude-sonnet-4-6", max_tokens: 256 };
+          const first = await post("/v1/messages", { ...opts, messages: [user] });
+          assert.equal(first.status, 200);
+          const { content } = await first.json() as { content: { signature: string }[] };
+          assert.match(content[0].signature, /^codex-reasoning-v1:/);
+          const second = await post("/v1/messages", {
+            ...opts, stream: true, messages: [user, { role: "assistant", content }, user],
+          });
+          assert.match(await second.text(), /message_stop/);
+          assert.deepEqual((requests[1].body.input as Record<string, unknown>[]).find(i => i.type === "reasoning"), item);
+          const store = provider["responseChains"];
+          assert.equal([...store["reasoning"].values()][0].liveChains, 2);
+          for (const id of ["r1", "r2"]) {
+            const replay = await post("/v1/responses", { model: "gpt-5.5", input: "next", previous_response_id: id });
+            assert.equal(replay.status, 400);
+            assert.match(await replay.text(), /unknown/);
+          }
+          assert.ok([...store["chains"].values()].every(chain => chain.history === undefined));
+          assert.equal(store["historyBytes"], 0);
+        });
+      });
+    } finally {
+      fs.rmSync(auth.directory, { recursive: true, force: true });
+    }
+  });
+
   it("stamps prepared backend model slug in Turn 1 signature and replays reasoning item to upstream /responses in Turn 2", async () => {
     const auth = writeAuthFile();
     const catalogWith6 = {

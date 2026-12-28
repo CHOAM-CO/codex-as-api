@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
+use futures::future::{BoxFuture, FutureExt, WeakShared};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::strict_json;
@@ -114,145 +115,110 @@ pub enum CatalogError {
     UpstreamHttp {
         status: u16,
         message: String,
-        retry_after: Option<reqwest::header::HeaderValue>,
+        retry_after: Option<crate::auth::RetryAfter>,
     },
     #[error("model catalog request failed: {0}")]
     Request(String),
 }
 
+type CatalogResult = Result<Arc<ModelCatalogSnapshot>, CatalogError>;
+
 #[derive(Default)]
 struct CacheState {
     snapshots: HashMap<CatalogKey, Arc<ModelCatalogSnapshot>>,
-    loading: HashSet<CatalogKey>,
+    // Only waiters own strong references. Dropping the last one drops the HTTP future.
+    loading: HashMap<CatalogKey, WeakShared<BoxFuture<'static, CatalogResult>>>,
     revisions: HashMap<CatalogKey, u64>,
-    failures: HashMap<CatalogKey, (u64, CatalogError)>,
 }
 
 pub struct ModelCatalogCache {
-    state: Mutex<CacheState>,
-    ready: Condvar,
+    state: Arc<Mutex<CacheState>>,
     ttl: Duration,
 }
 
 impl ModelCatalogCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
-            state: Mutex::new(CacheState::default()),
-            ready: Condvar::new(),
+            state: Arc::default(),
             ttl,
         }
     }
 
-    pub fn snapshot<F>(
+    #[cfg(test)]
+    pub(crate) fn snapshot<F>(&self, key: CatalogKey, fetch: F) -> CatalogResult
+    where
+        F: FnOnce() -> Result<(Vec<u8>, Option<String>), CatalogError> + Send + 'static,
+    {
+        futures::executor::block_on(self.load(key, async move { fetch() }))
+    }
+
+    pub(crate) async fn load(
         &self,
         key: CatalogKey,
-        fetch: F,
-    ) -> Result<Arc<ModelCatalogSnapshot>, CatalogError>
-    where
-        F: FnOnce() -> Result<(Vec<u8>, Option<String>), CatalogError>,
-    {
-        let mut fetch = Some(fetch);
-        loop {
-            let now = Instant::now();
+        fetch: impl std::future::Future<Output = Result<(Vec<u8>, Option<String>), CatalogError>>
+            + Send
+            + 'static,
+    ) -> CatalogResult {
+        let flight = {
             let mut state = self.state.lock().map_err(|_| {
                 CatalogError::Request("model catalog cache lock is poisoned".into())
             })?;
-
-            if let Some(snapshot) = state.snapshots.get(&key) {
-                if snapshot.is_fresh(now) {
-                    return Ok(snapshot.clone());
-                }
+            if let Some(snapshot) = state
+                .snapshots
+                .get(&key)
+                .filter(|s| s.is_fresh(Instant::now()))
+            {
+                return Ok(snapshot.clone());
             }
-
-            if state.loading.contains(&key) {
-                let observed_revision = state.revisions.get(&key).copied().unwrap_or(0);
-                while state.loading.contains(&key) {
-                    state = self.ready.wait(state).map_err(|_| {
+            if let Some(flight) = state.loading.get(&key).and_then(WeakShared::upgrade) {
+                flight
+            } else {
+                let revision = state.revisions.get(&key).copied().unwrap_or(0);
+                let cache = self.state.clone();
+                let ttl = self.ttl;
+                let load_key = key.clone();
+                let flight = async move {
+                    let parsed = fetch.await.and_then(|(body, etag)| {
+                        let models = parse_models_response(&body)?;
+                        let fetched_at = Utc::now();
+                        let by_slug = models
+                            .iter()
+                            .map(|model| (model.slug.clone(), model.clone()))
+                            .collect();
+                        Ok(Arc::new(ModelCatalogSnapshot {
+                            key: load_key.clone(),
+                            models,
+                            by_slug,
+                            etag: etag
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|etag| !etag.is_empty())
+                                .map(str::to_string),
+                            fetched_at,
+                            expires_at: fetched_at + ttl,
+                            deadline: Instant::now() + ttl,
+                        }))
+                    });
+                    let mut state = cache.lock().map_err(|_| {
                         CatalogError::Request("model catalog cache lock is poisoned".into())
                     })?;
-                }
-                if let Some(snapshot) = state.snapshots.get(&key) {
-                    if snapshot.is_fresh(Instant::now()) {
-                        return Ok(snapshot.clone());
+                    state.loading.remove(&load_key);
+                    if state.revisions.get(&load_key).copied().unwrap_or(0) != revision {
+                        return Err(CatalogError::Request(
+                            "model catalog refresh was invalidated while in flight".into(),
+                        ));
                     }
+                    let snapshot = parsed?;
+                    state.snapshots.insert(load_key, snapshot.clone());
+                    Ok(snapshot)
                 }
-                if let Some((revision, error)) = state.failures.get(&key) {
-                    if *revision > observed_revision {
-                        return Err(error.clone());
-                    }
-                }
-                continue;
+                .boxed()
+                .shared();
+                state.loading.insert(key, flight.downgrade().unwrap());
+                flight
             }
-
-            state.loading.insert(key.clone());
-            let load_revision = state.revisions.get(&key).copied().unwrap_or(0);
-            drop(state);
-
-            let fetched = match fetch.take() {
-                Some(fetch_once) => fetch_once(),
-                None => Err(CatalogError::Request(
-                    "model catalog single-flight fetch closure was already consumed".into(),
-                )),
-            };
-            let parsed = fetched.and_then(|(body, etag)| {
-                let etag = etag
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|etag| !etag.is_empty())
-                    .map(str::to_string);
-                parse_models_response(&body).map(|models| {
-                    let fetched_at = Utc::now();
-                    let by_slug = models
-                        .iter()
-                        .map(|model| (model.slug.clone(), model.clone()))
-                        .collect();
-                    Arc::new(ModelCatalogSnapshot {
-                        key: key.clone(),
-                        models,
-                        by_slug,
-                        etag,
-                        fetched_at,
-                        expires_at: fetched_at + self.ttl,
-                        deadline: Instant::now() + self.ttl,
-                    })
-                })
-            });
-
-            let mut state = self.state.lock().map_err(|_| {
-                CatalogError::Request("model catalog cache lock is poisoned".into())
-            })?;
-            state.loading.remove(&key);
-            if state.revisions.get(&key).copied().unwrap_or(0) != load_revision {
-                let error = CatalogError::Request(
-                    "model catalog refresh was invalidated while in flight".to_string(),
-                );
-                let revision = state.revisions.get(&key).copied().unwrap_or(0) + 1;
-                state.revisions.insert(key.clone(), revision);
-                state
-                    .failures
-                    .insert(key.clone(), (revision, error.clone()));
-                self.ready.notify_all();
-                return Err(error);
-            }
-            let revision = state.revisions.get(&key).copied().unwrap_or(0) + 1;
-            state.revisions.insert(key.clone(), revision);
-            match parsed {
-                Ok(snapshot) => {
-                    state.failures.remove(&key);
-                    state.snapshots.insert(key.clone(), snapshot.clone());
-                    self.ready.notify_all();
-                    return Ok(snapshot);
-                }
-                Err(error) => {
-                    state.snapshots.remove(&key);
-                    state
-                        .failures
-                        .insert(key.clone(), (revision, error.clone()));
-                    self.ready.notify_all();
-                    return Err(error);
-                }
-            }
-        }
+        };
+        flight.await
     }
 
     #[cfg(test)]
@@ -905,7 +871,7 @@ mod tests {
             candidate
                 .as_object_mut()
                 .expect("test model must be an object")
-                .remove(field);
+                .shift_remove(field);
         }
         candidate["supported_reasoning_levels"] = json!([]);
         let parsed =
@@ -1345,6 +1311,22 @@ mod tests {
         assert!(empty_snapshot.model("unknown-hidden-model").is_none());
     }
 
+    #[tokio::test]
+    async fn dropping_first_waiter_keeps_shared_catalog_load_alive() {
+        let cache = ModelCatalogCache::new(Duration::from_secs(60));
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut first = Box::pin(cache.load(key("account"), async move {
+            gate.await.unwrap();
+            Ok((body("live"), None))
+        }));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = Box::pin(cache.load(key("account"), async { panic!("duplicate fetch") }));
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(first);
+        release.send(()).unwrap();
+        assert_eq!(second.await.unwrap().models[0].slug, "live");
+    }
+
     #[test]
     fn cache_is_single_flight_for_the_same_key() {
         let cache = Arc::new(ModelCatalogCache::new(Duration::from_secs(60)));
@@ -1358,7 +1340,7 @@ mod tests {
             handles.push(thread::spawn(move || {
                 barrier.wait();
                 cache
-                    .snapshot(key("account"), || {
+                    .snapshot(key("account"), move || {
                         calls.fetch_add(1, Ordering::SeqCst);
                         thread::sleep(Duration::from_millis(20));
                         Ok((body("live"), Some("etag-1".to_string())))
@@ -1382,7 +1364,7 @@ mod tests {
             .snapshot(key("account"), || Ok((body("first"), None)))
             .unwrap();
         thread::sleep(Duration::from_millis(5));
-        let result = cache.snapshot(key("account"), || {
+        let result = cache.snapshot(key("account"), move || {
             Err(CatalogError::Request("offline".to_string()))
         });
         assert!(result.is_err());
@@ -1428,7 +1410,7 @@ mod tests {
     fn etag_invalidation_prevents_inflight_snapshot_publication() {
         let cache = Arc::new(ModelCatalogCache::new(Duration::from_millis(1)));
         cache
-            .snapshot(key("account"), || {
+            .snapshot(key("account"), move || {
                 Ok((body("seed"), Some("stale".to_string())))
             })
             .unwrap();
@@ -1437,7 +1419,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let worker_cache = cache.clone();
         let worker = thread::spawn(move || {
-            worker_cache.snapshot(key("account"), || {
+            worker_cache.snapshot(key("account"), move || {
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
                 Ok((body("stale"), Some("stale".to_string())))
@@ -1453,7 +1435,7 @@ mod tests {
         ));
 
         let refreshed = cache
-            .snapshot(key("account"), || {
+            .snapshot(key("account"), move || {
                 Ok((body("fresh"), Some("new".to_string())))
             })
             .unwrap();
@@ -1467,7 +1449,7 @@ mod tests {
             let cache = Arc::new(ModelCatalogCache::new(Duration::from_millis(1)));
             if seed {
                 cache
-                    .snapshot(key("account"), || {
+                    .snapshot(key("account"), move || {
                         Ok((body("seed"), Some("same".to_string())))
                     })
                     .unwrap();
@@ -1477,7 +1459,7 @@ mod tests {
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let worker_cache = cache.clone();
             let worker = thread::spawn(move || {
-                worker_cache.snapshot(key("account"), || {
+                worker_cache.snapshot(key("account"), move || {
                     started_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     Ok((body("loaded"), Some("same".to_string())))
@@ -1498,7 +1480,7 @@ mod tests {
     fn blank_etags_are_treated_as_absent() {
         let cache = ModelCatalogCache::new(Duration::from_secs(60));
         let snapshot = cache
-            .snapshot(key("account"), || {
+            .snapshot(key("account"), move || {
                 Ok((body("first"), Some("   ".to_string())))
             })
             .unwrap();
@@ -1506,7 +1488,7 @@ mod tests {
 
         cache.observe_etag(&key("account"), Some(" \t ")).unwrap();
         let cached = cache
-            .snapshot(key("account"), || {
+            .snapshot(key("account"), move || {
                 panic!("a blank ETag must not invalidate a fresh snapshot")
             })
             .unwrap();
@@ -1525,7 +1507,7 @@ mod tests {
             let barrier = barrier.clone();
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                cache.snapshot(key("account"), || {
+                cache.snapshot(key("account"), move || {
                     calls.fetch_add(1, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(20));
                     Err(CatalogError::Request("offline".to_string()))

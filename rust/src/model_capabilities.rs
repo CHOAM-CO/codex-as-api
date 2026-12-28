@@ -1,6 +1,5 @@
 use crate::model_catalog::ModelInfo;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub const RESPONSES_LITE_ENV: &str = "CODEX_AS_API_RESPONSES_LITE";
@@ -13,6 +12,8 @@ pub const WINDOW_ID_KEY: &str = "x-codex-window-id";
 pub const SESSION_ID_KEY: &str = "session_id";
 pub const THREAD_ID_KEY: &str = "thread_id";
 pub const TURN_ID_KEY: &str = "turn_id";
+
+pub type ClientMetadata = serde_json::Map<String, Value>;
 
 static WINDOW_ID: OnceLock<String> = OnceLock::new();
 
@@ -76,7 +77,7 @@ pub fn apply_model_capability_fields(
     };
     if let Some(object) = text.as_mut() {
         if object.get("verbosity").is_some_and(Value::is_null) {
-            object.remove("verbosity");
+            object.shift_remove("verbosity");
         }
         if let Some(verbosity) = object.get("verbosity") {
             if !model.support_verbosity {
@@ -130,24 +131,24 @@ pub fn apply_model_capability_fields(
 
 pub fn build_codex_client_metadata(
     auth_json_path: Option<&str>,
-    existing: Option<&HashMap<String, String>>,
-) -> Result<HashMap<String, String>, String> {
+    existing: Option<&ClientMetadata>,
+) -> Result<ClientMetadata, String> {
     let mut metadata = existing.cloned().unwrap_or_default();
     let session_id = metadata
         .get(SESSION_ID_KEY)
-        .filter(|value| !value.trim().is_empty())
-        .cloned()
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim_matches(' ').is_empty())
         .ok_or_else(|| {
             "codex_metadata requires a non-empty client_metadata.session_id".to_string()
         })?;
-    let thread_id = match metadata.get(THREAD_ID_KEY) {
-        Some(value) if value.trim().is_empty() => {
+    let thread_id = match metadata.get(THREAD_ID_KEY).and_then(Value::as_str) {
+        Some(value) if value.trim_matches(' ').is_empty() => {
             return Err(
                 "client_metadata.thread_id must be a non-empty string when provided".to_string(),
             );
         }
-        Some(value) => value.clone(),
-        None => session_id.clone(),
+        Some(value) => value.to_owned(),
+        None => session_id.to_owned(),
     };
     let expanded =
         crate::auth::resolve_auth_path(auth_json_path).map_err(|error| error.to_string())?;
@@ -177,12 +178,14 @@ pub fn build_codex_client_metadata(
         "window_id": window_id,
         "source": "codex-as-api",
     });
-    metadata.insert(INSTALLATION_ID_KEY.to_string(), installation_id);
-    metadata.insert(SESSION_ID_KEY.to_string(), session_id);
-    metadata.insert(THREAD_ID_KEY.to_string(), thread_id);
-    metadata.insert(TURN_ID_KEY.to_string(), turn_id);
-    metadata.insert(WINDOW_ID_KEY.to_string(), window_id);
-    metadata.insert(TURN_METADATA_KEY.to_string(), turn_metadata.to_string());
+    metadata.insert(INSTALLATION_ID_KEY.to_string(), installation_id.into());
+    metadata.insert(THREAD_ID_KEY.to_string(), thread_id.into());
+    metadata.insert(TURN_ID_KEY.to_string(), turn_id.into());
+    metadata.insert(WINDOW_ID_KEY.to_string(), window_id.into());
+    metadata.insert(
+        TURN_METADATA_KEY.to_string(),
+        turn_metadata.to_string().into(),
+    );
     Ok(metadata)
 }
 
@@ -425,21 +428,24 @@ mod tests {
     #[test]
     fn codex_metadata_requires_explicit_session_identity() {
         assert!(build_codex_client_metadata(None, None).is_err());
-        let metadata = HashMap::from([(SESSION_ID_KEY.to_string(), "   ".to_string())]);
-        assert!(build_codex_client_metadata(None, Some(&metadata)).is_err());
+        let metadata = json!({SESSION_ID_KEY: "   "});
+        assert!(build_codex_client_metadata(None, metadata.as_object()).is_err());
     }
 
     #[test]
     fn codex_metadata_preserves_session_and_thread_identity() {
-        let existing = HashMap::from([
-            (SESSION_ID_KEY.to_string(), "session-root".to_string()),
-            (THREAD_ID_KEY.to_string(), "thread-child".to_string()),
-            ("custom".to_string(), "preserved".to_string()),
-        ]);
-        let first =
-            build_codex_client_metadata(Some("/tmp/codex-auth.json"), Some(&existing)).unwrap();
+        let existing = json!({
+            SESSION_ID_KEY: "session-root", THREAD_ID_KEY: "thread-child", "custom": "preserved",
+        });
+        let first = build_codex_client_metadata(Some("/tmp/codex-auth.json"), existing.as_object())
+            .unwrap();
         let second =
-            build_codex_client_metadata(Some("/tmp/codex-auth.json"), Some(&existing)).unwrap();
+            build_codex_client_metadata(Some("/tmp/codex-auth.json"), existing.as_object())
+                .unwrap();
+        assert!(first
+            .keys()
+            .zip(existing.as_object().unwrap().keys())
+            .all(|(a, b)| a == b));
         assert_eq!(first[SESSION_ID_KEY], "session-root");
         assert_eq!(first[THREAD_ID_KEY], "thread-child");
         assert_eq!(first["custom"], "preserved");

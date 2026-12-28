@@ -1,5 +1,14 @@
 # Release Notes
 
+## v1.2.0
+
+### Native Responses media and SDK compatibility (Python, TypeScript, and Rust)
+
+- Only `POST /v1/responses` consumes positive safe integer `max_output_tokens` and exact `prompt_cache_retention: "24h"` as non-enforced hints. JSON and SSE list supplied names in that order in `x-codex-as-api-ignored-fields`. Invalid values, including `null`, return 400. No other generation controls are enabled.
+- Replay hosted `web_search_call`, assistant phases, function fields and encrypted reasoning without losing their order. Validate message and tool-result media against live model modalities. Classic (`responses_lite: false`) supports hosted search and explicit image detail; Lite rejects both.
+- Keep `prompt_cache_key` and `session-id` / `thread-id` / `x-client-request-id` on HTTP, WebSocket and fallback. Matching TypeScript WebSocket turns send only new input with `previous_response_id`, including after an audio tool result. `store: false` remains supported; `store: true` is rejected.
+- `/v1/messages` keeps reasoning provenance without copying conversation history. The replay store for `/v1/responses` and `/v1/chat/completions` limits estimated history to 64 MiB, always retaining the newest replay even if it alone exceeds the limit.
+
 ## v1.1.0
 
 ### Official Codex CLI audio transcription, encrypted OAuth store, and OpenAI client compatibility (Python, TypeScript, and Rust)

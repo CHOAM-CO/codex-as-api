@@ -15,6 +15,7 @@ import {
 } from "../auth.js";
 import {
   accountIdFromModelCatalogCacheKey,
+  catalogSignal,
   applyModelCapabilityFields,
   ModelCatalogCache,
   modelCatalogCacheKey,
@@ -546,6 +547,24 @@ describe("fresh-only model catalog cache", () => {
       () => accountIdFromModelCatalogCacheKey("account-a\0base\0version"),
       (error) => error instanceof ChatGPTOAuthProtocolError,
     );
+  });
+
+  it("keeps a shared fetch alive when the first waiter leaves", async () => {
+    const cache = new ModelCatalogCache();
+    const caller = new AbortController();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const first = catalogSignal.run(caller.signal, () => cache.get("key", async () => {
+      const signal = catalogSignal.getStore()!;
+      await gate;
+      assert.equal(signal.aborted, false);
+      return { value: { models: [rawModel("live")] }, etag: null };
+    }));
+    const second = cache.get("key", async () => assert.fail("duplicate fetch"));
+    caller.abort();
+    await assert.rejects(first, err => err === caller.signal.reason);
+    release();
+    assert.equal((await second).models[0].slug, "live");
   });
 
   it("shares an in-flight fetch and reuses only a fresh snapshot", async () => {

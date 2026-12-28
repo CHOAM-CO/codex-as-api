@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 from .auth import (
     ChatGPTOAuthCatalogUnavailableError,
+    ChatGPTOAuthError,
     ChatGPTOAuthInvalidRequestError,
     ChatGPTOAuthModelNotFoundError,
     resolve_auth_path,
@@ -146,16 +147,27 @@ class CatalogLoadResult:
     etag: str | None
 
 
+_RegisterCancel = Callable[[Callable[[], None]], None]
+
+
+@dataclass(slots=True)
+class _CatalogFlight:
+    revision: int
+    waiters: int = 0
+    abort: Callable[[], None] | None = None
+    snapshot: ModelCatalogSnapshot | None = None
+    error: BaseException | None = None
+
+
 class ModelCatalogCache:
     """Fresh-only, process-local model catalog cache with per-key single flight."""
 
     def __init__(self) -> None:
-        self._condition = threading.Condition(threading.RLock())
+        self._condition = threading.Condition()
         self._snapshots: dict[CatalogKey, ModelCatalogSnapshot] = {}
         self._deadlines: dict[CatalogKey, float] = {}
-        self._refreshing: set[CatalogKey] = set()
+        self._refreshing: dict[CatalogKey, _CatalogFlight] = {}
         self._revisions: dict[CatalogKey, int] = {}
-        self._failures: dict[CatalogKey, tuple[int, Exception]] = {}
 
     def get(
         self,
@@ -164,6 +176,12 @@ class ModelCatalogCache:
         *,
         ttl_seconds: float,
     ) -> ModelCatalogSnapshot:
+        return self._get(key, lambda _: loader(), ttl_seconds)
+
+    def _get(
+        self, key: CatalogKey, loader: Callable[[_RegisterCancel], CatalogLoadResult],
+        ttl_seconds: float, subscribe: _RegisterCancel | None = None,
+    ) -> ModelCatalogSnapshot:
         if (
             not isinstance(ttl_seconds, (int, float))
             or isinstance(ttl_seconds, bool)
@@ -171,60 +189,86 @@ class ModelCatalogCache:
             or ttl_seconds <= 0
         ):
             raise ValueError("model catalog TTL must be a positive finite number")
-        with self._condition:
-            monotonic_now = time.monotonic()
-            cached = self._snapshots.get(key)
-            if cached is not None and monotonic_now < self._deadlines[key]:
-                return cached
-            observed_revision = self._revisions.get(key, 0)
-            if key in self._refreshing:
-                while key in self._refreshing:
-                    self._condition.wait()
-                monotonic_now = time.monotonic()
-                cached = self._snapshots.get(key)
-                if cached is not None and monotonic_now < self._deadlines[key]:
-                    return cached
-                failure = self._failures.get(key)
-                if failure is not None and failure[0] > observed_revision:
-                    raise failure[1]
-            load_revision = self._revisions.get(key, 0)
-            self._refreshing.add(key)
+        cancelled = False
 
-        try:
-            loaded = loader()
-            now = time.time()
-            snapshot = parse_model_catalog(
-                loaded.document,
-                key=key,
-                etag=loaded.etag,
-                fetched_at=now,
-                expires_at=now + ttl_seconds,
-            )
-        except Exception as exc:
+        def cancel() -> None:
+            nonlocal cancelled
+            abort = None
             with self._condition:
-                revision = self._revisions.get(key, 0) + 1
-                self._revisions[key] = revision
-                self._failures[key] = (revision, exc)
-                self._refreshing.discard(key)
+                if cancelled:
+                    return
+                cancelled = True
+                flight.waiters -= 1
+                if not flight.waiters and self._refreshing.get(key) is flight:
+                    del self._refreshing[key]
+                    abort = flight.abort
                 self._condition.notify_all()
-            raise
+            if abort is not None:
+                abort()
 
         with self._condition:
-            if self._revisions.get(key, 0) != load_revision:
-                error = ChatGPTOAuthCatalogUnavailableError("model catalog refresh was invalidated while in flight")
-                revision = self._revisions.get(key, 0) + 1
-                self._revisions[key] = revision
-                self._failures[key] = (revision, error)
-                self._refreshing.discard(key)
+            cached = self._snapshots.get(key)
+            if cached is not None and time.monotonic() < self._deadlines[key]:
+                return cached
+            if subscribe is not None:
+                subscribe(cancel)
+            leader = key not in self._refreshing
+            if leader:
+                self._refreshing[key] = _CatalogFlight(self._revisions.get(key, 0))
+            flight = self._refreshing[key]
+            flight.waiters += 1
+
+        def track(abort: Callable[[], None]) -> None:
+            with self._condition:
+                if flight.waiters:
+                    flight.abort = abort
+                    return
+            abort()
+            raise ChatGPTOAuthError("model catalog request cancelled")
+
+        def load() -> None:
+            try:
+                loaded = loader(track)
+                now = time.time()
+                snapshot = parse_model_catalog(
+                    loaded.document, key=key, etag=loaded.etag, fetched_at=now, expires_at=now + ttl_seconds,
+                )
+            except BaseException as exc:
+                # Forward the loader failure to this flight's waiters only.
+                with self._condition:
+                    flight.error = exc
+                    if flight.waiters:
+                        del self._refreshing[key]
+                        self._condition.notify_all()
+                return
+            with self._condition:
+                if not flight.waiters:
+                    return
+                del self._refreshing[key]
+                if self._revisions.get(key, 0) != flight.revision:
+                    flight.error = ChatGPTOAuthCatalogUnavailableError(
+                        "model catalog refresh was invalidated while in flight"
+                    )
+                else:
+                    self._snapshots[key] = snapshot
+                    self._deadlines[key] = time.monotonic() + ttl_seconds
+                    flight.snapshot = snapshot
                 self._condition.notify_all()
-                raise error
-            self._snapshots[key] = snapshot
-            self._deadlines[key] = time.monotonic() + ttl_seconds
-            self._failures.pop(key, None)
-            self._revisions[key] = self._revisions.get(key, 0) + 1
-            self._refreshing.discard(key)
-            self._condition.notify_all()
-            return snapshot
+
+        if leader:
+            # A cancellable first waiter must be able to leave a shared load behind.
+            if subscribe is not None:
+                threading.Thread(target=load, daemon=True).start()
+            else:
+                load()
+        with self._condition:
+            self._condition.wait_for(lambda: cancelled or flight.snapshot is not None or flight.error is not None)
+            if cancelled:
+                raise ChatGPTOAuthError("ChatGPT OAuth SSE stream cancelled")
+            if flight.error is not None:
+                raise flight.error
+            assert flight.snapshot is not None
+            return flight.snapshot
 
     def invalidate(self, key: CatalogKey) -> None:
         with self._condition:
@@ -249,7 +293,6 @@ class ModelCatalogCache:
                 self._revisions[key] = self._revisions.get(key, 0) + 1
             self._snapshots.clear()
             self._deadlines.clear()
-            self._failures.clear()
 
 
 def parse_model_catalog(
@@ -418,12 +461,12 @@ def build_codex_client_metadata(
 ) -> dict[str, str]:
     metadata = dict(existing or {})
     session_id = metadata.get(SESSION_ID_KEY)
-    if not isinstance(session_id, str) or not session_id.strip():
+    if not isinstance(session_id, str) or not session_id.strip(" "):
         raise ValueError("codex_metadata requires a non-empty client_metadata.session_id")
     thread_id = metadata.get(THREAD_ID_KEY)
     if thread_id is None:
         thread_id = session_id
-    elif not isinstance(thread_id, str) or not thread_id.strip():
+    elif not isinstance(thread_id, str) or not thread_id.strip(" "):
         raise ValueError("client_metadata.thread_id must be a non-empty string when provided")
 
     auth_path = resolve_auth_path(os.fspath(auth_json_path) if auth_json_path is not None else None)

@@ -145,9 +145,6 @@ impl DeviceLogin {
             }),
         }
     }
-    pub async fn start_browser(&self) -> Result<crate::browser_login::BrowserStarted, StartError> {
-        crate::browser_login::start(self).await
-    }
 
     pub(crate) fn client(&self) -> &reqwest::Client {
         &self.inner.client
@@ -1054,10 +1051,7 @@ mod tests {
         assert_eq!(m.cancel(&browser.id).unwrap().method, "browser");
         let (device, _, _) = m.reserve("device").unwrap();
         assert_eq!(device.method, "device");
-        assert!(matches!(
-            m.start_browser().await,
-            Err(StartError::InProgress)
-        ));
+        assert!(matches!(m.reserve("browser"), Err(StartError::InProgress)));
         assert_eq!(m.cancel(&device.id).unwrap().method, "device");
     }
     #[tokio::test]

@@ -81,6 +81,24 @@ export function sanitizedErrorDetail(message: string): string {
     .slice(0, 500);
 }
 
+function supportsRetryAfter(status: number): boolean {
+  return status === 429 || status === 503;
+}
+
+const HTTP_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const IMF_FIXDATE = /^[A-Z][a-z]{2}, (\d{2}) ([A-Z][a-z]{2}) (\d{4}) (?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d|23:59:60) GMT$/;
+
+export function parseRetryAfter(value: string): string | undefined {
+  const hint = value.replace(/^[ \t]+|[ \t]+$/g, "");
+  if (/^[0-9]+$/.test(hint)) return hint;
+  const match = IMF_FIXDATE.exec(hint);
+  if (!match) return undefined;
+  // setUTCFullYear preserves years 0000–0099. Round-trip the calendar date, not the leap second.
+  const date = new Date(0);
+  date.setUTCFullYear(Number(match[3]), HTTP_MONTHS.indexOf(match[2]), Number(match[1]));
+  return date.toUTCString().slice(0, 16) === hint.slice(0, 16) ? hint : undefined;
+}
+
 export class ChatGPTOAuthUpstreamError extends ChatGPTOAuthError {
   readonly status: number;
   readonly retryAfter?: string;
@@ -89,12 +107,16 @@ export class ChatGPTOAuthUpstreamError extends ChatGPTOAuthError {
     super(sanitizedErrorDetail(message) || "upstream request failed");
     this.name = "ChatGPTOAuthUpstreamError";
     this.status = status;
-    if ((status === 429 || status === 503) && retryAfter && (
-      /^[0-9]+$/.test(retryAfter) || (retryAfter.endsWith(" GMT") && new Date(retryAfter).toUTCString() === retryAfter)
-    )) {
-      this.retryAfter = retryAfter;
+    if (retryAfter && supportsRetryAfter(status)) {
+      this.retryAfter = parseRetryAfter(retryAfter);
     }
   }
+}
+
+// WS and SSE select the first valid hint across header scopes before constructing the error.
+export function upstreamEventError(status: number, message: string, retryAfter?: string): ChatGPTOAuthUpstreamError {
+  const error = new ChatGPTOAuthUpstreamError(status, message);
+  return retryAfter && supportsRetryAfter(status) ? Object.assign(error, { retryAfter }) : error;
 }
 
 export class ChatGPTOAuthUnavailableError extends ChatGPTOAuthError {

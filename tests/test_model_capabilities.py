@@ -10,6 +10,7 @@ import pytest
 
 from codex_as_api.auth import (
     ChatGPTOAuthCatalogUnavailableError,
+    ChatGPTOAuthError,
     ChatGPTOAuthInvalidRequestError,
     ChatGPTOAuthModelNotFoundError,
 )
@@ -736,6 +737,34 @@ def test_expired_refresh_failure_does_not_return_stale(model_catalog_document) -
     with pytest.raises(ChatGPTOAuthCatalogUnavailableError) as caught:
         cache.get(key, fail, ttl_seconds=60)
     assert "refresh failed" in str(caught.value)
+
+
+def test_cancelling_first_catalog_waiter_leaves_shared_load_alive(model_catalog_document):
+    cache = ModelCatalogCache()
+    key = ("account", "https://example.test", "0.153.3")
+    started = threading.Event()
+    joined = threading.Event()
+    release = threading.Event()
+    aborted = threading.Event()
+    cancel = []
+
+    def load(track):
+        track(aborted.set)
+        started.set()
+        assert release.wait(2)
+        return CatalogLoadResult(model_catalog_document, None)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(cache._get, key, load, 60, cancel.append)
+        assert started.wait(2)
+        second = pool.submit(cache._get, key, lambda _: pytest.fail("duplicate fetch"), 60, lambda _: joined.set())
+        assert joined.wait(2)
+        cancel[0]()
+        with pytest.raises(ChatGPTOAuthError, match="cancelled"):
+            first.result(timeout=1)
+        assert not aborted.is_set()
+        release.set()
+        assert second.result(timeout=1).key == key
 
 
 def test_cache_coalesces_concurrent_refresh(model_catalog_document) -> None:

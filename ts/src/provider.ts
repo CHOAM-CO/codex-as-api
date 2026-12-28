@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   ChatGPTOAuthError,
   ChatGPTOAuthCatalogUnavailableError,
@@ -13,6 +13,7 @@ import {
   redactText,
   refreshAfterUnauthorized,
   tokenForRequest,
+  upstreamEventError,
 } from "./auth.js";
 import {
   MessageTooLargeError, ResponsesWebSockets, UpgradeError, wsHeader, type ResponseTurn,
@@ -61,6 +62,7 @@ import {
   accountIdFromModelCatalogCacheKey,
   applyModelCapabilityFields,
   buildCodexClientMetadata,
+  catalogSignal,
   ModelCatalogCache,
   modelCatalogCacheKey,
   modelFromSnapshot,
@@ -72,7 +74,10 @@ import type {
   ModelCapability,
   ModelCatalogSnapshot,
 } from "./model-capabilities.js";
-import { decodeUtf8Strict, parseJsonResponseStrict, parseJsonStrict } from "./utf8-json.js";
+import {
+  cloneJson, copyJsonObject, decodeUtf8Strict, isRecordValue, jsonEqual,
+  parseJsonResponseStrict, parseJsonStrict, stringifyJson,
+} from "./utf8-json.js";
 import {
   isReasoningModelCompatible,
   validateReplayableReasoningItem,
@@ -160,6 +165,16 @@ const UNSUPPORTED_RESPONSE_EVENT_TYPES = new Set([
   "response.custom_tool_call_input.done",
 ]);
 const RESPONSE_CHAIN_CAPACITY = 256;
+const RESPONSE_CHAIN_MAX_BYTES = 64 * 1024 * 1024;
+const ASCII_PADDING = /^[ \t\n\r\v\f]|[ \t\n\r\v\f]$/;
+
+function isTrimmedString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && !ASCII_PADDING.test(value);
+}
+
+export function isNonBlankString(value: unknown): value is string {
+  return typeof value === "string" && /[^ \t\n\r\v\f]/.test(value);
+}
 
 function callerAbortController(callerSignal?: AbortSignal): {
   controller: AbortController;
@@ -176,6 +191,152 @@ function callerAbortController(callerSignal?: AbortSignal): {
     controller,
     dispose: () => callerSignal?.removeEventListener("abort", abort),
   };
+}
+
+type SseReader = ReadableStreamDefaultReader<Uint8Array>;
+
+async function closeSseReader(reader: SseReader, reachedEof: boolean, callerSignal?: AbortSignal) {
+  // A source's cancel promise need not settle before its lock can be released.
+  const cancellation = reachedEof ? undefined : reader.cancel();
+  let failure;
+  try {
+    reader.releaseLock();
+  } catch (error) {
+    failure = { operation: "reader release", error };
+  }
+  if (!cancellation) return failure;
+  if (callerSignal?.aborted) {
+    void cancellation.catch(() => {});
+    return failure;
+  }
+  let onAbort: (() => void) | undefined;
+  try {
+    if (callerSignal) {
+      const aborted = new Promise<void>(resolve => {
+        onAbort = () => resolve();
+        callerSignal.addEventListener("abort", onAbort, { once: true });
+      });
+      await Promise.race([cancellation, aborted]);
+    } else {
+      await cancellation;
+    }
+  } catch (error) {
+    failure = { operation: "cancellation", error };
+  } finally {
+    if (onAbort) callerSignal?.removeEventListener("abort", onAbort);
+  }
+  return failure;
+}
+
+const abandonedStreams = new FinalizationRegistry<() => void>(cancel => cancel());
+
+interface StepMeta<T> {
+  owner: object;
+  pin: { active?: StepMeta<T> };
+  resolve: (value: T) => void;
+  reject: (error: unknown) => void;
+}
+
+// Await assimilates a Promise subclass via then(). Keep that consumer alive,
+// but leave an unobserved next() collectible even during a blocked read.
+class StepPromise<T> extends Promise<T> {
+  meta?: StepMeta<T>;
+  static get [Symbol.species]() { return Promise; }
+
+  then<U = T, V = never>(
+    fulfilled?: ((value: T) => U | PromiseLike<U>) | null,
+    rejected?: ((reason: unknown) => V | PromiseLike<V>) | null,
+  ): Promise<U | V> {
+    if (this.meta) this.meta.pin.active = this.meta;
+    return super.then(fulfilled, rejected);
+  }
+}
+
+// Do not close over the handle or step in the socket read's callbacks.
+function settleWeak<T>(
+  pending: Promise<IteratorResult<T>>, ref: WeakRef<StepMeta<IteratorResult<T>>>,
+  pin: StepMeta<IteratorResult<T>>["pin"], finish: () => void,
+) {
+  pending.then(result => {
+    if (result.done) finish();
+    ref.deref()?.resolve(result);
+    pin.active = undefined;
+  }, error => {
+    finish();
+    ref.deref()?.reject(error);
+    pin.active = undefined;
+  });
+}
+
+function streamStep<T>(owner: AsyncGenerator<T>, pending: Promise<IteratorResult<T>>, finish: () => void) {
+  let meta!: StepMeta<IteratorResult<T>>;
+  const step = new StepPromise<IteratorResult<T>>((resolve, reject) => {
+    meta = {
+      owner, pin: {},
+      resolve(result) { step.meta = undefined; resolve(result); },
+      reject(error) { step.meta = undefined; reject(error); },
+    };
+  });
+  step.meta = meta;
+  settleWeak(pending, new WeakRef(meta), meta.pin, finish);
+  return step;
+}
+
+export interface ResponseDelivery {
+  provenanceOnly?: boolean;
+  settle?: (delivered: boolean) => void;
+}
+
+// Server-owned signals keep transport acknowledgement out of the public SDK options.
+export const responseDeliveries = new WeakMap<AbortSignal, ResponseDelivery>();
+
+function managedStream<T>(
+  create: (signal: AbortSignal, delivery?: ResponseDelivery) => AsyncGenerator<T>,
+  release: () => void, caller?: AbortSignal,
+): AsyncGenerator<T> {
+  const controller = new AbortController();
+  // A late abort can still unblock reader.cancel() after stop detaches the pin listener.
+  const delivery = caller && responseDeliveries.get(caller);
+  const inner = create(caller ? AbortSignal.any([controller.signal, caller]) : controller.signal, delivery);
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    abandonedStreams.unregister(controller);
+    caller?.removeEventListener("abort", cancel);
+    release();
+  };
+  const cancel = () => {
+    finish();
+    controller.abort(caller?.reason);
+  };
+  let pending = 0;
+  const stop = () => {
+    if (pending > 0) cancel();
+    else finish();
+  };
+  const handle: AsyncGenerator<T> & AsyncDisposable = {
+    next(...args) {
+      pending++;
+      return streamStep(this, inner.next(...args).finally(() => { pending--; }), finish);
+    },
+    return(value) {
+      stop();
+      return streamStep(this, inner.return(value), finish);
+    },
+    throw(error) {
+      stop();
+      return streamStep(this, inner.throw(error), finish);
+    },
+    [Symbol.asyncIterator]() { return this; },
+    async [Symbol.asyncDispose]() { await this.return(undefined); },
+  };
+  if (caller?.aborted) cancel();
+  else {
+    abandonedStreams.register(handle, cancel, controller);
+    caller?.addEventListener("abort", cancel, { once: true });
+  }
+  return handle;
 }
 
 async function readWithIdleTimeout<T>(
@@ -204,73 +365,179 @@ function abortAfter(
   return () => clearTimeout(timeout);
 }
 
+interface ReasoningEntry {
+  liveChains: number;
+  inFlight: number;
+  source: string;
+}
+
+function reasoningKeys(items: Record<string, unknown>[]): Set<string> {
+  const keys = new Set<string>();
+  for (const item of items) {
+    if (item.type === "reasoning" && item.encrypted_content) keys.add(item.encrypted_content as string);
+  }
+  return keys;
+}
+
+interface ReplayInput {
+  previousResponseId?: string;
+  items: Record<string, unknown>[];
+  verifiedSources: ReadonlyMap<string, string>;
+  pins: string[];
+}
+
+function historySize(value: unknown): number {
+  if (typeof value === "string") return Buffer.byteLength(value);
+  let bytes = 0;
+  if (Array.isArray(value)) {
+    for (const item of value) bytes += historySize(item);
+  } else if (isRecordValue(value)) {
+    for (const key in value) bytes += Buffer.byteLength(key) + historySize(value[key]);
+  }
+  return bytes;
+}
+
 interface ResponseChain {
-  input: Record<string, unknown>[];
-  output: Record<string, unknown>[];
+  provenance: Set<string>;
+  history?: Record<string, unknown>[];
+  historyBytes: number;
   compHash?: string;
 }
 
 class ResponseChainStore {
   private readonly chains = new Map<string, ResponseChain>();
+  private historyBytes = 0;
+  private readonly reasoning = new Map<string, ReasoningEntry>();
+
+  private prune(key: string, entry: ReasoningEntry): void {
+    if (!entry.liveChains && !entry.inFlight) this.reasoning.delete(key);
+  }
+
+  release(input: ReplayInput): void {
+    for (const key of input.pins) {
+      const entry = this.reasoning.get(key)!;
+      entry.inFlight--;
+      this.prune(key, entry);
+    }
+    input.pins.length = 0;
+  }
+
+  private evict(key: string): void {
+    const chain = this.chains.get(key)!;
+    this.chains.delete(key);
+    this.historyBytes -= chain.historyBytes;
+    for (const sourceKey of chain.provenance) {
+      const entry = this.reasoning.get(sourceKey)!;
+      entry.liveChains--;
+      this.prune(sourceKey, entry);
+    }
+  }
+
+  reasoningSource(accountId: string, encrypted: string, pins?: string[]): string | undefined {
+    const key = JSON.stringify([accountId, encrypted]);
+    const entry = this.reasoning.get(key);
+    if (!entry?.liveChains) return;
+    if (pins) {
+      entry.inFlight++;
+      pins.push(key);
+    }
+    return entry.source;
+  }
+
+  hasChain(accountId: string, responseId: string, provenanceOnly: boolean): boolean {
+    const chain = this.chains.get(JSON.stringify([accountId, responseId]));
+    return provenanceOnly ? chain !== undefined : chain?.history !== undefined;
+  }
 
   resolve(
-    accountId: string,
-    responseId: string,
-    currentCompHash?: string,
-  ): Record<string, unknown>[] {
+    input: Record<string, unknown>[],
+    responseId: string | undefined,
+    prepared: PreparedModel,
+  ): ReplayInput {
+    const { accountId, capability: { compHash } } = prepared;
     const key = JSON.stringify([accountId, responseId]);
-    const chain = this.chains.get(key);
-    if (chain == null) {
-      throw new ChatGPTOAuthInvalidRequestError(
-        "previous_response_id is unknown or has been evicted from the local response history",
-      );
+    let chain: ResponseChain | undefined;
+    if (responseId != null) {
+      if (typeof responseId !== "string" || !responseId || ASCII_PADDING.test(responseId)) {
+        throw new ChatGPTOAuthInvalidRequestError("previous_response_id must be a non-empty string when provided");
+      }
+      chain = this.chains.get(key);
+      if (!chain?.history) {
+        throw new ChatGPTOAuthInvalidRequestError(
+          "previous_response_id is unknown or has been evicted from the local response history",
+        );
+      }
+      if (chain.compHash !== undefined && compHash !== undefined && chain.compHash !== compHash) {
+        throw new ChatGPTOAuthInvalidRequestError(
+          "previous_response_id requires compaction because the model compatibility hash changed",
+        );
+      }
     }
-
-    // Map operations are synchronous, so concurrent requests cannot observe a
-    // partially updated LRU entry. Returning a clone also lets multiple
-    // branches reuse the same completed response without sharing mutations.
-    if (
-      chain.compHash !== undefined
-      && currentCompHash !== undefined
-      && chain.compHash !== currentCompHash
-    ) {
-      throw new ChatGPTOAuthInvalidRequestError(
-        "previous_response_id requires compaction because the model compatibility hash changed",
-      );
+    const items = cloneJson(chain?.history ? [...chain.history, ...input] : input);
+    const verifiedSources = new Map<string, string>();
+    const pins: string[] = [];
+    for (const encrypted of reasoningKeys(items)) {
+      const source = this.reasoningSource(accountId, encrypted, pins);
+      if (source) verifiedSources.set(encrypted, source);
     }
-    this.chains.delete(key);
-    this.chains.set(key, chain);
-    return cloneResponseItems([...chain.input, ...chain.output]);
+    if (chain) {
+      this.chains.delete(key);
+      this.chains.set(key, chain);
+    }
+    return { items, verifiedSources, pins, previousResponseId: responseId };
   }
 
   commit(
-    accountId: string,
+    prepared: PreparedModel,
     responseId: string,
-    input: Record<string, unknown>[],
+    replay: ReplayInput,
     output: Record<string, unknown>[],
-    compHash?: string,
-  ): ResponseTurn["completed"] {
+    completedModel = prepared.slug,
+    provenanceOnly = false,
+  ): { id: string; output: Record<string, unknown>[] } {
+    const { items: input } = replay;
+    const { accountId, capability: { compHash } } = prepared;
     const key = JSON.stringify([accountId, responseId]);
-    const chain = {
-      input: cloneResponseItems(input),
-      output: cloneResponseItems(output),
-      ...(compHash === undefined ? {} : { compHash }),
-    };
-    this.chains.delete(key);
-    this.chains.set(key, chain);
-    while (this.chains.size > RESPONSE_CHAIN_CAPACITY) {
-      const oldest = this.chains.keys().next().value as string | undefined;
-      if (oldest == null) break;
-      this.chains.delete(oldest);
+    const history = provenanceOnly ? undefined : cloneJson([...input, ...output]);
+    const historyBytes = historySize(history);
+    const provenance = new Set<string>();
+    // Only completed output can replace a model. Other requests' pins are not evidence.
+    for (const item of output) {
+      if (item.type !== "reasoning" || !item.encrypted_content) continue;
+      const sourceKey = JSON.stringify([accountId, item.encrypted_content]);
+      const source = (item.model as string | undefined) ?? completedModel;
+      const entry = this.reasoning.get(sourceKey);
+      if (entry) entry.source = source;
+      else this.reasoning.set(sourceKey, { liveChains: 0, inFlight: 0, source });
+      provenance.add(sourceKey);
     }
-    return { id: responseId, output: chain.output };
+    for (const encrypted of reasoningKeys(input)) {
+      const sourceKey = JSON.stringify([accountId, encrypted]);
+      if (replay.verifiedSources.has(encrypted) || this.reasoning.get(sourceKey)?.liveChains) provenance.add(sourceKey);
+    }
+    for (const sourceKey of provenance) this.reasoning.get(sourceKey)!.liveChains++;
+    this.release(replay);
+    if (this.chains.has(key)) this.evict(key);
+    this.chains.set(key, { provenance, history, historyBytes, compHash });
+    this.historyBytes += historyBytes;
+    if (this.chains.size > RESPONSE_CHAIN_CAPACITY) this.evict(this.chains.keys().next().value!);
+    if (history && this.historyBytes > RESPONSE_CHAIN_MAX_BYTES) {
+      for (const [oldest, chain] of this.chains) {
+        if (oldest === key || this.historyBytes <= RESPONSE_CHAIN_MAX_BYTES) break;
+        if (chain.history) this.evict(oldest);
+      }
+    }
+    // WebSocket continuation compares the wire prefix, not local provenance.
+    const wireOutput = (history ? history.slice(input.length) : output).map(wireResponseItem);
+    return { id: responseId, output: wireOutput };
   }
 }
 
-function cloneResponseItems(
-  items: Record<string, unknown>[],
-): Record<string, unknown>[] {
-  return structuredClone(items);
+function wireResponseItem(item: Record<string, unknown>): Record<string, unknown> {
+  if (item.type !== "reasoning") return item;
+  const rest = copyJsonObject(item);
+  delete rest.model;
+  return rest;
 }
 
 function tryClientVersionFromCatalogKey(key: string): string | undefined {
@@ -408,10 +675,7 @@ export class ChatGPTOAuthProvider {
   private readonly responseChains = new ResponseChainStore();
   private readonly transport: "auto" | "ws" | "http";
   private readonly sockets = new ResponsesWebSockets();
-  private readonly semanticInputs = new WeakMap<
-    Record<string, unknown>,
-    Record<string, unknown>[]
-  >();
+  private readonly semanticInputs = new WeakMap<Record<string, unknown>, ReplayInput>();
 
   constructor(
     opts: {
@@ -696,21 +960,21 @@ export class ChatGPTOAuthProvider {
         : "false";
     }
 
-    return this.streamChatPayload(payload, extraHeaders, prepared, opts.signal);
+    const input = this.semanticInputs.get(payload)!;
+    return managedStream(
+      (signal, delivery) => this.streamChatPayload(payload, extraHeaders, prepared, input, signal, delivery),
+      () => this.responseChains.release(input), opts.signal,
+    );
   }
 
   private async *streamChatPayload(
     payload: Record<string, unknown>,
     extraHeaders: Record<string, string>,
     prepared: PreparedModel,
-    signal?: AbortSignal,
+    semanticInput: ReplayInput,
+    signal: AbortSignal,
+    delivery?: ResponseDelivery,
   ): AsyncGenerator<StreamEvent> {
-    const semanticInput = this.semanticInputs.get(payload);
-    if (semanticInput == null) {
-      throw new ChatGPTOAuthProtocolError(
-        "internal error: missing semantic input for response history",
-      );
-    }
     const finalOutput: Record<string, unknown>[] = [];
     const reasoningSummaryParts: string[] = [];
     const reasoningRawParts: string[] = [];
@@ -727,11 +991,10 @@ export class ChatGPTOAuthProvider {
     let activeReasoningItemId: string | undefined;
     let sawToolCall = false;
 
-    const turn: ResponseTurn = { payload };
-    for await (const event of this.streamEvents(turn, extraHeaders, prepared, signal)) {
-      if (!validateResponseEvent(event)) {
-        continue;
-      }
+    const turn = this.responseTurn(payload, semanticInput, prepared, delivery, false);
+    const events = this.streamEvents(turn, extraHeaders, prepared, signal);
+    for await (const event of events) {
+      signal.throwIfAborted();
       const typ = event.type;
 
       if (typ === "response.output_item.added") {
@@ -763,15 +1026,11 @@ export class ChatGPTOAuthProvider {
           yield { type: "content", text: delta };
         }
       } else if (typ === "response.output_item.done") {
-        const item = event.item;
-        if (typeof item !== "object" || item === null || Array.isArray(item)) {
-          throw new ChatGPTOAuthProtocolError(
-            "response.output_item.done must contain an object item",
-          );
+        const itemDict = event.item as Record<string, unknown>;
+        if (itemDict.type === "image_generation_call") {
+          throw new ChatGPTOAuthProtocolError("chat response contains an unsupported output item");
         }
-        const itemDict = item as Record<string, unknown>;
-        validateChatResponseItem(itemDict);
-        finalOutput.push(structuredClone(itemDict));
+        finalOutput.push(cloneJson(itemDict));
         if (itemDict.type === "reasoning") {
           const itemParts = reasoningPartsFromResponseItems([itemDict]);
           const doneId =
@@ -802,6 +1061,7 @@ export class ChatGPTOAuthProvider {
               text: itemParts.summary,
               ...(effectiveItemId ? { item_id: effectiveItemId } : {}),
             };
+            signal.throwIfAborted();
           }
           if (sawCurrentItemRawDelta) {
             if (currentItemRawParts.join("") !== itemParts.content) {
@@ -817,6 +1077,7 @@ export class ChatGPTOAuthProvider {
               text: itemParts.content,
               ...(effectiveItemId ? { item_id: effectiveItemId } : {}),
             };
+            signal.throwIfAborted();
           }
           sawCurrentItemSummaryDelta = false;
           currentItemSummaryParts.length = 0;
@@ -946,28 +1207,13 @@ export class ChatGPTOAuthProvider {
             ...(effectiveItemId ? { item_id: effectiveItemId } : {}),
           };
         }
-      } else if (typ === "error") {
-        throw new ChatGPTOAuthUpstreamError(502, responseFailureMessage(event, "error"));
-      } else if (typ === "response.failed") {
-        throw new ChatGPTOAuthUpstreamError(502, responseFailureMessage(event, "failed"));
-      } else if (typ === "response.incomplete") {
-        throw new ChatGPTOAuthUpstreamError(
-          502,
-          responseFailureMessage(event, "incomplete"),
-        );
       } else if (typ === "response.completed") {
         if (sawCurrentItemSummaryDelta || sawCurrentItemRawDelta) {
           throw new ChatGPTOAuthProtocolError(
             "response.completed arrived before active reasoning item completed",
           );
         }
-        const response = completedResponseFromEvent(event);
-        const usageData = response.usage;
-        if (usageData != null && usageFromResponse(usageData) == null) {
-          throw new ChatGPTOAuthProtocolError(
-            "response.completed response.usage is malformed",
-          );
-        }
+        const response = event.response as Record<string, unknown>;
         const completedOutput = finalOutput;
         const completedText = textFromResponseItems(completedOutput);
         if (sawTextDelta && streamedTextParts.join("") !== completedText) {
@@ -992,13 +1238,6 @@ export class ChatGPTOAuthProvider {
             "response.completed reasoning content does not match streamed reasoning content",
           );
         }
-        turn.completed = this.responseChains.commit(
-          prepared.accountId,
-          response.id as string,
-          semanticInput,
-          completedOutput,
-          prepared.capability.compHash,
-        );
         for (const item of completedOutput) {
           const tool = toolCallFromResponseItem(item);
           if (tool && !yieldedToolCallIds.has(tool.id)) {
@@ -1010,27 +1249,33 @@ export class ChatGPTOAuthProvider {
               name: tool.name,
               arguments: tool.arguments,
             };
+            signal.throwIfAborted();
           }
           const webSearch = webSearchEventFromResponseItem(item);
           if (webSearch && !yieldedWebSearchIds.has(String(webSearch.id))) {
             yieldedWebSearchIds.add(String(webSearch.id));
             yield webSearch;
+            signal.throwIfAborted();
           }
         }
         if (!sawTextDelta) {
           if (completedText) {
             sawTextDelta = true;
             yield { type: "content", text: completedText };
+            signal.throwIfAborted();
           }
         }
         if (!sawReasoningSummaryDelta && completedReasoning.summary) {
           reasoningSummaryParts.push(completedReasoning.summary);
           yield { type: "reasoning_delta", text: completedReasoning.summary };
+          signal.throwIfAborted();
         }
         if (!sawReasoningRawDelta && completedReasoning.content) {
           reasoningRawParts.push(completedReasoning.content);
           yield { type: "reasoning_raw_delta", text: completedReasoning.content };
+          signal.throwIfAborted();
         }
+        await this.completeTurn(turn, events, signal, delivery, prepared, semanticInput, response, completedOutput);
         yield {
           type: "finish",
           finish_reason: sawToolCall
@@ -1038,7 +1283,7 @@ export class ChatGPTOAuthProvider {
             : response.end_turn === false
               ? null
               : "stop",
-          ...(usageData == null ? {} : { usage: usageData }),
+          ...(response.usage == null ? {} : { usage: response.usage }),
           reasoning_content:
             (reasoningSummaryParts.join("") + reasoningRawParts.join("")) || null,
           response_id: response.id,
@@ -1243,30 +1488,22 @@ export class ChatGPTOAuthProvider {
     const prepared = opts.preparedModel ?? await this.prepareModel(opts.model);
     const requestModel = prepared.slug;
     const [baseInstructions, compactInput] = splitInstructionsAndInput(messages, requestModel);
-    const semanticInput = this.resolveSemanticInput(
+    const semanticInput = this.responseChains.resolve(
       compactInput,
       opts.previousResponseId,
-      prepared.accountId,
-      prepared.capability.compHash,
+      prepared,
     );
+    this.responseChains.release(semanticInput);
     const toolsPayload = opts.tools?.map(toolSchemaToResponseDict) ?? [];
     const payload: Record<string, unknown> = {
       model: wireModel(requestModel),
-      input: semanticInput,
+      input: wireInput(semanticInput.items, requestModel, semanticInput.verifiedSources),
       tools: toolsPayload,
       parallel_tool_calls: false,
     };
     if (baseInstructions) payload.instructions = baseInstructions;
     if (opts.promptCacheKey != null) {
-      if (
-        typeof opts.promptCacheKey !== "string"
-        || opts.promptCacheKey.length === 0
-      ) {
-        throw new ChatGPTOAuthInvalidRequestError(
-          "prompt_cache_key must be a non-empty string when provided",
-        );
-      }
-      payload.prompt_cache_key = opts.promptCacheKey;
+      payload.prompt_cache_key = sessionIdentifier(opts.promptCacheKey, "prompt_cache_key");
     }
     setReasoningPayload(
       payload,
@@ -1319,7 +1556,7 @@ export class ChatGPTOAuthProvider {
     const subagent = opts.subagent == null
       ? undefined
       : requireSubagentHeaderValue(opts.subagent);
-    const prepared = opts.preparedModel ?? await this.prepareModel(opts.model);
+    const prepared = opts.preparedModel ?? await catalogSignal.run(opts.signal, () => this.prepareModel(opts.model));
     const payload = this.nativeResponsesPayload(opts, prepared);
     const extraHeaders: Record<string, string> = {};
     if (subagent != null) {
@@ -1330,35 +1567,25 @@ export class ChatGPTOAuthProvider {
         ? "true"
         : "false";
     }
-    return this.streamResponsesPayload(payload, extraHeaders, prepared, opts.signal);
+    const input = this.semanticInputs.get(payload)!;
+    return managedStream(
+      (signal, delivery) => this.streamResponsesPayload(payload, extraHeaders, prepared, input, signal, delivery),
+      () => this.responseChains.release(input), opts.signal,
+    );
   }
 
   async createResponse(
     opts: ResponsesRequestOptions,
   ): Promise<Record<string, unknown>> {
-    const prepared = opts.preparedModel ?? await this.prepareModel(opts.model);
-    const stream = await this.createResponsesStream({ ...opts, preparedModel: prepared });
-    const outputItems: Record<string, unknown>[] = [];
+    const stream = await this.createResponsesStream(opts);
     for await (const event of stream) {
-      if (event.type === "response.output_item.done" && isRecordValue(event.item)) {
-        outputItems.push(event.item);
-      } else if (event.type === "response.completed") {
-        const completed = completedResponseFromEvent(event);
-        const output =
-          Array.isArray(completed.output) && completed.output.length > 0
-            ? (completed.output as Record<string, unknown>[])
-            : outputItems;
-        return {
-          object: "response",
-          status: "completed",
-          model: prepared.slug,
-          ...completed,
-          output,
-          output_text:
-            typeof completed.output_text === "string"
-              ? completed.output_text
-              : textFromResponseItems(output),
-        };
+      if (event.type === "response.completed") {
+        const completed = event.response as Record<string, unknown>;
+        return copyJsonObject(completed, {
+          output_text: typeof completed.output_text === "string"
+            ? completed.output_text
+            : textFromResponseItems(completed.output as Record<string, unknown>[]),
+        });
       }
     }
     throw new ChatGPTOAuthProtocolError(
@@ -1371,53 +1598,19 @@ export class ChatGPTOAuthProvider {
   ): Promise<Record<string, unknown>> {
     const prepared = opts.preparedModel ?? await this.prepareModel(opts.model);
     const requestModel = prepared.slug;
-    const normalizedInput = normalizeNativeResponsesInput(
-      opts.input,
-      requestModel,
-      opts.previousResponseId != null,
-    );
-    const semanticInput = this.resolveSemanticInput(
-      normalizedInput,
-      opts.previousResponseId,
-      prepared.accountId,
-      prepared.capability.compHash,
-    );
+    const semanticInput = this.nativeReplayInput(opts, prepared);
+    this.responseChains.release(semanticInput);
     const toolsPayload = normalizeNativeResponsesTools(opts.tools);
     const payload: Record<string, unknown> = {
       model: wireModel(requestModel),
-      input: semanticInput,
+      input: wireInput(semanticInput.items, requestModel, semanticInput.verifiedSources),
       tools: toolsPayload,
       parallel_tool_calls: false,
     };
     if (opts.instructions != null && opts.instructions.length > 0) {
       payload.instructions = opts.instructions;
     }
-    let clientMetadata = normalizeClientMetadata(opts.clientMetadata);
-    if (resolveCodexMetadataEnabled(opts.codexMetadata)) {
-      clientMetadata = buildCodexClientMetadata({
-        authJsonPath: this.authJsonPath,
-        existing: clientMetadata,
-      });
-    }
-    if (clientMetadata != null) {
-      payload.client_metadata = clientMetadata;
-    }
-    if (opts.promptCacheKey != null) {
-      if (
-        typeof opts.promptCacheKey !== "string"
-        || opts.promptCacheKey.trim().length === 0
-      ) {
-        throw new ChatGPTOAuthInvalidRequestError(
-          "prompt_cache_key must be a non-empty string when provided",
-        );
-      }
-      payload.prompt_cache_key = opts.promptCacheKey;
-    } else {
-      const sessionId = sessionIdFromClientMetadata(clientMetadata);
-      if (sessionId != null) {
-        payload.prompt_cache_key = sessionId;
-      }
-    }
+    this.setSessionFields(payload, opts);
     setReasoningPayload(
       payload,
       effectiveReasoningEffort(prepared.capability, opts.reasoningEffort, opts.reasoning),
@@ -1429,7 +1622,6 @@ export class ChatGPTOAuthProvider {
       undefined,
       opts.promptCacheOptions,
     );
-    validatePromptCacheBreakpoints(payload);
     finalizeResponsesPayload(payload, {
       endpoint: "compact",
       capability: prepared.capability,
@@ -1479,78 +1671,73 @@ export class ChatGPTOAuthProvider {
     payload: Record<string, unknown>,
     extraHeaders: Record<string, string>,
     prepared: PreparedModel,
-    signal?: AbortSignal,
+    semanticInput: ReplayInput,
+    signal: AbortSignal,
+    delivery?: ResponseDelivery,
   ): AsyncGenerator<Record<string, unknown>> {
-    const semanticInput = this.semanticInputs.get(payload);
-    if (semanticInput == null) {
-      throw new ChatGPTOAuthProtocolError(
-        "internal error: missing semantic input for response history",
-      );
-    }
-    const finalOutput: Record<string, unknown>[] = [];
-
-    const turn: ResponseTurn = { payload };
-    for await (const event of this.streamEvents(turn, extraHeaders, prepared, signal)) {
-      if (!validateResponseEvent(event)) {
-        continue;
-      }
+    const done = new Map<number, Record<string, unknown>>();
+    const turn = this.responseTurn(payload, semanticInput, prepared, delivery, true);
+    const events = this.streamEvents(turn, extraHeaders, prepared, signal);
+    for await (const event of events) {
+      signal.throwIfAborted();
       const typ = event.type;
       if (typ === "response.output_item.done") {
-        const item = event.item as Record<string, unknown>;
-        finalOutput.push(structuredClone(item));
-        yield event;
-      } else if (typ === "error") {
-        throw new ChatGPTOAuthUpstreamError(
-          502,
-          responseFailureMessage(event, "error"),
-        );
-      } else if (typ === "response.failed") {
-        throw new ChatGPTOAuthUpstreamError(
-          502,
-          responseFailureMessage(event, "failed"),
-        );
-      } else if (typ === "response.incomplete") {
-        throw new ChatGPTOAuthUpstreamError(
-          502,
-          responseFailureMessage(event, "incomplete"),
-        );
-      } else if (typ === "response.completed") {
-        const response = completedResponseFromEvent(event);
-        if (response.usage != null && usageFromResponse(response.usage) == null) {
-          throw new ChatGPTOAuthProtocolError(
-            "response.completed response.usage is malformed",
-          );
+        const index = (event.output_index as number | undefined) ?? done.size;
+        if (done.has(index)) {
+          throw new ChatGPTOAuthProtocolError("response.output_item.done has duplicate output_index");
         }
-        const completedOutput =
-          Array.isArray(response.output) && response.output.length > 0
-            ? response.output
-            : finalOutput;
-        const chainOutput = finalOutput.length > 0 ? finalOutput : completedOutput;
-        turn.completed = this.responseChains.commit(
-          prepared.accountId,
-          response.id as string,
-          semanticInput,
-          chainOutput,
-          prepared.capability.compHash,
-        );
-        yield {
-          ...event,
-          response: {
-            object: "response",
-            status: "completed",
-            model: prepared.slug,
-            ...response,
-            output: completedOutput,
-          },
-        };
+        done.set(index, cloneJson(event.item as Record<string, unknown>));
+      } else if (typ === "response.completed") {
+        const response = event.response as Record<string, unknown>;
+        let committedOutput: Record<string, unknown>[];
+        if (Object.hasOwn(response, "output")) {
+          committedOutput = (response.output as Record<string, unknown>[]).slice();
+          for (const [index, item] of done) {
+            const completed = committedOutput[index];
+            if (!completed || Object.entries(item).some(([key, value]) =>
+              Object.hasOwn(completed, key)
+                ? !jsonEqual(completed[key], value)
+                : !(item.type === "reasoning" && key === "model"))) {
+              throw new ChatGPTOAuthProtocolError(`response.output disagrees with output_item.done at index ${index}`);
+            }
+            if (item.type === "reasoning" && item.model !== undefined && completed.model === undefined) {
+              committedOutput[index] = copyJsonObject(completed, { model: item.model });
+            }
+          }
+        } else {
+          committedOutput = [];
+          for (let index = 0; index < done.size; index++) {
+            const item = done.get(index);
+            if (!item) {
+              throw new ChatGPTOAuthProtocolError(`response.output_item.done is missing output_index ${index}`);
+            }
+            committedOutput.push(item);
+          }
+        }
+        const model = (response.model ?? prepared.slug) as string;
+        const completed = copyJsonObject(response, {
+          output: response.output ?? committedOutput,
+          object: response.object ?? "response",
+          status: response.status ?? "completed",
+          model,
+        });
+        await this.completeTurn(turn, events, signal, delivery, prepared, semanticInput, response, committedOutput);
+        yield copyJsonObject(event, { response: completed });
         return;
-      } else {
-        yield event;
       }
+      yield event;
     }
     throw new ChatGPTOAuthProtocolError(
       "ChatGPT OAuth response stream ended before response.completed",
     );
+  }
+
+  private nativeReplayInput(
+    opts: ResponsesRequestOptions | ResponsesCompactOptions,
+    prepared: PreparedModel,
+  ): ReplayInput {
+    const input = nativeReplayItems(opts.input, opts.previousResponseId != null);
+    return this.responseChains.resolve(input, opts.previousResponseId, prepared);
   }
 
   private nativeResponsesPayload(
@@ -1558,91 +1745,60 @@ export class ChatGPTOAuthProvider {
     prepared: PreparedModel,
   ): Record<string, unknown> {
     const requestModel = prepared.slug;
-    const normalizedInput = normalizeNativeResponsesInput(
-      opts.input,
-      requestModel,
-      opts.previousResponseId != null,
-    );
-    const semanticInput = this.resolveSemanticInput(
-      normalizedInput,
-      opts.previousResponseId,
-      prepared.accountId,
-      prepared.capability.compHash,
-    );
-    const toolsPayload = normalizeNativeResponsesTools(opts.tools);
-    const lite = useResponsesLite(prepared.capability, opts.responsesLite);
-    const include: string[] = opts.include ? [...opts.include] : [];
-    const payload: Record<string, unknown> = {
-      model: wireModel(requestModel),
-      input: semanticInput,
-      tools: toolsPayload,
-      tool_choice: opts.toolChoice ?? "auto",
-      parallel_tool_calls: shouldEnableParallelToolCalls({
-        requested: opts.parallelToolCalls,
-        responsesLite: lite,
-      }),
-      stream: true,
-      store: false,
-      include,
-    };
-    if (opts.instructions != null && opts.instructions.length > 0) {
-      payload.instructions = opts.instructions;
-    }
-    if (
-      toolsPayload.some((tool) => tool.type === "web_search")
-      && !include.includes("web_search_call.action.sources")
-    ) {
-      include.push("web_search_call.action.sources");
-    }
-    let clientMetadata = normalizeClientMetadata(opts.clientMetadata);
-    if (resolveCodexMetadataEnabled(opts.codexMetadata)) {
-      clientMetadata = buildCodexClientMetadata({
-        authJsonPath: this.authJsonPath,
-        existing: clientMetadata,
-      });
-    }
-    if (clientMetadata != null) {
-      payload.client_metadata = clientMetadata;
-    }
-    if (opts.promptCacheKey != null) {
+    const semanticInput = this.nativeReplayInput(opts, prepared);
+    try {
+      const toolsPayload = normalizeNativeResponsesTools(opts.tools);
+      const lite = useResponsesLite(prepared.capability, opts.responsesLite);
+      const include = [...new Set(opts.include)];
+      const payload: Record<string, unknown> = {
+        model: wireModel(requestModel),
+        input: wireInput(semanticInput.items, requestModel, semanticInput.verifiedSources),
+        tools: toolsPayload,
+        tool_choice: opts.toolChoice ?? "auto",
+        parallel_tool_calls: shouldEnableParallelToolCalls({
+          requested: opts.parallelToolCalls,
+          responsesLite: lite,
+        }),
+        stream: true,
+        store: false,
+        include,
+      };
+      if (opts.instructions != null && opts.instructions.length > 0) {
+        payload.instructions = opts.instructions;
+      }
       if (
-        typeof opts.promptCacheKey !== "string"
-        || opts.promptCacheKey.trim().length === 0
+        toolsPayload.some((tool) => tool.type === "web_search")
+        && !include.includes("web_search_call.action.sources")
       ) {
-        throw new ChatGPTOAuthInvalidRequestError(
-          "prompt_cache_key must be a non-empty string when provided",
-        );
+        include.push("web_search_call.action.sources");
       }
-      payload.prompt_cache_key = opts.promptCacheKey;
-    } else {
-      const sessionId = sessionIdFromClientMetadata(clientMetadata);
-      if (sessionId != null) {
-        payload.prompt_cache_key = sessionId;
-      }
+      this.setSessionFields(payload, opts);
+      setReasoningPayload(
+        payload,
+        effectiveReasoningEffort(prepared.capability, opts.reasoningEffort, opts.reasoning),
+        opts.reasoning,
+        prepared.capability,
+      );
+      rejectUnsupportedPrivateRequestFields(
+        payload,
+        opts.safetyIdentifier,
+        opts.promptCacheOptions,
+      );
+      finalizeResponsesPayload(payload, {
+        endpoint: "responses",
+        capability: prepared.capability,
+        reasoningSummary: opts.reasoningSummary,
+        responsesLite: lite,
+        serviceTier: opts.serviceTier,
+        text: opts.text,
+        tools: toolsPayload,
+      });
+      this.semanticInputs.set(payload, semanticInput);
+      return payload;
+    } catch (error) {
+      this.responseChains.release(semanticInput);
+      throw error;
     }
-    setReasoningPayload(
-      payload,
-      effectiveReasoningEffort(prepared.capability, opts.reasoningEffort, opts.reasoning),
-      opts.reasoning,
-      prepared.capability,
-    );
-    rejectUnsupportedPrivateRequestFields(
-      payload,
-      opts.safetyIdentifier,
-      opts.promptCacheOptions,
-    );
-    validatePromptCacheBreakpoints(payload);
-    finalizeResponsesPayload(payload, {
-      endpoint: "responses",
-      capability: prepared.capability,
-      reasoningSummary: opts.reasoningSummary,
-      responsesLite: lite,
-      serviceTier: opts.serviceTier,
-      text: opts.text,
-      tools: toolsPayload,
-    });
-    this.semanticInputs.set(payload, cloneResponseItems(semanticInput));
-    return payload;
   }
 
   private async collectResponseOutputItems(
@@ -1661,37 +1817,10 @@ export class ChatGPTOAuthProvider {
       if (!validateResponseEvent(event)) {
         continue;
       }
-      const typ = event.type;
-      if (typ === "response.output_item.done") {
-        const item = event.item;
-        if (typeof item !== "object" || item === null || Array.isArray(item)) {
-          throw new ChatGPTOAuthProtocolError(
-            "response.output_item.done must contain an object item",
-          );
-        }
-        outputItems.push(item as Record<string, unknown>);
-      } else if (typ === "error") {
-        throw new ChatGPTOAuthUpstreamError(
-          502,
-          responseFailureMessage(event, "error"),
-        );
-      } else if (typ === "response.failed") {
-        throw new ChatGPTOAuthUpstreamError(
-          502,
-          responseFailureMessage(event, "failed"),
-        );
-      } else if (typ === "response.incomplete") {
-        throw new ChatGPTOAuthUpstreamError(
-          502,
-          responseFailureMessage(event, "incomplete"),
-        );
-      } else if (typ === "response.completed") {
-        const response = completedResponseFromEvent(event);
-        if (response.usage != null && usageFromResponse(response.usage) == null) {
-          throw new ChatGPTOAuthProtocolError(
-            "response.completed response.usage is malformed",
-          );
-        }
+      throwIfResponseFailed(event);
+      if (event.type === "response.output_item.done") {
+        outputItems.push(event.item as Record<string, unknown>);
+      } else if (event.type === "response.completed") {
         return outputItems;
       }
     }
@@ -1707,45 +1836,74 @@ export class ChatGPTOAuthProvider {
   ): Record<string, unknown> {
     rejectUnsupportedStop(opts.stop);
     const requestModel = prepared.slug;
-    const [instructions, inputItems] =
-      splitInstructionsAndInput(messages, requestModel, true);
-    const semanticInput = this.resolveSemanticInput(
-      inputItems,
-      opts.previousResponseId,
-      prepared.accountId,
-      prepared.capability.compHash,
-    );
-    const toolsPayload = opts.tools
-      ? opts.tools.map(toolSchemaToResponseDict)
-      : [];
-    const lite = useResponsesLite(prepared.capability, opts.responsesLite);
-    const payload: Record<string, unknown> = {
-      model: wireModel(requestModel),
-      input: semanticInput,
-      tools: toolsPayload,
-      tool_choice: opts.toolChoice ?? "auto",
-      parallel_tool_calls: shouldEnableParallelToolCalls({
-        requested: opts.parallelToolCalls,
+    const [instructions, inputItems] = splitInstructionsAndInput(messages, requestModel, true);
+    const semanticInput = this.responseChains.resolve(inputItems, opts.previousResponseId, prepared);
+    try {
+      const toolsPayload = opts.tools
+        ? opts.tools.map(toolSchemaToResponseDict)
+        : [];
+      const lite = useResponsesLite(prepared.capability, opts.responsesLite);
+      const payload: Record<string, unknown> = {
+        model: wireModel(requestModel),
+        input: wireInput(semanticInput.items, requestModel, semanticInput.verifiedSources),
+        tools: toolsPayload,
+        tool_choice: opts.toolChoice ?? "auto",
+        parallel_tool_calls: shouldEnableParallelToolCalls({
+          requested: opts.parallelToolCalls,
+          responsesLite: lite,
+        }),
+        stream: true,
+        store: false,
+        include: [],
+      };
+      if (instructions.length > 0) payload.instructions = instructions;
+      if ((payload.tools as Record<string, unknown>[]).some((tool) => tool.type === "web_search")) {
+        payload.include = ["web_search_call.action.sources"];
+      }
+      if (opts.maxTokens != null && opts.ignoreMaxTokens !== true) {
+        throw new ChatGPTOAuthInvalidRequestError(
+          "max_tokens and max_completion_tokens are not supported by the private Codex OAuth HTTP transport",
+        );
+      }
+      if (opts.temperature != null) {
+        throw new ChatGPTOAuthInvalidRequestError(
+          "temperature is not supported by the private Codex OAuth HTTP transport",
+        );
+      }
+      this.setSessionFields(payload, opts);
+      setReasoningPayload(
+        payload,
+        effectiveReasoningEffort(prepared.capability, opts.reasoningEffort, opts.reasoning),
+        opts.reasoning,
+        prepared.capability,
+      );
+      rejectUnsupportedPrivateRequestFields(
+        payload,
+        opts.safetyIdentifier,
+        opts.promptCacheOptions,
+      );
+      validatePromptCacheBreakpoints(payload);
+      finalizeResponsesPayload(payload, {
+        endpoint: "responses",
+        capability: prepared.capability,
+        reasoningSummary: opts.reasoningSummary,
         responsesLite: lite,
-      }),
-      stream: true,
-      store: false,
-      include: [],
-    };
-    if (instructions.length > 0) payload.instructions = instructions;
-    if ((payload.tools as Record<string, unknown>[]).some((tool) => tool.type === "web_search")) {
-      payload.include = ["web_search_call.action.sources"];
+        serviceTier: opts.serviceTier,
+        text: opts.text,
+        tools: toolsPayload,
+      });
+      this.semanticInputs.set(payload, semanticInput);
+      return payload;
+    } catch (error) {
+      this.responseChains.release(semanticInput);
+      throw error;
     }
-    if (opts.maxTokens != null && opts.ignoreMaxTokens !== true) {
-      throw new ChatGPTOAuthInvalidRequestError(
-        "max_tokens and max_completion_tokens are not supported by the private Codex OAuth HTTP transport",
-      );
-    }
-    if (opts.temperature != null) {
-      throw new ChatGPTOAuthInvalidRequestError(
-        "temperature is not supported by the private Codex OAuth HTTP transport",
-      );
-    }
+  }
+
+  private setSessionFields(
+    payload: Record<string, unknown>,
+    opts: Pick<ChatOptions, "clientMetadata" | "codexMetadata" | "promptCacheKey">,
+  ): void {
     let clientMetadata = normalizeClientMetadata(opts.clientMetadata);
     if (resolveCodexMetadataEnabled(opts.codexMetadata)) {
       clientMetadata = buildCodexClientMetadata({
@@ -1757,65 +1915,10 @@ export class ChatGPTOAuthProvider {
       payload.client_metadata = clientMetadata;
     }
     if (opts.promptCacheKey != null) {
-      if (
-        typeof opts.promptCacheKey !== "string"
-        || opts.promptCacheKey.trim().length === 0
-      ) {
-        throw new ChatGPTOAuthInvalidRequestError(
-          "prompt_cache_key must be a non-empty string when provided",
-        );
-      }
-      payload.prompt_cache_key = opts.promptCacheKey;
-    } else {
-      const sessionId = sessionIdFromClientMetadata(clientMetadata);
-      if (sessionId != null) {
-        payload.prompt_cache_key = sessionId;
-      }
+      payload.prompt_cache_key = sessionIdentifier(opts.promptCacheKey, "prompt_cache_key");
+    } else if (clientMetadata?.session_id != null) {
+      payload.prompt_cache_key = clientMetadata.session_id;
     }
-    setReasoningPayload(
-      payload,
-      effectiveReasoningEffort(prepared.capability, opts.reasoningEffort, opts.reasoning),
-      opts.reasoning,
-      prepared.capability,
-    );
-    rejectUnsupportedPrivateRequestFields(
-      payload,
-      opts.safetyIdentifier,
-      opts.promptCacheOptions,
-    );
-    validatePromptCacheBreakpoints(payload);
-    finalizeResponsesPayload(payload, {
-      endpoint: "responses",
-      capability: prepared.capability,
-      reasoningSummary: opts.reasoningSummary,
-      responsesLite: lite,
-      serviceTier: opts.serviceTier,
-      text: opts.text,
-      tools: toolsPayload,
-    });
-    this.semanticInputs.set(payload, cloneResponseItems(semanticInput));
-    return payload;
-  }
-
-  private resolveSemanticInput(
-    input: Record<string, unknown>[],
-    previousResponseId: string | undefined,
-    accountId: string,
-    currentCompHash?: string,
-  ): Record<string, unknown>[] {
-    if (previousResponseId == null) return cloneResponseItems(input);
-    if (
-      typeof previousResponseId !== "string"
-      || previousResponseId.trim().length === 0
-    ) {
-      throw new ChatGPTOAuthInvalidRequestError(
-        "previous_response_id must be a non-empty string when provided",
-      );
-    }
-    return [
-      ...this.responseChains.resolve(accountId, previousResponseId, currentCompHash),
-      ...cloneResponseItems(input),
-    ];
   }
 
   private async fetchModelCatalog(
@@ -1832,7 +1935,7 @@ export class ChatGPTOAuthProvider {
           method: "GET",
           redirect: "manual",
           headers: this.getHeaders(token, clientVersion),
-          signal: AbortSignal.timeout(this.catalogTimeout),
+          signal: AbortSignal.any([catalogSignal.getStore()!, AbortSignal.timeout(this.catalogTimeout)]),
         });
       } catch (err) {
         throw new ChatGPTOAuthCatalogUnavailableError(
@@ -1851,7 +1954,7 @@ export class ChatGPTOAuthProvider {
           token.refresh_token,
           token.id_token,
           token.account_id,
-        ], "catalog");
+        ], "catalog", catalogSignal.getStore());
         const refreshed = await refreshAfterUnauthorized(token);
         if (refreshed.account_id !== initialToken.account_id) {
           throw new ChatGPTOAuthRefreshError(
@@ -1868,6 +1971,7 @@ export class ChatGPTOAuthProvider {
           token.id_token,
           token.account_id,
         ]);
+        catalogSignal.getStore()?.throwIfAborted();
         if (response.status === 401) {
           throw new ChatGPTOAuthUpstreamError(401, `upstream model catalog authentication failed: ${body}`);
         }
@@ -1962,7 +2066,7 @@ export class ChatGPTOAuthProvider {
         }
 
         if (response.status >= 300 && response.status < 400) {
-          await cancelResponseBody(response, tokenValues, "request");
+          await cancelResponseBody(response, tokenValues, "request", opts?.signal);
           throw new ChatGPTOAuthUnavailableError(
             `ChatGPT OAuth transcription request received unexpected HTTP ${response.status} redirect`,
           );
@@ -1970,11 +2074,12 @@ export class ChatGPTOAuthProvider {
 
         if (!response.ok) {
           if (response.status === 401 && attempt === 0) {
-            await cancelResponseBody(response, tokenValues, "request");
+            await cancelResponseBody(response, tokenValues, "request", opts?.signal);
             token = await refreshAfterUnauthorized(token);
             continue;
           }
           const redacted = await readBoundedRedactedErrorBody(response, tokenValues);
+          opts?.signal?.throwIfAborted();
           throw new ChatGPTOAuthUpstreamError(
             response.status,
             `ChatGPT OAuth transcription request failed: HTTP ${response.status}: ${redacted}`,
@@ -2045,7 +2150,7 @@ export class ChatGPTOAuthProvider {
           method: "POST",
           redirect: "manual",
           headers,
-          body: JSON.stringify(payload),
+          body: stringifyJson(payload),
           signal: AbortSignal.timeout(this.timeout),
         });
       } catch (err) {
@@ -2093,56 +2198,95 @@ export class ChatGPTOAuthProvider {
     throw new Error("unreachable");
   }
 
+  private responseTurn(
+    payload: Record<string, unknown>, input: ReplayInput, prepared: PreparedModel,
+    delivery: ResponseDelivery | undefined, native: boolean,
+  ): ResponseTurn {
+    const provenanceOnly = delivery?.provenanceOnly ?? false;
+    return {
+      payload, previousResponseId: input.previousResponseId, native,
+      provenanceOnly, compHash: prepared.capability.compHash,
+      hasChain: id => this.responseChains.hasChain(prepared.accountId, id, provenanceOnly),
+    };
+  }
+
+  private async completeTurn(
+    turn: ResponseTurn, events: AsyncGenerator<Record<string, unknown>>, signal: AbortSignal,
+    delivery: ResponseDelivery | undefined,
+    prepared: PreparedModel, replay: ReplayInput, response: Record<string, unknown>, output: Record<string, unknown>[],
+  ): Promise<void> {
+    // From validation onward the pending turn, not the iterator, owns the pins.
+    const input = { ...replay };
+    replay.pins = [];
+    turn.validated = true;
+    try {
+      await events.return(undefined);
+      signal.throwIfAborted();
+    } catch (error) {
+      this.responseChains.release(input);
+      turn.release?.();
+      throw error;
+    }
+    const settle = (delivered: boolean) => {
+      if (!delivered) {
+        this.responseChains.release(input);
+        turn.release?.();
+        return;
+      }
+      const completed = this.responseChains.commit(
+        prepared, response.id as string, input, output, (response.model ?? prepared.slug) as string,
+        turn.provenanceOnly,
+      );
+      turn.release?.(completed);
+    };
+    if (delivery) delivery.settle = settle;
+    else settle(true);
+  }
+
   private async *streamEvents(
     turn: ResponseTurn,
     extraHeaders: Record<string, string>,
     prepared: PreparedModel,
-    signal?: AbortSignal,
+    signal: AbortSignal,
   ): AsyncGenerator<Record<string, unknown>> {
+    signal.throwIfAborted();
     const { payload } = turn;
     const { accountId, snapshot: { key } } = prepared;
-    const sessionHeaders = codexSessionHeaders(payload);
-    if (this.transport !== "http" && sessionHeaders["session-id"]) {
+    const requestHeaders = { ...codexSessionHeaders(payload), ...extraHeaders };
+    if (this.transport !== "http" && requestHeaders["session-id"]) {
       const version = tryClientVersionFromCatalogKey(key) ?? await this.resolveClientVersion();
       for (let attempt = 0; attempt < 2; attempt++) {
         const token = await tokenForRequest(this.authJsonPath);
         requireExpectedAccount(token, accountId);
         const tokenValues = [token.access_token, token.refresh_token, token.id_token, token.account_id];
         const headers = {
-          ...this.getHeaders(token, version), ...sessionHeaders, ...extraHeaders,
+          ...this.getHeaders(token, version), ...requestHeaders,
           "OpenAI-Beta": "responses_websockets=2026-02-06",
           "x-codex-exclude": "tools,usage.attribution",
         };
         try {
-          for await (const event of this.sockets.stream(turn, {
+          yield* this.sockets.stream(turn, {
             url: `${this.baseUrl}/responses`, headers, signal, timeout: this.timeout,
             lite: isResponsesLitePayload(payload),
             onEtag: etag => this.modelCatalog.invalidateOnEtagMismatch(key, etag),
-          })) {
-            const clean = redactSSEEvent(event, tokenValues);
-            if (clean.type === "error") {
-              const status = clean.status ?? clean.status_code;
-              if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599) {
-                const retryAfter = wsHeader((clean.error as Record<string, unknown>)?.headers, "retry-after")
-                  ?? wsHeader(clean.headers, "retry-after");
-                throw new ChatGPTOAuthUpstreamError(status, responseFailureMessage(clean, "error"), retryAfter);
-              }
-            }
-            yield clean;
-          }
+            validateEvent: event => {
+              if (!validateResponseEvent(event)) return "ignore";
+              return responseFailure(redactSSEEvent(event, tokenValues));
+            },
+          });
           return;
         } catch (err) {
-          signal?.throwIfAborted();
+          signal.throwIfAborted();
           if (err instanceof MessageTooLargeError && this.transport === "auto") break;
           if (err instanceof UpgradeError) {
             if (err.status === 401 && attempt === 0) {
               await refreshAfterUnauthorized(token);
               continue;
             }
-            if (this.transport === "auto" && err.status !== 401) break;
+            if (this.transport === "auto" && err.status !== 401 && err.status !== 429 && err.status !== 503) break;
             if (err.status) {
               const status = err.status >= 400 && err.status <= 599 ? err.status : 502;
-              throw new ChatGPTOAuthUpstreamError(status, err.message);
+              throw upstreamEventError(status, err.message, err.retryAfter);
             }
           }
           if (err instanceof ChatGPTOAuthError) throw err;
@@ -2152,7 +2296,12 @@ export class ChatGPTOAuthProvider {
         }
       }
     }
-    yield* this.postSSE("/responses", payload, extraHeaders, accountId, key, signal);
+    for await (const event of this.postSSE("/responses", payload, requestHeaders, accountId, key, signal)) {
+      signal.throwIfAborted();
+      if (!validateResponseEvent(event)) continue;
+      throwIfResponseFailed(event);
+      yield event;
+    }
   }
 
   private async *postSSE(
@@ -2171,7 +2320,7 @@ export class ChatGPTOAuthProvider {
       requireExpectedAccount(token, expectedAccountId);
       const headers = this.getHeaders(token, clientVersion);
       headers.Accept = "text/event-stream";
-      Object.assign(headers, codexSessionHeaders(payload), extraHeaders);
+      Object.assign(headers, extraHeaders);
       if (isResponsesLitePayload(payload)) {
         headers[LITE_HEADER_NAME] = LITE_HEADER_VALUE;
       }
@@ -2195,12 +2344,13 @@ export class ChatGPTOAuthProvider {
           method: "POST",
           redirect: "manual",
           headers,
-          body: JSON.stringify(payload),
+          body: stringifyJson(payload),
           signal: requestAbort.controller.signal,
         });
       } catch (err) {
         clearHeaderTimeout();
         requestAbort.dispose();
+        callerSignal?.throwIfAborted();
         throw new ChatGPTOAuthUnavailableError(
           `ChatGPT OAuth request failed: ${redactText(String(err), ...tokenValues)}`,
         );
@@ -2210,7 +2360,7 @@ export class ChatGPTOAuthProvider {
       if (!response.ok) {
         if (response.status === 401 && attempt === 0) {
           try {
-            await cancelResponseBody(response, tokenValues, "request");
+            await cancelResponseBody(response, tokenValues, "request", callerSignal);
           } finally {
             requestAbort.dispose();
           }
@@ -2225,6 +2375,7 @@ export class ChatGPTOAuthProvider {
         const redacted = await readRedactedResponseBody(response, tokenValues);
         clearErrorBodyTimeout();
         requestAbort.dispose();
+        callerSignal?.throwIfAborted();
         throw new ChatGPTOAuthUpstreamError(
           response.status,
           `ChatGPT OAuth request failed: HTTP ${response.status}: ${redacted}`,
@@ -2242,68 +2393,74 @@ export class ChatGPTOAuthProvider {
         throw new ChatGPTOAuthProtocolError("ChatGPT OAuth streaming response has no body");
       }
       const reader = response.body.getReader();
-      const decoder = new TextDecoder("utf-8", { fatal: true });
-      let buffer = "";
+      const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      const pending: Uint8Array[] = [];
+      let skipLeadingLF = false;
       const block: string[] = [];
+      let firstLine = true;
       let reachedEof = false;
       let streamFailure: unknown;
+      let closing: ReturnType<typeof closeSseReader> | undefined;
+      const close = () => closing ??= closeSseReader(reader, reachedEof, callerSignal);
+      callerSignal?.addEventListener("abort", close, { once: true });
 
       try {
-        while (true) {
-          const { done, value } = await readWithIdleTimeout(
-            reader,
-            requestAbort.controller,
-            this.timeout,
-          );
-          if (done) {
-            reachedEof = true;
+        callerSignal?.throwIfAborted();
+        while (!reachedEof) {
+          const { done, value } = await readWithIdleTimeout(reader, requestAbort.controller, this.timeout);
+          callerSignal?.throwIfAborted();
+          reachedEof = done;
+          // EOF terminates both the last line and any open event block.
+          const chunk = done ? Uint8Array.of(0x0a) : value;
+          let start = 0;
+          while (start < chunk.length) {
+            if (skipLeadingLF) {
+              skipLeadingLF = false;
+              if (!done && chunk[start] === 0x0a) {
+                start++;
+                continue;
+              }
+            }
+            let end = start;
+            while (end < chunk.length && chunk[end] !== 0x0a && chunk[end] !== 0x0d) end++;
+            let bytes = chunk.subarray(start, end);
+            if (end === chunk.length) {
+              pending.push(bytes);
+              break;
+            }
+            skipLeadingLF = chunk[end] === 0x0d;
+            start = end + 1;
+            if (pending.length) {
+              pending.push(bytes);
+              bytes = Buffer.concat(pending);
+              pending.length = 0;
+            }
+            let line: string;
             try {
-              buffer += decoder.decode();
+              line = decoder.decode(bytes);
             } catch (err) {
               throw new ChatGPTOAuthProtocolError(
                 `ChatGPT OAuth SSE stream is not valid UTF-8: ${String(err)}`,
               );
             }
-            if (buffer.length > 0) {
-              for (const rawLine of buffer.split("\n")) {
-                const line = rawLine.replace(/\r$/, "");
-                if (line === "") {
-                  const event = decodeSSEBlock(block);
-                  block.length = 0;
-                  if (event) yield redactSSEEvent(event, tokenValues);
-                } else {
-                  block.push(line);
-                }
-              }
+            if (firstLine) {
+              line = line.replace(/^\uFEFF/, "");
+              firstLine = false;
             }
-            if (block.length) {
-              const event = decodeSSEBlock(block);
-              if (event) yield redactSSEEvent(event, tokenValues);
-            }
-            return;
-          }
-          try {
-            buffer += decoder.decode(value, { stream: true });
-          } catch (err) {
-            throw new ChatGPTOAuthProtocolError(
-              `ChatGPT OAuth SSE stream is not valid UTF-8: ${String(err)}`,
-            );
-          }
-          const lines = buffer.split("\n");
-          buffer = lines.pop()!;
-          for (const rawLine of lines) {
-            const line = rawLine.replace(/\r$/, "");
-            if (line === "") {
+            if (line) block.push(line);
+            if (!line || done) {
               const event = decodeSSEBlock(block);
               block.length = 0;
-              if (event) yield redactSSEEvent(event, tokenValues);
-              continue;
+              if (event) {
+                yield redactSSEEvent(event, tokenValues);
+                callerSignal?.throwIfAborted();
+              }
             }
-            block.push(line);
           }
         }
       } catch (err) {
         streamFailure = err;
+        callerSignal?.throwIfAborted();
         if (err instanceof ChatGPTOAuthProtocolError) {
           throw new ChatGPTOAuthProtocolError(
             redactText(err.message, ...tokenValues),
@@ -2314,31 +2471,48 @@ export class ChatGPTOAuthProvider {
           `ChatGPT OAuth request failed: ${redactText(String(err), ...tokenValues)}`,
         );
       } finally {
-        if (!reachedEof) {
-          try {
-            await reader.cancel();
-          } catch (err) {
-            if (streamFailure === undefined) {
-              throw new ChatGPTOAuthUnavailableError(
-                `ChatGPT OAuth stream cancellation failed: ${redactText(String(err), ...tokenValues)}`,
-              );
-            }
-          }
-        }
-        try {
-          reader.releaseLock();
-        } catch (err) {
-          if (streamFailure === undefined) {
-            throw new ChatGPTOAuthUnavailableError(
-              `ChatGPT OAuth stream reader release failed: ${redactText(String(err), ...tokenValues)}`,
-            );
-          }
-        }
+        callerSignal?.removeEventListener("abort", close);
+        const failure = await close();
         requestAbort.dispose();
+        if (failure && streamFailure === undefined) {
+          throw new ChatGPTOAuthProtocolError(
+            `ChatGPT OAuth stream ${failure.operation} failed: ${redactText(String(failure.error), ...tokenValues)}`,
+          );
+        }
       }
       return;
     }
   }
+}
+
+function responseFailure(event: Record<string, unknown>) {
+  if (event.type === "response.incomplete") {
+    throw new ChatGPTOAuthUpstreamError(502, responseFailureMessage(event, "incomplete"));
+  }
+  if (event.type !== "error" && event.type !== "response.failed") return;
+  const response = isRecordValue(event.response) ? event.response : {};
+  const eventError = isRecordValue(event.error) ? event.error : {};
+  const responseError = isRecordValue(response.error) ? response.error : {};
+  const statuses = [
+    event.status, event.status_code, eventError.status, eventError.status_code,
+    responseError.status, responseError.status_code,
+    typeof response.status === "number" ? response.status : undefined, response.status_code,
+  ];
+  const code = statuses.find(status => status != null);
+  return {
+    details: [eventError, responseError],
+    protectedStatus: statuses.some(status => status === 401 || status === 429
+      || (isNonNegativeSafeInteger(status) && status >= 500)),
+    status: isNonNegativeSafeInteger(code) && code >= 400 && code <= 599 ? code : undefined,
+    message: responseFailureMessage(event, event.type === "error" ? "error" : "failed"),
+    retryAfter: wsHeader(eventError.headers, "retry-after") ?? wsHeader(responseError.headers, "retry-after")
+      ?? wsHeader(response.headers, "retry-after") ?? wsHeader(event.headers, "retry-after"),
+  };
+}
+
+function throwIfResponseFailed(event: Record<string, unknown>): void {
+  const failure = responseFailure(event);
+  if (failure) throw upstreamEventError(failure.status ?? 502, failure.message, failure.retryAfter);
 }
 
 function redactSSEEvent(
@@ -2385,10 +2559,10 @@ async function cancelResponseBody(
   response: globalThis.Response,
   tokenValues: (string | null | undefined)[],
   context: "catalog" | "request",
+  signal?: AbortSignal,
 ): Promise<void> {
-  if (response.body == null) return;
   try {
-    await response.body.cancel();
+    await response.body?.cancel();
   } catch (err) {
     const detail = redactText(String(err), ...tokenValues);
     if (context === "catalog") {
@@ -2399,6 +2573,8 @@ async function cancelResponseBody(
     throw new ChatGPTOAuthUnavailableError(
       `ChatGPT OAuth response cancellation failed: ${detail}`,
     );
+  } finally {
+    signal?.throwIfAborted();
   }
 }
 
@@ -2445,6 +2621,16 @@ function normalizeBaseUrl(value: string): string {
   return value.replace(/\/+$/, "");
 }
 
+function sessionIdentifier(value: unknown, field: string): string {
+  if (typeof value !== "string" || !/[^ ]/.test(value)) {
+    throw new ChatGPTOAuthInvalidRequestError(`${field} must be a non-empty string when provided`);
+  }
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new ChatGPTOAuthInvalidRequestError(`${field} must not contain control characters`);
+  }
+  return value;
+}
+
 function normalizeClientMetadata(
   value: Record<string, unknown> | undefined,
 ): Record<string, string> | undefined {
@@ -2455,25 +2641,13 @@ function normalizeClientMetadata(
     );
   }
   for (const [field, fieldValue] of Object.entries(value)) {
-    if (typeof fieldValue !== "string") {
-      throw new ChatGPTOAuthInvalidRequestError(
-        `client_metadata.${field} must be a string`,
-      );
+    if (field === "session_id" || field === "thread_id") {
+      sessionIdentifier(fieldValue, `client_metadata.${field}`);
+    } else if (typeof fieldValue !== "string") {
+      throw new ChatGPTOAuthInvalidRequestError(`client_metadata.${field} must be a string`);
     }
   }
-  for (const field of ["session_id", "thread_id"] as const) {
-    const fieldValue = value[field];
-    if (
-      Object.hasOwn(value, field)
-      && typeof fieldValue === "string"
-      && fieldValue.trim().length === 0
-    ) {
-      throw new ChatGPTOAuthInvalidRequestError(
-        `client_metadata.${field} must be a non-empty string when provided`,
-      );
-    }
-  }
-  return { ...value } as Record<string, string>;
+  return copyJsonObject(value) as Record<string, string>;
 }
 
 function requireExpectedAccount(
@@ -2485,16 +2659,6 @@ function requireExpectedAccount(
       "ChatGPT OAuth account changed after the model catalog snapshot was prepared",
     );
   }
-}
-
-function sessionIdFromClientMetadata(
-  metadata: Record<string, unknown> | undefined,
-): string | undefined {
-  if (metadata == null || !Object.hasOwn(metadata, "session_id")) {
-    return undefined;
-  }
-  const sessionId = metadata.session_id;
-  return sessionId as string;
 }
 
 function rejectUnsupportedStop(stop: string | string[] | undefined): void {
@@ -2514,10 +2678,27 @@ function completedResponseFromEvent(event: Record<string, unknown>): Record<stri
     );
   }
   const responseRecord = response as Record<string, unknown>;
-  if (typeof responseRecord.id !== "string" || responseRecord.id.length === 0) {
+  if (!isTrimmedString(responseRecord.id)) {
     throw new ChatGPTOAuthProtocolError(
-      "response.completed response.id must be a non-empty string",
+      "response.completed response.id must be a non-empty string without surrounding whitespace",
     );
+  }
+  if (responseRecord.object != null && responseRecord.object !== "response") {
+    throw new ChatGPTOAuthProtocolError("response.completed response.object must be 'response' when provided");
+  }
+  if (responseRecord.model != null && !isTrimmedString(responseRecord.model)) {
+    throw new ChatGPTOAuthProtocolError("response.completed response.model must be a non-empty trimmed string");
+  }
+  if (Object.hasOwn(responseRecord, "status") && responseRecord.status !== "completed") {
+    throw new ChatGPTOAuthProtocolError("response.completed response.status must be 'completed' when provided");
+  }
+  for (const field of ["error", "incomplete_details"]) {
+    if (responseRecord[field] != null) {
+      throw new ChatGPTOAuthProtocolError(`response.completed response.${field} must be null when provided`);
+    }
+  }
+  if (responseRecord.output_text != null && typeof responseRecord.output_text !== "string") {
+    throw new ChatGPTOAuthProtocolError("response.completed response.output_text must be a string or null");
   }
   if (
     responseRecord.end_turn !== undefined
@@ -2536,7 +2717,7 @@ export function decodeSSEBlock(
 ): Record<string, unknown> | null {
   const dataLines = lines
     .filter((l) => l.startsWith("data:"))
-    .map((l) => l.slice(5).trim());
+    .map((l) => l.slice(5).replace(/^[ \t\n\r\v\f]+|[ \t\n\r\v\f]+$/g, ""));
   if (!dataLines.length) return null;
   const joined = dataLines.join("\n");
   if (joined === "[DONE]") return null;
@@ -2572,6 +2753,26 @@ function validateResponseEvent(event: Record<string, unknown>): boolean {
   }
   if (!RESPONSE_EVENT_TYPES.has(eventType)) {
     return false;
+  }
+  for (const key of ["sequence_number", "output_index", "content_index", "summary_index", "partial_image_index"]) {
+    if (Object.hasOwn(event, key) && !isNonNegativeSafeInteger(event[key])) {
+      throw new ChatGPTOAuthProtocolError(`${eventType} has invalid ${key}`);
+    }
+  }
+  if (eventType === "response.reasoning_summary_text.done") {
+    if (!isNonBlankString(event.item_id) || typeof event.text !== "string" || !Object.hasOwn(event, "summary_index")) {
+      throw new ChatGPTOAuthProtocolError(
+        "response.reasoning_summary_text.done requires non-blank item_id, string text and integer summary_index",
+      );
+    }
+    return true;
+  }
+  if (event.item_id != null && (typeof event.item_id !== "string" || !event.item_id)) {
+    throw new ChatGPTOAuthProtocolError(`${eventType} item_id must be a non-empty string when provided`);
+  }
+  if ((eventType === "response.in_progress" || eventType === "response.queued")
+    && event.response != null && !isRecordValue(event.response)) {
+    throw new ChatGPTOAuthProtocolError(`${eventType} response must be an object when provided`);
   }
   if (eventType === "response.created") {
     if (!isRecordValue(event.response)) {
@@ -2613,24 +2814,14 @@ function validateResponseEvent(event: Record<string, unknown>): boolean {
         `${eventType} has an unsupported semantic part type`,
       );
     }
-    if (typeof event.part.text !== "string") {
-      throw new ChatGPTOAuthProtocolError(
-        `${eventType} output_text part requires a text string`,
-      );
-    }
-    if (Object.hasOwn(event.part, "annotations") && !Array.isArray(event.part.annotations)) {
-      throw new ChatGPTOAuthProtocolError(
-        `${eventType} output_text annotations must be an array`,
-      );
-    }
-    if (Object.hasOwn(event.part, "logprobs") && !Array.isArray(event.part.logprobs)) {
-      throw new ChatGPTOAuthProtocolError(
-        `${eventType} output_text logprobs must be an array`,
-      );
-    }
+    validateOutputText(event.part, `${eventType} output_text`, ChatGPTOAuthProtocolError);
     return true;
   }
-  if (eventType === "response.output_text.delta") {
+  if ((eventType === "response.output_text.delta" || eventType === "response.output_text.done")
+    && event.logprobs != null && !Array.isArray(event.logprobs)) {
+    throw new ChatGPTOAuthProtocolError(`${eventType} logprobs must be an array when provided`);
+  }
+  if (eventType === "response.output_text.delta" || eventType === "response.function_call_arguments.delta") {
     if (typeof event.delta !== "string") {
       throw new ChatGPTOAuthProtocolError(
         `${eventType} requires a string delta`,
@@ -2638,50 +2829,56 @@ function validateResponseEvent(event: Record<string, unknown>): boolean {
     }
     return true;
   }
+  if (eventType === "response.output_text.done" || eventType === "response.reasoning_text.done") {
+    if (typeof event.text !== "string") {
+      throw new ChatGPTOAuthProtocolError(`${eventType} requires a string text`);
+    }
+    return true;
+  }
+  if (eventType === "response.function_call_arguments.done") {
+    if (event.arguments != null && typeof event.arguments !== "string") {
+      throw new ChatGPTOAuthProtocolError(`${eventType} arguments must be a string when provided`);
+    }
+    if (event.name != null && (typeof event.name !== "string" || !event.name)) {
+      throw new ChatGPTOAuthProtocolError(`${eventType} name must be a non-empty string when provided`);
+    }
+  }
+  if (eventType === "response.image_generation_call.partial_image"
+    && event.partial_image_b64 != null && typeof event.partial_image_b64 !== "string") {
+    throw new ChatGPTOAuthProtocolError(`${eventType} partial_image_b64 must be a string when provided`);
+  }
   if (eventType === "response.reasoning_summary_text.delta") {
-    if (
-      typeof event.delta !== "string"
-      || !Number.isSafeInteger(event.summary_index)
-      || (event.item_id != null && typeof event.item_id !== "string")
-    ) {
+    if (typeof event.delta !== "string" || !Object.hasOwn(event, "summary_index")) {
       throw new ChatGPTOAuthProtocolError(
         "response.reasoning_summary_text.delta requires string delta and integer summary_index",
       );
     }
-    return true;
-  }
-  if (eventType === "response.reasoning_summary_text.done") {
-    if (
-      typeof event.item_id !== "string"
-      || typeof event.text !== "string"
-      || !Number.isSafeInteger(event.summary_index)
-    ) {
-      throw new ChatGPTOAuthProtocolError(
-        "response.reasoning_summary_text.done requires string item_id/text and integer summary_index",
-      );
-    }
-    return true;
-  }
-  if (eventType === "response.reasoning_text.delta") {
-    if (
-      typeof event.delta !== "string"
-      || !Number.isSafeInteger(event.content_index)
-      || (event.item_id != null && typeof event.item_id !== "string")
-    ) {
+  } else if (eventType === "response.reasoning_text.delta") {
+    if (typeof event.delta !== "string" || !Object.hasOwn(event, "content_index")) {
       throw new ChatGPTOAuthProtocolError(
         "response.reasoning_text.delta requires string delta and integer content_index",
       );
     }
-    return true;
-  }
-  if (eventType === "response.reasoning_summary_part.added") {
-    if (
-      !Number.isSafeInteger(event.summary_index)
-      || (event.item_id != null && typeof event.item_id !== "string")
-    ) {
-      throw new ChatGPTOAuthProtocolError(
-        "response.reasoning_summary_part.added requires integer summary_index",
-      );
+  } else if (eventType === "response.reasoning_summary_part.added" || eventType === "response.reasoning_summary_part.done") {
+    if (eventType === "response.reasoning_summary_part.added" && !Object.hasOwn(event, "summary_index")) {
+      throw new ChatGPTOAuthProtocolError("response.reasoning_summary_part.added requires integer summary_index");
+    }
+    if (Object.hasOwn(event, "part")) {
+      validateResponseOutputItem({ type: "reasoning", summary: [event.part] });
+    }
+  } else if (eventType === "response.completed") {
+    const response = completedResponseFromEvent(event);
+    if (Object.hasOwn(response, "output")) {
+      if (!Array.isArray(response.output)) {
+        throw new ChatGPTOAuthProtocolError("response.completed response.output must be an array");
+      }
+      for (const item of response.output) {
+        if (!isRecordValue(item)) throw new ChatGPTOAuthProtocolError("response.output items must be objects");
+        validateResponseOutputItem(item);
+      }
+    }
+    if (response.usage != null && usageFromResponse(response.usage) == null) {
+      throw new ChatGPTOAuthProtocolError("response.completed response.usage is malformed");
     }
   }
   return true;
@@ -2729,13 +2926,17 @@ function validateAddedResponseItem(item: Record<string, unknown>): void {
           `response.output_item.added message content ${index} must be a typed object`,
         );
       }
+      if (rawPart.type === "output_text") {
+        validateOutputText(rawPart, `response.output_item.added message content ${index}`, ChatGPTOAuthProtocolError);
+        continue;
+      }
       const valueField = rawPart.type === "input_image"
         ? "image_url"
         : rawPart.type === "input_audio"
           ? "audio_url"
           : "text";
       if (
-        !["input_text", "input_image", "input_audio", "output_text"].includes(rawPart.type)
+        !["input_text", "input_image", "input_audio"].includes(rawPart.type)
         || typeof rawPart[valueField] !== "string"
       ) {
         throw new ChatGPTOAuthProtocolError(
@@ -2830,17 +3031,16 @@ function validateAddedReasoningParts(
  */
 export function codexSessionHeaders(payload: Record<string, unknown>): Record<string, string> {
   const metadata = isRecordValue(payload.client_metadata) ? payload.client_metadata : undefined;
-  const nonEmpty = (value: unknown): string | undefined =>
-    typeof value === "string" && value.trim().length > 0 ? value : undefined;
-  const sessionId = nonEmpty(metadata?.session_id) ?? nonEmpty(payload.prompt_cache_key);
+  const headerValue = (value: unknown): string | undefined => {
+    if (typeof value !== "string" || !/[^ ]/.test(value)) return undefined;
+    return value.startsWith(" ") || value.endsWith(" ") || /[^\x00-\x7f]/.test(value)
+      ? createHash("sha256").update(`codex-as-api:session-header:${value}`).digest("hex")
+      : value;
+  };
+  const sessionId = headerValue(metadata?.session_id) ?? headerValue(payload.prompt_cache_key);
   if (sessionId == null) return {};
-  const threadId = nonEmpty(metadata?.thread_id) ?? sessionId;
-  if (/[\r\n]/.test(sessionId) || /[\r\n]/.test(threadId)) return {};
+  const threadId = headerValue(metadata?.thread_id) ?? sessionId;
   return { "session-id": sessionId, "thread-id": threadId, "x-client-request-id": threadId };
-}
-
-function isRecordValue(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function splitInstructionsAndInput(
@@ -3054,15 +3254,7 @@ export function messageItem(
   const contentItems: Record<string, unknown>[] = [];
   if (structuredContent != null) {
     for (const part of structuredContent) {
-      validatePromptCacheBreakpointValue(
-        part.prompt_cache_breakpoint,
-        "structured message content",
-      );
-      if (part.prompt_cache_breakpoint != null) {
-        throw new ChatGPTOAuthInvalidRequestError(
-          "prompt_cache_breakpoint is not supported by the private Codex OAuth HTTP transport",
-        );
-      }
+      validatePromptCacheBreakpointValue(part.prompt_cache_breakpoint);
       if (part.type === "text") {
         const item: Record<string, unknown> = { type: typ, text: part.text };
         contentItems.push(item);
@@ -3092,11 +3284,35 @@ export function messageItem(
   };
 }
 
+function replayReasoning(
+  item: Record<string, unknown>,
+  targetModel?: string,
+  verifiedSources?: ReadonlyMap<string, string>,
+): boolean {
+  const { model, encrypted_content } = item;
+  if (!encrypted_content || !targetModel) return true;
+  const source = verifiedSources?.get(encrypted_content as string) ?? (model as string | undefined);
+  return source === undefined || isReasoningModelCompatible(source, targetModel);
+}
+
 export function normalizeNativeResponsesInput(
   input: unknown,
   targetModel?: string,
   allowEmpty = false,
 ): Record<string, unknown>[] {
+  return wireInput(nativeReplayItems(input, allowEmpty), targetModel);
+}
+
+function wireInput(
+  items: Record<string, unknown>[],
+  targetModel?: string,
+  verifiedSources?: ReadonlyMap<string, string>,
+): Record<string, unknown>[] {
+  return items.filter(item => item.type !== "reasoning" || replayReasoning(item, targetModel, verifiedSources))
+    .map(wireResponseItem);
+}
+
+function nativeReplayItems(input: unknown, allowEmpty: boolean): Record<string, unknown>[] {
   if (typeof input === "string") {
     return [
       {
@@ -3117,16 +3333,26 @@ export function normalizeNativeResponsesInput(
     if (!isRecordValue(rawItem)) {
       throw new ChatGPTOAuthInvalidRequestError(`input item ${index} must be an object`);
     }
-    const itemType =
-      typeof rawItem.type === "string"
-        ? rawItem.type
-        : typeof rawItem.role === "string"
-          ? "message"
-          : undefined;
-    if (!itemType) {
+    const itemType = rawItem.type === undefined && typeof rawItem.role === "string" ? "message" : rawItem.type;
+    if (typeof itemType !== "string" || !itemType) {
       throw new ChatGPTOAuthInvalidRequestError(
         `input item ${index} requires a string type or role`,
       );
+    }
+    // Validate replay against the same output contract, not the lossy chat projection.
+    try {
+      if (["web_search_call", "function_call", "image_generation_call", "reasoning"].includes(itemType)) {
+        validateResponseOutputItem(rawItem);
+        items.push(copyJsonObject(rawItem));
+        continue;
+      } else if (itemType === "message" || itemType === "function_call_output") {
+        validateResponseItemOptionalFields(rawItem, itemType);
+      }
+    } catch (err) {
+      if (err instanceof ChatGPTOAuthProtocolError) {
+        throw new ChatGPTOAuthInvalidRequestError(`input item ${index} is invalid: ${err.message}`);
+      }
+      throw err;
     }
     if (itemType === "message") {
       const rawRole = rawItem.role;
@@ -3145,62 +3371,15 @@ export function normalizeNativeResponsesInput(
       if (typeof rawContent === "string") {
         contentParts = [{ type: defaultTextType, text: rawContent }];
       } else if (Array.isArray(rawContent)) {
-        contentParts = rawContent.map((part, partIndex) => {
-          if (!isRecordValue(part)) {
-            throw new ChatGPTOAuthInvalidRequestError(
-              `input message item ${index} content item ${partIndex} must be an object`,
-            );
-          }
-          if (part.type === "text" && typeof part.text === "string") {
-            return { ...part, type: defaultTextType };
-          }
-          return { ...part };
-        });
-        validateMessageContentItems(contentParts, "input", index);
+        validateMessageContentItems(rawContent, "input", index, defaultTextType);
+        contentParts = rawContent.map(part =>
+          copyJsonObject(part, part.type === "text" ? { type: defaultTextType } : undefined));
       } else {
         throw new ChatGPTOAuthInvalidRequestError(
           `input message item ${index} content must be a string or an array`,
         );
       }
-      const normalizedMessage: Record<string, unknown> = {
-        type: "message",
-        role,
-        content: contentParts,
-      };
-      if (typeof rawItem.id === "string" && rawItem.id.length > 0) {
-        normalizedMessage.id = rawItem.id;
-      }
-      if (typeof rawItem.status === "string" && rawItem.status.length > 0) {
-        normalizedMessage.status = rawItem.status;
-      }
-      items.push(normalizedMessage);
-      continue;
-    }
-    if (itemType === "function_call") {
-      if (
-        typeof rawItem.call_id !== "string"
-        || rawItem.call_id.length === 0
-        || typeof rawItem.name !== "string"
-        || rawItem.name.length === 0
-        || typeof rawItem.arguments !== "string"
-      ) {
-        throw new ChatGPTOAuthInvalidRequestError(
-          `input function_call item ${index} requires non-empty string call_id/name and string arguments`,
-        );
-      }
-      const callItem: Record<string, unknown> = {
-        type: "function_call",
-        call_id: rawItem.call_id,
-        name: rawItem.name,
-        arguments: rawItem.arguments,
-      };
-      if (typeof rawItem.id === "string" && rawItem.id.length > 0) {
-        callItem.id = rawItem.id;
-      }
-      if (typeof rawItem.status === "string" && rawItem.status.length > 0) {
-        callItem.status = rawItem.status;
-      }
-      items.push(callItem);
+      items.push(copyJsonObject(rawItem, { type: "message", role, content: contentParts }));
       continue;
     }
     if (itemType === "function_call_output") {
@@ -3218,60 +3397,7 @@ export function normalizeNativeResponsesInput(
       if (Array.isArray(output)) {
         validateMessageContentItems(output, "input function_call_output", index);
       }
-      const outItem: Record<string, unknown> = {
-        type: "function_call_output",
-        call_id: rawItem.call_id,
-        output,
-      };
-      if (typeof rawItem.id === "string" && rawItem.id.length > 0) {
-        outItem.id = rawItem.id;
-      }
-      if (typeof rawItem.status === "string" && rawItem.status.length > 0) {
-        outItem.status = rawItem.status;
-      }
-      items.push(outItem);
-      continue;
-    }
-    if (itemType === "reasoning") {
-      const itemModel = rawItem.model;
-      if (itemModel !== undefined) {
-        if (
-          typeof itemModel !== "string"
-          || itemModel.length === 0
-          || itemModel.trim() !== itemModel
-        ) {
-          throw new ChatGPTOAuthInvalidRequestError(
-            `input reasoning item ${index} model must be a non-empty trimmed string`,
-          );
-        }
-      }
-      const { model: _ignoredModel, ...restItem } = rawItem;
-      if (typeof restItem.encrypted_content === "string" && restItem.encrypted_content.length > 0) {
-        const validated = validateReplayableReasoningItem({
-          type: "reasoning",
-          ...restItem,
-        });
-        if (
-          typeof itemModel === "string"
-          && typeof targetModel === "string"
-          && targetModel.length > 0
-          && !isReasoningModelCompatible(itemModel, targetModel)
-        ) {
-          continue;
-        }
-        items.push({
-          type: "reasoning",
-          ...(validated.id !== undefined ? { id: validated.id } : {}),
-          encrypted_content: validated.encrypted_content,
-          summary: validated.summary.map((part) => ({
-            type: "summary_text",
-            text: part.text,
-          })),
-        });
-        continue;
-      }
-      validateCompactedHistoryItem({ ...restItem, type: "reasoning" }, "input", index);
-      items.push({ ...restItem, type: "reasoning" });
+      items.push(copyJsonObject(rawItem));
       continue;
     }
     if (
@@ -3281,7 +3407,7 @@ export function normalizeNativeResponsesInput(
       || itemType === "agent_message"
     ) {
       validateCompactedHistoryItem(rawItem, "input", index);
-      items.push({ ...rawItem });
+      items.push(copyJsonObject(rawItem));
       continue;
     }
     throw new ChatGPTOAuthInvalidRequestError(
@@ -3314,7 +3440,7 @@ export function normalizeNativeResponsesTools(
       }
       const fnSource = isRecordValue(rawTool.function) ? rawTool.function : rawTool;
       const name = fnSource.name;
-      if (typeof name !== "string" || name.trim().length === 0) {
+      if (!isNonBlankString(name)) {
         throw new ChatGPTOAuthInvalidRequestError(
           `tools[${index}] function requires a non-empty string name`,
         );
@@ -3380,7 +3506,7 @@ export function normalizeNativeResponsesTools(
       return out;
     }
     if (toolType === "image_generation") {
-      return { ...rawTool, type: "image_generation" };
+      return copyJsonObject(rawTool);
     }
     throw new ChatGPTOAuthInvalidRequestError(
       `tools[${index}] has unsupported type ${JSON.stringify(toolType)}`,
@@ -3487,7 +3613,7 @@ function finalizeResponsesPayload(
     if (!include.includes("reasoning.encrypted_content")) {
       include.push("reasoning.encrypted_content");
     }
-    payload.include = include;
+    payload.include = include.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
   }
   if (opts.endpoint === "compact") {
     delete payload.include;
@@ -3530,6 +3656,9 @@ function finalizeResponsesPayload(
     throw new ChatGPTOAuthProtocolError("internal Responses input must be an array");
   }
   const input = payload.input;
+  if (input.some(item => item.type === "image_generation_call")) {
+    throw new ChatGPTOAuthInvalidRequestError("Responses Lite cannot replay image_generation_call");
+  }
   const developerItems: Record<string, unknown>[] = [
     { type: "additional_tools", role: "developer", tools: opts.tools },
   ];
@@ -3606,10 +3735,11 @@ function responseInputImageParts(
   if (!Array.isArray(payload.input)) return [];
   const images: Record<string, unknown>[] = [];
   for (const item of payload.input) {
-    if (!isRecordValue(item) || item.type !== "message" || !Array.isArray(item.content)) {
-      continue;
-    }
-    for (const part of item.content) {
+    if (!isRecordValue(item)) continue;
+    const parts = item.type === "message" ? item.content
+      : item.type === "function_call_output" ? item.output : undefined;
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
       if (isRecordValue(part) && part.type === "input_image") images.push(part);
     }
   }
@@ -3890,30 +4020,33 @@ function validateMessageContentItems(
   content: unknown[],
   source: string,
   index: number,
-): void {
-  for (const [contentIndex, contentItem] of content.entries()) {
-    if (typeof contentItem !== "object" || contentItem === null || Array.isArray(contentItem)) {
+  defaultTextType?: string,
+): asserts content is Record<string, unknown>[] {
+  for (const [contentIndex, part] of content.entries()) {
+    if (!isRecordValue(part)) {
       throw new ChatGPTOAuthInvalidRequestError(
         `${source} message item ${index} content item ${contentIndex} must be an object`,
       );
     }
-    const part = contentItem as Record<string, unknown>;
-    if (part.type === "input_text" || part.type === "output_text") {
+    const type = part.type === "text" ? defaultTextType : part.type;
+    if (type === "output_text") {
+      validateOutputText(
+        part, `${source} message item ${index} content item ${contentIndex}`, ChatGPTOAuthInvalidRequestError,
+      );
+      continue;
+    }
+    if (type === "input_text") {
       if (typeof part.text !== "string") {
         throw new ChatGPTOAuthInvalidRequestError(
           `${source} message item ${index} content item ${contentIndex} must have string text`,
         );
       }
-      validatePromptCacheBreakpointValue(
-        part.prompt_cache_breakpoint,
-        `${source} message item ${index} content item ${contentIndex}`,
-      );
       continue;
     }
     if (part.type === "input_image") {
-      if (typeof part.image_url !== "string") {
+      if (!isNonBlankString(part.image_url)) {
         throw new ChatGPTOAuthInvalidRequestError(
-          `${source} message item ${index} content item ${contentIndex} must have string image_url`,
+          `${source} message item ${index} content item ${contentIndex} must have non-empty string image_url`,
         );
       }
       if (
@@ -3927,16 +4060,12 @@ function validateMessageContentItems(
           `${source} message item ${index} content item ${contentIndex} has invalid detail`,
         );
       }
-      validatePromptCacheBreakpointValue(
-        part.prompt_cache_breakpoint,
-        `${source} message item ${index} content item ${contentIndex}`,
-      );
       continue;
     }
     if (part.type === "input_audio") {
-      if (typeof part.audio_url !== "string") {
+      if (!isNonBlankString(part.audio_url)) {
         throw new ChatGPTOAuthInvalidRequestError(
-          `${source} message item ${index} content item ${contentIndex} must have string audio_url`,
+          `${source} message item ${index} content item ${contentIndex} must have non-empty string audio_url`,
         );
       }
       continue;
@@ -3948,11 +4077,10 @@ function validateMessageContentItems(
 }
 
 function validatePromptCacheBreakpointValue(
-  value: unknown,
-  _source: string,
+  value: unknown, ErrorType: new (message: string) => Error = ChatGPTOAuthInvalidRequestError,
 ): void {
   if (value == null) return;
-  throw new ChatGPTOAuthInvalidRequestError(
+  throw new ErrorType(
     "prompt_cache_breakpoint is not supported by the private Codex OAuth HTTP transport",
   );
 }
@@ -4356,25 +4484,16 @@ function validatePromptCacheBreakpoints(
 ): void {
   if (!Array.isArray(payload.input)) return;
   for (const item of payload.input) {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
-    const record = item as Record<string, unknown>;
-    if (record.prompt_cache_breakpoint != null) {
-      throw new ChatGPTOAuthInvalidRequestError(
-        "prompt_cache_breakpoint is not supported by the private Codex OAuth HTTP transport",
-      );
-    }
-    if (!Array.isArray(record.content)) continue;
-    for (const contentItem of record.content) {
-      if (
-        typeof contentItem === "object"
-        && contentItem !== null
-        && !Array.isArray(contentItem)
-        && (contentItem as Record<string, unknown>).prompt_cache_breakpoint != null
-      ) {
-        throw new ChatGPTOAuthInvalidRequestError(
-          "prompt_cache_breakpoint is not supported by the private Codex OAuth HTTP transport",
-        );
-      }
+    if (isRecordValue(item)) validateItemBreakpoints(item, ChatGPTOAuthInvalidRequestError);
+  }
+}
+
+function validateItemBreakpoints(item: Record<string, unknown>, ErrorType: new (message: string) => Error): void {
+  validatePromptCacheBreakpointValue(item.prompt_cache_breakpoint, ErrorType);
+  for (const parts of [item.content, item.summary, item.output]) {
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
+      if (isRecordValue(part)) validatePromptCacheBreakpointValue(part.prompt_cache_breakpoint, ErrorType);
     }
   }
 }
@@ -4403,10 +4522,20 @@ function validateAssistantMessageOutputItem(item: Record<string, unknown>): void
         `message output item content ${index} has an unsupported type`,
       );
     }
-    if (typeof contentPart.text !== "string") {
-      throw new ChatGPTOAuthProtocolError(
-        `message output item content ${index} text must be a string`,
-      );
+    validateOutputText(contentPart, `message output item content ${index}`, ChatGPTOAuthProtocolError);
+  }
+}
+
+function validateOutputText(
+  part: Record<string, unknown>, path: string, ErrorType: new (message: string) => Error,
+): void {
+  if (typeof part.text !== "string") throw new ErrorType(`${path} text must be a string`);
+  if (Object.hasOwn(part, "prompt_cache_breakpoint")) {
+    throw new ErrorType(`${path} cannot contain prompt_cache_breakpoint`);
+  }
+  for (const field of ["annotations", "logprobs"]) {
+    if (part[field] != null && !Array.isArray(part[field])) {
+      throw new ErrorType(`${path}.${field} must be an array or null`);
     }
   }
 }
@@ -4456,6 +4585,7 @@ function validateResponseItemOptionalFields(
   item: Record<string, unknown>,
   itemType: string,
 ): void {
+  validateItemBreakpoints(item, ChatGPTOAuthProtocolError);
   if (item.id != null && typeof item.id !== "string") {
     throw new ChatGPTOAuthProtocolError(`${itemType} id must be a string or null`);
   }
@@ -4488,6 +4618,10 @@ function validateResponseItemOptionalFields(
     }
   };
 
+  if ((itemType === "message" || itemType === "function_call_output") && item.status != null
+    && item.status !== "in_progress" && item.status !== "completed" && item.status !== "incomplete") {
+    throw new ChatGPTOAuthProtocolError(`${itemType} status must be in_progress, completed, incomplete, or null`);
+  }
   if (itemType === "message") {
     if (item.phase != null && item.phase !== "commentary" && item.phase !== "final_answer") {
       throw new ChatGPTOAuthProtocolError(
@@ -4500,8 +4634,13 @@ function validateResponseItemOptionalFields(
         "reasoning id must be a non-empty string when provided",
       );
     }
+    if (Object.hasOwn(item, "model") && !isTrimmedString(item.model)) {
+      throw new ChatGPTOAuthProtocolError("reasoning model must be a non-empty trimmed string");
+    }
+    requireNullableString("status");
     requireNullableString("encrypted_content");
   } else if (itemType === "function_call") {
+    requireNullableString("status");
     requireNullableString("namespace");
     if (
       item.encrypted_function_args != null
@@ -4519,17 +4658,6 @@ function validateResponseItemOptionalFields(
   }
 }
 
-function validateChatResponseItem(
-  item: Record<string, unknown>,
-): void {
-  validateResponseOutputItem(item);
-  if (item.type === "image_generation_call") {
-    throw new ChatGPTOAuthProtocolError(
-      "chat response contains an unsupported output item",
-    );
-  }
-}
-
 export function toolCallFromResponseItem(
   item: Record<string, unknown>,
 ): ToolCall | null {
@@ -4540,8 +4668,8 @@ export function toolCallFromResponseItem(
   }
   if (item.type !== "function_call") return null;
   const name = item.name;
-  if (typeof name !== "string") {
-    throw new ChatGPTOAuthProtocolError(`${String(item.type)} must contain a string name`);
+  if (typeof name !== "string" || !name) {
+    throw new ChatGPTOAuthProtocolError("function_call must contain a non-empty string name");
   }
   const argumentField = "arguments";
   const rawArgs = item[argumentField];
@@ -4550,8 +4678,8 @@ export function toolCallFromResponseItem(
       `${String(item.type)} ${argumentField} must be a string`,
     );
   }
-  if (typeof item.call_id !== "string") {
-    throw new ChatGPTOAuthProtocolError(`${String(item.type)} must contain a string call_id`);
+  if (typeof item.call_id !== "string" || !item.call_id) {
+    throw new ChatGPTOAuthProtocolError("function_call must contain a non-empty string call_id");
   }
   return { id: item.call_id, name, arguments: rawArgs };
 }

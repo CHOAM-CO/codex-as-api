@@ -45,7 +45,7 @@ pub enum AuthError {
     RefreshUpstreamHttp {
         status: u16,
         message: String,
-        retry_after: Option<reqwest::header::HeaderValue>,
+        retry_after: Option<RetryAfter>,
     },
     #[error("{0}")]
     RefreshTransport(String),
@@ -75,6 +75,29 @@ pub struct ChatGPTTokenData {
     pub access_expires_at: Option<DateTime<Utc>>,
     // A fresh login gets a new owner even when the provider returns identical tokens.
     pub login_generation: Option<String>,
+}
+
+fn is_valid_retry_after(value: &str) -> bool {
+    const HTTP_DATE: &str = "%a, %d %b %Y %H:%M:%S GMT";
+    (!value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()))
+        || (value.len() == 29
+            && (!value.ends_with(":60 GMT") || value.ends_with("23:59:60 GMT"))
+            && chrono::NaiveDateTime::parse_from_str(value, HTTP_DATE)
+                .is_ok_and(|date| date.format(HTTP_DATE).to_string() == value))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct RetryAfter(String);
+
+impl RetryAfter {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let value = value.trim_matches([' ', '\t']);
+        is_valid_retry_after(value).then(|| Self(value.to_owned()))
+    }
+
+    pub(crate) fn from_headers(headers: &reqwest::header::HeaderMap) -> Option<Self> {
+        Self::parse(headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?)
+    }
 }
 
 fn is_ascii_visible_token(value: &str) -> bool {
@@ -1203,10 +1226,7 @@ fn refresh_from_observed(
         }
         return Err(AuthError::RefreshUpstreamHttp {
             status: status.as_u16(),
-            retry_after: response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .cloned(),
+            retry_after: RetryAfter::from_headers(response.headers()),
             message: format!(
                 "ChatGPT OAuth token refresh failed: HTTP {}",
                 status.as_u16()

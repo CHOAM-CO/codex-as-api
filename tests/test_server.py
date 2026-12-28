@@ -1,22 +1,34 @@
 from __future__ import annotations
 
+import asyncio
+import gc
 import hashlib
+import http.client
+import io
 import json
 import queue
+import socket
+import struct
+import sys
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 import pytest
+import uvicorn
 
 from codex_as_api import __version__
 from codex_as_api.auth import (
     ChatGPTOAuthCatalogUnavailableError,
+    ChatGPTOAuthError,
+    ChatGPTOAuthInvalidRequestError,
     ChatGPTOAuthMissingError,
     ChatGPTOAuthUpstreamError,
     redact_text,
@@ -53,6 +65,7 @@ class RecordingBackend(NamedTuple):
     compact_output: list[dict[str, Any]]
     catalog_etag: list[str]
     response_etag: list[str]
+    response_output: list[dict[str, Any]]
 
 
 @pytest.fixture()
@@ -77,6 +90,10 @@ def recording_backend(model_catalog_document) -> Iterator[RecordingBackend]:
     ]
     catalog_etag = ['"test-etag"']
     response_etag = ['"test-etag"']
+    response_ids = count(1)
+    response_output = [
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "backend-ok"}]}
+    ]
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
@@ -133,21 +150,14 @@ def recording_backend(model_catalog_document) -> Iterator[RecordingBackend]:
                     }
                 ]
                 if has_image_generation
-                else [
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": "backend-ok"}],
-                    }
-                ]
+                else response_output
             )
             events = [
                 *({"type": "response.output_item.done", "item": item} for item in output),
                 {
                     "type": "response.completed",
                     "response": {
-                        "id": "resp-local",
-                        "output": [],
+                        "id": f"resp-local-{next(response_ids)}",
                         "end_turn": True,
                         "usage": {
                             "input_tokens": 3,
@@ -185,6 +195,7 @@ def recording_backend(model_catalog_document) -> Iterator[RecordingBackend]:
             compact_output=compact_output,
             catalog_etag=catalog_etag,
             response_etag=response_etag,
+            response_output=response_output,
         )
     finally:
         httpd.shutdown()
@@ -2360,13 +2371,9 @@ def test_streaming_previous_response_is_resolved_once_before_headers(
     original_resolve = provider._response_chains.resolve  # noqa: SLF001
     resolved_ids: list[str] = []
 
-    def resolve_once(value: str, *, account_id: str, current_comp_hash: str | None = None):
+    def resolve_once(value: str, **kwargs):
         resolved_ids.append(value)
-        return original_resolve(
-            value,
-            account_id=account_id,
-            current_comp_hash=current_comp_hash,
-        )
+        return original_resolve(value, **kwargs)
 
     monkeypatch.setattr(provider._response_chains, "resolve", resolve_once)  # noqa: SLF001
     streamed = client.post(
@@ -6381,6 +6388,36 @@ def test_anthropic_stream_preflight_returns_json_error_before_upstream_request(
     assert recording_backend.requests.empty()
 
 
+def test_messages_images_retain_only_reasoning_provenance(client, recording_backend):
+    import codex_as_api.server as server_mod
+
+    provider = server_mod._provider
+    store = provider._response_chains
+    account = provider.get_model_catalog().account_id
+    item = {"type": "reasoning", "id": "rs_1", "encrypted_content": "encrypted",
+            "summary": [{"type": "summary_text", "text": "Inspect"}]}
+    recording_backend.response_output.insert(0, item)
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * (1024 * 1024)}}
+    messages = [{"role": "user", "content": [image]}]
+    body = {"model": "claude-sonnet-4-5", "max_tokens": 256, "messages": messages}
+    first = client.post("/v1/messages", json=body)
+    assert first.status_code == 200
+    content = first.json()["content"]
+    assert content[0]["signature"].startswith("codex-reasoning-v1:")
+    recording_backend.requests.get_nowait()
+    recording_backend.response_output.remove(item)
+    messages.extend([{"role": "assistant", "content": content}, {"role": "user", "content": [image]}])
+    second = client.post("/v1/messages", json={**body, "stream": True})
+    assert "message_stop" in second.text
+    assert item in recording_backend.requests.get_nowait()["body"]["input"]
+    assert store._reasoning[account, "encrypted"].live_chains == 2
+    for response_id in ("resp-local-1", "resp-local-2"):
+        with pytest.raises(ChatGPTOAuthInvalidRequestError, match="unknown"):
+            store.resolve(response_id, account_id=account)
+    assert all(chain.history is None for chain in store._chains.values())
+    assert store._history_bytes == 0
+
+
 def test_anthropic_messages_two_turn_signed_reasoning_roundtrip_and_cross_model_filter(
     client,
     recording_backend: RecordingBackend,
@@ -6893,6 +6930,105 @@ def test_dynamic_npm_version_resolver_updates_models_query_user_agent_and_cold_f
         assert err_resp.headers["content-type"].startswith("application/json")
 
 
+def test_native_responses_media_golden(client, recording_backend: RecordingBackend, model_catalog_document):
+    golden = json.loads((Path(__file__).parent / "fixtures/native-responses-media.json").read_text())
+    media = model_catalog_document["models"][0]
+    media.update(input_modalities=["text", "image", "audio"], use_responses_lite=True, comp_hash="revision-A")
+    catalog = client.get("/v1/models").json()["data"]
+    model = next(entry for entry in catalog if entry["id"] == media["slug"])
+    for key in ("input_modalities", "use_responses_lite", "comp_hash"):
+        assert model[key] == media[key]
+
+    base = {**golden["request"], "model": media["slug"]}
+    result = golden["result"]
+    message = {"type": "message", "role": "user", "content": [result["output"][2]]}
+    unsupported = [{"model": "gpt-5.5", "input": [item]} for item in (result, message)]
+    for patch in [*golden["rejected"], *unsupported]:
+        response = client.post("/v1/responses", json={**base, **patch})
+        assert response.status_code == 400, (patch, response.text)
+        if "truncation" in patch:
+            assert response.json()["error"]["message"] == (
+                "truncation is not supported by the private Codex OAuth transport"
+            )
+    assert recording_backend.requests.empty()
+
+    recording_backend.response_output[:] = golden["output"]
+    full = golden["normalized"]
+    for index, (hints, expected) in enumerate([
+        (golden["hints"], golden["ignored"]),
+        (golden["hints"], golden["ignored"]),
+        (golden["accepted"], None),
+        ({"max_output_tokens": 9007199254740991}, "max_output_tokens"),
+        ({"prompt_cache_retention": "24h"}, "prompt_cache_retention"),
+    ]):
+        request = {**base, "stream": index == 1, **hints}
+        if index == 0:
+            del request["include"]
+        elif index == 1:
+            request["include"] = ["reasoning.encrypted_content"]
+        response = client.post("/v1/responses", json=request)
+        assert response.status_code == 200, response.text
+        assert response.headers.get("x-codex-as-api-ignored-fields") == expected
+        wire = recording_backend.requests.get(timeout=1)
+        for key in ("session-id", "thread-id", "x-client-request-id"):
+            assert wire["headers"][key] == golden["session_header"]
+        assert LITE_HEADER_NAME not in wire["headers"]
+        payload = wire["body"]
+        assert payload["prompt_cache_key"] == base["prompt_cache_key"]
+        assert payload["stream"] is True and payload["store"] is False
+        assert payload["tools"][0]["strict"] is False and payload["tools"][1] == {"type": "web_search"}
+        assert payload["include"] == golden["include"]
+        assert {"max_output_tokens", "prompt_cache_retention", "client_metadata", "previous_response_id"}.isdisjoint(
+            payload
+        )
+        assert payload["input"] == full
+        if index == 0:
+            output = response.json()["output"]
+            assert output == golden["output"]
+            full = [*full, *output, result, message]
+            base["input"] = full
+        elif index == 1:
+            assert "event: response.completed" in response.text
+        elif index == 2:
+            assert response.json()["output"] == golden["output"]
+            assert payload["tool_choice"] == {"type": "web_search"}
+            assert "instructions" not in payload
+    metadata = {"session_id": base["prompt_cache_key"], "thread_id": golden["thread_id"]}
+    response = client.post("/v1/responses", json={**base, "client_metadata": metadata})
+    assert response.status_code == 200, response.text
+    wire = recording_backend.requests.get(timeout=1)
+    assert wire["body"]["client_metadata"] == metadata
+    assert wire["headers"]["session-id"] == golden["session_header"]
+    assert wire["headers"]["thread-id"] == wire["headers"]["x-client-request-id"] == golden["thread_header"]
+    response = client.post("/v1/responses", json={**base, **golden["unicode_session"]})
+    assert response.status_code == 200, response.text
+    wire = recording_backend.requests.get(timeout=1)
+    assert wire["body"]["prompt_cache_key"] == golden["unicode_session"]["prompt_cache_key"]
+    for key, value in golden["unicode_headers"].items():
+        assert wire["headers"][key] == value
+    assert set(golden["unicode_session"]["include"]) <= set(wire["body"]["include"])
+    for choice in golden["function_choices"]:
+        response = client.post("/v1/responses", json={**base, "tool_choice": choice})
+        assert response.status_code == 200, response.text
+        assert recording_backend.requests.get(timeout=1)["body"]["tool_choice"] == golden["function_choices"][0]
+    assert recording_backend.requests.empty()
+
+
+def test_native_response_chain_model_switch_matches_full_replay(client, recording_backend, model_catalog_document):
+    case = json.loads((Path(__file__).parent / "fixtures/native-responses-media.json").read_text())["cross_model"]
+    for model in model_catalog_document["models"]:
+        model["comp_hash"] = "revision-A"
+    recording_backend.response_output[:] = case["output"]
+    first = client.post("/v1/responses", json={"model": case["source"], "input": "first"}).json()
+    prefix = recording_backend.requests.get(timeout=1)["body"]["input"]
+    assert first["output"] == case["output"]
+    recording_backend.response_output.clear()
+    for branch in ({"previous_response_id": first["id"], "input": []}, {"input": [*prefix, *first["output"]]}):
+        response = client.post("/v1/responses", json={"model": case["target"], **branch})
+        assert response.status_code == 200, response.text
+        assert recording_backend.requests.get(timeout=1)["body"]["input"] == [*prefix, *case["expected"]]
+
+
 def test_openai_responses_and_responses_compact_endpoints(
     client,
     recording_backend: RecordingBackend,
@@ -6959,7 +7095,7 @@ def test_openai_responses_parity_headers_nulls_summary_and_stream_error(
             "input": "Turn 1",
             "instructions": None,
             "store": None,
-            "stream_options": None,
+            "truncation": None,
             "reasoning": {"summary": "concise"},
             "subagent": "planner",
             "memgen_request": True,
@@ -6980,7 +7116,7 @@ def test_openai_responses_parity_headers_nulls_summary_and_stream_error(
             "input": [],
             "previous_response_id": first_id,
             "stream": True,
-            "stream_options": {"include_usage": None},
+            "truncation": "disabled",
             "tools": [{"type": "web_search_preview_2025_03_11"}],
         },
     )
@@ -6989,6 +7125,7 @@ def test_openai_responses_parity_headers_nulls_summary_and_stream_error(
     assert req2["headers"]["x-openai-subagent"] == "worker"
     assert req2["headers"]["x-openai-memgen-request"] == "false"
     assert req2["body"]["tools"] == [{"type": "web_search"}]
+    assert "truncation" not in req1["body"] and "truncation" not in req2["body"]
 
     compact = client.post(
         "/v1/responses/compact",
@@ -7032,6 +7169,670 @@ def test_openai_responses_parity_headers_nulls_summary_and_stream_error(
     assert "event: error\n" in failed_stream.text
     assert '"type": "error"' in failed_stream.text
     assert "data: [DONE]" not in failed_stream.text
+
+
+@pytest.mark.parametrize("body", [
+    b'data: {"type":[]}\n\ndata: {"type":"response.completed","response":{"id":"ok"}}\n\n',
+    b'data: {"type":{}}',
+    'data:\u00a0{"type":"response.completed","response":{"id":"ok"}}'.encode(),
+    'data:\ufeff{"type":"response.completed","response":{"id":"ok"}}'.encode(),
+])
+def test_responses_invalid_sse_returns_protocol_error(client, monkeypatch, body):
+    assert client.get("/v1/models").status_code == 200
+    upstream = io.BytesIO(body)
+    upstream.headers = {}
+    monkeypatch.setattr("codex_as_api.provider._urlopen_no_redirect", lambda *_args, **_kwargs: upstream)
+    response = client.post("/v1/responses", json={"model": "gpt-5.5", "input": "test"})
+    assert response.status_code == 502
+    assert response.json()["error"]["type"] == "upstream_protocol_error"
+
+
+async def _responses_asgi(body, disconnect=None, on_send=None, path="/v1/responses"):
+    import codex_as_api.server as server_mod
+
+    scope = {"type": "http", "method": "POST", "path": path, "query_string": b"",
+             "headers": [(b"content-type", b"application/json")]}
+    data = json.dumps(body).encode()
+
+    async def receive():
+        nonlocal data
+        if data:
+            chunk, data = data, b""
+            return {"type": "http.request", "body": chunk}
+        if disconnect is None:
+            await asyncio.Future()
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if on_send:
+            await on_send(message)
+
+    await server_mod.app(scope, receive, send)
+
+
+@pytest.mark.parametrize("event", ["cancel", "disconnect", "drain", "eof"])
+def test_responses_final_send_commits_only_on_normal_eof(client, event):
+    import codex_as_api.server as server_mod
+
+    disconnect = asyncio.Event()
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        elif event == "drain":
+            if message.get("more_body") and not message["body"]:
+                asyncio.get_running_loop().call_soon(disconnect.set)
+        elif message["type"] == "http.response.body" and not message.get("more_body"):
+            if event == "cancel":
+                asyncio.current_task().cancel()
+            else:
+                disconnect.set()
+                if event == "disconnect":
+                    await asyncio.sleep(0)  # Disconnect during send, not after normal EOF.
+
+    request = _responses_asgi({"model": "gpt-5.5", "input": "hello"}, disconnect, on_send=send)
+    if event == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(request)
+    else:
+        asyncio.run(request)
+    assert bool(server_mod._provider._response_chains._chains) == (event == "eof")
+
+
+@pytest.mark.parametrize("path", ["/v1/responses", "/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("failure", ["pipe", "cancel", "disconnect"])
+def test_terminal_send_failure_discards_chain(client, monkeypatch, path, stream, failure):
+    import codex_as_api.server as server_mod
+
+    provider = server_mod._provider
+    account = provider.resolve_model("gpt-5.5")[0].account_id
+    store = provider._response_chains
+    output = [{"type": "reasoning", "encrypted_content": "unseen", "summary": []}]
+    completed = {"id": "late", "output": output, "end_turn": True,
+                 "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+    events = [{"type": "response.output_item.done", "item": output[0]},
+              {"type": "response.completed", "response": completed}]
+    upstream = io.BytesIO(b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events))
+    upstream.headers = {}
+    monkeypatch.setattr("codex_as_api.provider._urlopen_no_redirect", lambda *a, **kw: upstream)
+    body = {"model": "gpt-5.5", "stream": stream}
+    if path != "/v1/messages":
+        parent = [{"type": "reasoning", "encrypted_content": "parent", "summary": []}]
+        store.commit("A", [], parent, account_id=account, request_model="gpt-5.5")
+        body["previous_response_id"] = "A"
+    if path == "/v1/responses":
+        body["input"] = "hello"
+    else:
+        body.update(messages=[{"role": "user", "content": "hello"}], max_tokens=100)
+    marker = {"/v1/responses": b"response.completed", "/v1/chat/completions": b"[DONE]",
+              "/v1/messages": b"message_stop"}[path]
+
+    reached = False
+    disconnect = asyncio.Event()
+    cancelled = asyncio.Event()
+    cancel = provider._cancel_sse_request
+
+    def on_disconnect(state):
+        cancel(state)
+        cancelled.set()
+
+    monkeypatch.setattr(provider, "_cancel_sse_request", on_disconnect)
+
+    async def fail(message):
+        nonlocal reached
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        elif (not stream and message["body"]) or marker in message["body"]:
+            reached = True
+            if path != "/v1/messages":
+                assert store._reasoning[account, "parent"].in_flight == 1
+            if failure == "disconnect":
+                disconnect.set()
+                await asyncio.wait_for(cancelled.wait(), 1)
+            elif failure == "cancel":
+                provider.cancel_current_requests()
+            else:
+                raise BrokenPipeError("terminal send")
+
+    request = _responses_asgi(body, disconnect, on_send=fail, path=path)
+    if failure == "pipe":
+        with pytest.raises(BrokenPipeError, match="terminal send"):
+            asyncio.run(request)
+    else:
+        asyncio.run(request)
+    assert reached
+    if path != "/v1/messages":
+        assert store._reasoning[account, "parent"].in_flight == 0
+    assert (account, "late") not in store._chains
+    assert (account, "unseen") not in store._reasoning
+
+
+@pytest.mark.parametrize("path", ["/v1/responses", "/v1/chat/completions"])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("item_done", [False, True])
+def test_sse_reader_close_failure_discards_completion(client, monkeypatch, path, stream, item_done):
+    import codex_as_api.server as server_mod
+
+    provider = server_mod._provider
+    snapshot = provider.get_model_catalog()
+    monkeypatch.setattr(provider, "get_model_catalog", lambda: snapshot)
+    store = provider._response_chains
+    body = {"input": "hello"} if path == "/v1/responses" else {"messages": [{"role": "user", "content": "hello"}]}
+    item = {"type": "reasoning", "encrypted_content": "unseen", "summary": []}
+    completed = {"id": "late", "output": [item], "end_turn": True,
+                 "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+    events = [{"type": "response.completed", "response": completed}]
+    if item_done:  # Chat builds its replay output from done items.
+        events.insert(0, {"type": "response.output_item.done", "item": item})
+    close = http.client.HTTPResponse.close
+    unraisable = []
+
+    def fail_open_reader(response):
+        opened = not response.isclosed()
+        close(response)
+        if opened:
+            raise OSError("reader close failed")
+
+    monkeypatch.setattr(sys, "unraisablehook", lambda error: unraisable.append(error.exc_value))
+    monkeypatch.setattr(http.client.HTTPResponse, "close", fail_open_reader)
+    with socket.create_server(("127.0.0.1", 0)) as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.settimeout(3)
+        monkeypatch.setattr(provider, "base_url", f"http://127.0.0.1:{listener.getsockname()[1]}")
+        request = pool.submit(client.post, path, json={**body, "model": "gpt-5.5", "stream": stream})
+        peer, _ = listener.accept()
+        with peer, peer.makefile("rb") as reader:
+            peer.settimeout(2)
+            assert reader.readline().startswith(b"POST /responses ")
+            reader.read(int(http.client.parse_headers(reader)["Content-Length"]))
+            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            peer.sendall(b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events))
+            response = request.result(timeout=3)  # No upstream EOF.
+    gc.collect()
+    assert not unraisable, (response.status_code, list(store._chains), list(store._reasoning))
+    assert not store._chains and not store._reasoning
+    assert response.status_code == (200 if stream and (item_done or path == "/v1/chat/completions") else 502)
+    assert "upstream_error" in response.text and "reader close failed" in response.text
+    assert "response.completed" not in response.text and "[DONE]" not in response.text
+
+
+@pytest.mark.parametrize("path", ["/v1/responses", "/v1/chat/completions"])
+@pytest.mark.parametrize("stream", [True, False])
+def test_cancel_during_delivery_commit_releases_parent_pin(client, recording_backend, monkeypatch, path, stream):
+    import codex_as_api.server as server_mod
+
+    provider = server_mod._provider
+    account = provider.resolve_model("gpt-5.5")[0].account_id
+    store = provider._response_chains
+    parent = {"type": "reasoning", "encrypted_content": "parent", "summary": []}
+    store.commit("A", [], [parent], account_id=account, request_model="gpt-5.5")
+    recording_backend.response_output[:] = [{**parent, "encrypted_content": "unseen"}]
+    entry = store._reasoning[account, "parent"]
+    body = {"input": "hello"} if path == "/v1/responses" else {"messages": [{"role": "user", "content": "hello"}]}
+    body.update(model="gpt-5.5", stream=stream, previous_response_id="A")
+    locked = threading.Event()
+    committing = threading.Event()
+    commit = store.commit
+
+    def entering_commit(*args, **kwargs):
+        committing.set()
+        commit(*args, **kwargs)
+
+    def cancel():
+        with store._lock:
+            locked.set()
+            assert committing.wait(2)
+            provider.cancel_current_requests()
+
+    monkeypatch.setattr(store, "commit", entering_commit)
+
+    async def run():
+        cancellation = None
+
+        async def send(message):
+            nonlocal cancellation
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                assert entry.in_flight == 1
+                cancellation = asyncio.get_running_loop().run_in_executor(None, cancel)
+                assert locked.wait(2)
+
+        task = asyncio.create_task(_responses_asgi(body, on_send=send, path=path))
+        await asyncio.wait({task})
+        await cancellation
+        error = task.exception()
+        assert isinstance(error, ChatGPTOAuthError) and "cancelled" in str(error)
+        gc.collect()  # Keep the completed task and its traceback alive.
+        assert entry.in_flight == 0
+        assert list(store._chains) == [(account, "A")]
+        assert list(store._reasoning) == [(account, "parent")]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("kind", "event"), [
+    ("json", "rst"), ("json", "keep-alive"), ("json", "close"), ("json", "fin"), ("json", "close-fin"),
+    ("sse", "rst"), ("sse", "deferred-rst"), ("sse", "eof-rst"), ("sse", "close-eof-rst"),
+    ("sse", "keep-alive"), ("sse", "close"),
+])
+def test_responses_h11_delivery(client, recording_backend, kind, event):
+    import h11
+
+    stream = kind == "sse"
+    item = {"type": "reasoning", "encrypted_content": "seen", "summary": []}
+    recording_backend.response_output.append(item)
+    body = json.dumps({"model": "gpt-5.5", "input": "hello", "stream": stream}).encode()
+    reset = event.endswith("rst")
+    fin = event.endswith("fin")
+    reached = False
+
+    def reset_peer():
+        nonlocal reached
+        peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        if event == "deferred-rst":
+            asyncio.get_running_loop().call_soon(peer.close)
+        else:
+            peer.close()
+        reached = True
+
+    async def app(scope, receive, send):
+        async def forward(message):
+            nonlocal reached
+            if message["type"] == "http.response.body":
+                more = message.get("more_body", False)
+                if event.endswith("eof-rst") and not more:
+                    # Read the last SSE chunk, but not the HTTP chunk terminator.
+                    data = b""
+                    while b"event: response.completed\n" not in data or not data.endswith(b"\n\n\r\n"):
+                        chunk = peer.recv(4096)
+                        assert chunk
+                        data += chunk
+                    reset_peer()
+                elif event in ("rst", "deferred-rst") and more and not message["body"] and stream:
+                    reset_peer()  # Empty SSE drain.
+                elif event == "rst" and not stream and message["body"]:
+                    reset_peer()  # JSON body write.
+            await send(message)
+            if fin and message.get("body"):
+                response = h11.Connection(h11.CLIENT)
+                while not isinstance(part := response.next_event(), h11.EndOfMessage):
+                    if part is h11.NEED_DATA:
+                        chunk = peer.recv(4096)
+                        assert chunk
+                        response.receive_data(chunk)
+                    elif isinstance(part, h11.Response):
+                        assert part.status_code == 200
+                        assert b"content-length" in dict(part.headers)
+                peer.close()
+                reached = True
+
+        await client.app(scope, receive, forward)
+        server.should_exit = True
+
+    server = uvicorn.Server(uvicorn.Config(app, http="h11", loop="asyncio", lifespan="off", log_level="error"))
+    with socket.create_server(("127.0.0.1", 0)) as listener, socket.create_connection(listener.getsockname()) as peer:
+        peer.settimeout(2)
+        connection = "close" if event.startswith("close") else "keep-alive"
+        peer.sendall(b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                     + f"Connection: {connection}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+        asyncio.run(asyncio.wait_for(server.serve(sockets=[listener]), 5))
+        if not reset and not fin:
+            with peer.makefile("rb") as reader:
+                response = reader.read()
+            assert response.startswith(b"HTTP/1.1 200 OK")
+            if stream:
+                assert response.endswith(b"0\r\n\r\n")
+    assert reached is (reset or fin)
+    recording_backend.requests.get_nowait()
+    recording_backend.response_output.remove(item)
+    # Only a delivered response can override an incompatible reasoning source hint.
+    replay = [{**item, "model": "other"}, {"role": "user", "content": "next"}]
+    assert client.post("/v1/responses", json={"model": "gpt-5.5", "input": replay}).status_code == 200
+    seen = item in recording_backend.requests.get_nowait()["body"]["input"]
+    follow = {"model": "gpt-5.5", "input": "next", "previous_response_id": "resp-local-1"}
+    status = client.post("/v1/responses", json=follow).status_code
+    assert (seen, status) == ((False, 400) if reset else (True, 200))
+
+
+@pytest.mark.parametrize(("stream", "single_frame"), [(True, False), (False, False), (False, True)])
+def test_responses_partial_tcp_read_discards_completion(client, monkeypatch, stream, single_frame):
+    from starlette.routing import request_response
+
+    import codex_as_api.server as server_mod
+
+    provider = server_mod._provider
+    account = provider.resolve_model("gpt-5.5")[0].account_id
+    store = provider._response_chains
+    parent = [{"type": "reasoning", "encrypted_content": "parent", "summary": []}]
+    store.commit("A", [], parent, account_id=account, request_model="gpt-5.5")
+    output = [{"type": "reasoning", "encrypted_content": "unseen",
+               "summary": [{"type": "summary_text", "text": "x" * (8 * 1024 * 1024)}]}]
+    completed = {"type": "response.completed", "response": {"id": "late", "output": output}}
+    upstream = io.BytesIO(f"data: {json.dumps(completed)}\n\n".encode())
+    upstream.headers = {}
+    monkeypatch.setattr("codex_as_api.provider._urlopen_no_redirect", lambda *a, **kw: upstream)
+    body = {"model": "gpt-5.5", "input": "hello", "previous_response_id": "A", "stream": stream}
+    # BaseHTTPMiddleware can split JSONResponse into a data frame and an empty end frame.
+    app = server_mod._CommitAfterSend(request_response(server_mod.openai_responses)) if single_frame else server_mod.app
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        server = uvicorn.Server(uvicorn.Config(app, http="h11", lifespan="off", log_level="error"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        connection = http.client.HTTPConnection(*listener.getsockname(), timeout=5)
+        try:
+            connection.request("POST", "/v1/responses", json.dumps(body), {"Content-Type": "application/json"})
+            with connection.getresponse() as response:
+                assert response.status == 200
+                assert b"x" * 1024 in response.read(2048)
+        finally:
+            connection.close()
+            server.should_exit = True
+            thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert store._reasoning[account, "parent"].in_flight == 0
+    assert (account, "late") not in store._chains
+    assert (account, "unseen") not in store._reasoning
+
+
+@pytest.mark.parametrize(("stream", "before_first"), [(True, False), (True, True), (False, True)])
+def test_responses_task_cancel_closes_transport_and_releases_pin(client, monkeypatch, stream, before_first):
+    import codex_as_api.server as server_mod
+
+    provider = server_mod._provider
+    account = provider.resolve_model("gpt-5.5")[0].account_id
+    store = provider._response_chains
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+    store.commit("A", [], output, account_id=account, request_model="gpt-5.5")
+    upstream, peer = socket.socketpair()
+    with upstream, peer:
+        peer.settimeout(1)
+        upstream.settimeout(4)
+        peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        response = http.client.HTTPResponse(upstream)
+        response.begin()
+        reading = threading.Event()
+        read = response.read1
+
+        def read_blocked(size):
+            nonlocal before_first
+            if not before_first:
+                before_first = True
+                return b'data: {"type":"response.created","response":{"id":"start"}}\n\n'
+            reading.set()
+            return read(size) or b'data: {"type":"response.completed","response":{"id":"late"}}\n\n'
+
+        monkeypatch.setattr(response, "read1", read_blocked)
+        monkeypatch.setattr("codex_as_api.provider._urlopen_no_redirect", lambda *a, **kw: response)
+
+        async def cancel():
+            task = asyncio.create_task(_responses_asgi({
+                "model": "gpt-5.5", "input": "hello", "previous_response_id": "A", "stream": stream,
+            }))
+            assert await asyncio.to_thread(reading.wait, 2)
+            entry = store._reasoning[account, "shared"]
+            assert entry.in_flight == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert peer.recv(1) == b""
+            assert not entry.in_flight
+
+        asyncio.run(cancel())
+    assert (account, "late") not in store._chains
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_responses_cold_catalog_disconnect_closes_get(client, monkeypatch, stream):
+    import codex_as_api.server as server_mod
+
+    async def run(listener):
+        disconnect = asyncio.Event()
+        request = asyncio.create_task(_responses_asgi({"input": "hello", "stream": stream}, disconnect))
+        peer, _ = await asyncio.to_thread(listener.accept)
+        with peer, peer.makefile("rb") as reader:
+            peer.settimeout(1)
+            assert reader.readline().startswith(b"GET /models?")
+            http.client.parse_headers(reader)
+            if stream:
+                peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+            disconnect.set()
+            assert await asyncio.to_thread(reader.read, 1) == b""
+        await asyncio.wait_for(request, 1)
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(2)
+        monkeypatch.setattr(server_mod._provider, "base_url", f"http://127.0.0.1:{listener.getsockname()[1]}")
+        asyncio.run(run(listener))
+        asyncio.run(run(listener))
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("disconnect", [True, False])
+def test_responses_cancel_during_catalog_prevents_post(client, monkeypatch, stream, disconnect):
+    import codex_as_api.server as server_mod
+
+    provider = server_mod._provider
+    resolve = provider.resolve_model
+    cancel = provider._cancel_sse_request
+    started = threading.Event()
+    disconnected = threading.Event()
+
+    def on_disconnect(state):
+        cancel(state)
+        disconnected.set()
+
+    def resolving(model):
+        started.set()
+        if disconnect:
+            assert disconnected.wait(2), "no disconnect watcher during catalog lookup"
+        else:
+            provider.cancel_current_requests()
+        return resolve(model)
+
+    def post(*args, **kwargs):
+        pytest.fail("sent upstream POST after cancellation during catalog lookup")
+
+    async def run():
+        gone = asyncio.Event()
+        request = asyncio.create_task(_responses_asgi({"input": "test", "model": "gpt-5.5", "stream": stream}, gone))
+        if disconnect:
+            assert await asyncio.to_thread(started.wait, 2)
+            gone.set()
+        await request
+
+    monkeypatch.setattr(provider, "resolve_model", resolving)
+    monkeypatch.setattr(provider, "_cancel_sse_request", on_disconnect)
+    monkeypatch.setattr(provider, "_post_sse", post)
+    asyncio.run(run())
+    assert started.is_set()
+
+
+@pytest.mark.parametrize(("stream", "before_first"), [(True, False), (True, True), (False, True)])
+def test_responses_disconnect_only_cancels_its_upstream(client, monkeypatch, stream, before_first):
+    import codex_as_api.server as server_mod
+
+    provider = server_mod._provider
+    account = provider.resolve_model("gpt-5.5")[0].account_id
+    store = provider._response_chains
+    output = [{"type": "reasoning", "encrypted_content": "shared", "summary": []}]
+    store.commit("A", [], output, account_id=account, request_model="gpt-5.5")
+    opts = {"model": "gpt-5.5", "input": "hello", "previous_response_id": "A"}
+    cancelled = threading.Event()
+    cancel = provider._cancel_sse_request
+
+    def on_cancel(state):
+        cancel(state)
+        cancelled.set()
+
+    monkeypatch.setattr(provider, "_cancel_sse_request", on_cancel)
+    created = b'data: {"type":"response.created","response":{"id":"start"}}\n\n'
+    survivor = io.BytesIO(created + b'data: {"type":"response.completed","response":{"id":"other"}}\n\n')
+    survivor.headers = {}
+    monkeypatch.setattr("codex_as_api.provider._urlopen_no_redirect", lambda *a, **kw: survivor)
+    active = provider.create_responses_stream(**opts)
+    assert next(active)["type"] == "response.created"
+    upstream, peer = socket.socketpair()
+    with upstream, peer, socket.create_server(("127.0.0.1", 0)) as listener:
+        peer.settimeout(1)
+        upstream.settimeout(4)
+        peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        if not before_first:
+            peer.sendall(created)
+        response = http.client.HTTPResponse(upstream)
+        response.begin()
+        reading = threading.Event()
+        read1 = response.read1
+
+        def read(size):
+            reading.set()
+            # Model an already-buffered completion delivered as shutdown wakes the read.
+            return read1(size) or (
+                b'data: {"type":"response.completed","response":{"id":"late","output":['
+                b'{"type":"reasoning","encrypted_content":"late","summary":[]}]}}\n\n'
+            )
+
+        monkeypatch.setattr(response, "read1", read)
+        monkeypatch.setattr("codex_as_api.provider._urlopen_no_redirect", lambda *a, **kw: response)
+        server = uvicorn.Server(uvicorn.Config(server_mod.app, lifespan="off", log_level="error"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        connection = http.client.HTTPConnection(*listener.getsockname(), timeout=3)
+        try:
+            connection.request("POST", "/v1/responses", json.dumps({**opts, "stream": stream}),
+                               {"Content-Type": "application/json"})
+            if not before_first:
+                downstream = connection.getresponse()
+                assert downstream.readline() == b"event: response.created\n"
+            assert reading.wait(2)
+            entry = store._reasoning[account, "shared"]
+            assert entry.in_flight == 2
+            connection.close()
+            assert peer.recv(1) == b""
+            assert cancelled.wait(1)  # Socket shutdown now precedes pin release.
+            assert entry.in_flight == 1
+            assert next(active)["response"]["id"] == "other"
+            assert entry.in_flight == 0
+        finally:
+            connection.close()
+            active.close()
+            peer.close()
+            server.should_exit = True
+            thread.join(timeout=3)
+        with pytest.raises(ChatGPTOAuthInvalidRequestError, match="unknown"):
+            store.resolve("late", account_id=account)
+        assert store.reasoning_source(account, "late") is None
+
+
+@pytest.mark.parametrize("status", [400, 401, 429, 502, 503])
+def test_responses_stream_preserves_http_errors_before_first_event(client, monkeypatch, status):
+    import codex_as_api.server as server_mod
+
+    def rejected(*_args, **_kwargs):
+        raise ChatGPTOAuthUpstreamError(status, "upstream rejected request", "23")
+
+    monkeypatch.setattr(server_mod._provider, "_post_sse", rejected)
+    response = client.post("/v1/responses", json={"model": "gpt-5.5", "input": "test", "stream": True})
+    assert response.status_code == status
+    assert response.headers["content-type"] == "application/json"
+    hint = "23" if status in {429, 503} else None
+    assert response.headers.get("retry-after") == hint
+    assert response.json()["error"]["type"] == "upstream_error"
+    assert response.json()["error"].get("retry_after") == hint
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(("event", "status", "hint"), [
+    ({"type": "error", "error": {"status": 429, "headers": {"Retry-After": 7}}}, 429, "7"),
+    ({"type": "response.failed", "response": {
+        "error": {"status_code": 503, "headers": {"Retry-After": "bad"}}, "headers": {"retry-after": "11"},
+    }}, 503, "11"),
+    ({"type": "response.failed", "response": {"status_code": 429}}, 429, "13"),
+    ({"type": "response.failed", "status_code": 400, "error": {"status": 429}}, 400, None),
+    ({"type": "response.failed", "status": 399, "error": {"status": 429}}, 502, None),
+])
+def test_responses_nested_failure_status(client, monkeypatch, stream, event, status, hint):
+    failure = {**event, "headers": {"Retry-After": "13"}}
+    monkeypatch.setattr("codex_as_api.server._provider._post_sse", lambda *_args, **_kwargs: (yield failure))
+    response = client.post("/v1/responses", json={"model": "gpt-5.5", "input": "test", "stream": stream})
+    assert response.status_code == status
+    assert response.headers.get("retry-after") == hint
+    assert response.json()["error"].get("retry_after") == hint
+
+
+@pytest.mark.parametrize(("fields", "status", "hint"), [
+    ('"status":429.0', 429, "17"),
+    ('"status":null,"status_code":5.03e2', 503, "17"),
+    ('"status":429.5', 502, None),
+    ('"status":true', 502, None),
+])
+def test_responses_sse_error_numeric_status(client, monkeypatch, fields, status, hint):
+    assert client.get("/v1/models").status_code == 200
+    wire = f'data: {{"type":"error",{fields},"headers":{{"Retry-After":17.0}}}}\n\n'
+    upstream = io.BytesIO(wire.encode())
+    upstream.headers = {}
+    monkeypatch.setattr("codex_as_api.provider._urlopen_no_redirect", lambda *_args, **_kwargs: upstream)
+    response = client.post("/v1/responses", json={"model": "gpt-5.5", "input": "test", "stream": True})
+    assert response.status_code == status
+    assert response.headers.get("retry-after") == hint
+    assert response.json()["error"].get("retry_after") == hint
+
+
+@pytest.mark.parametrize(("fields", "nested", "status", "hint"), [
+    ({"status": 429}, 17, 429, "17"),
+    ({"status": None, "status_code": 503}, "7\r\n", 503, "23"),
+    ({"status": 429}, "7\x00", 429, "23"),
+    ({"status": 429}, "oops", 429, "23"),
+    ({"status": 429}, 0.5, 429, "23"),
+    ({"status": 429}, "\tWed, 21 Oct 2015 07:28:00 GMT ", 429, "Wed, 21 Oct 2015 07:28:00 GMT"),
+    ({"status": 429}, "Thu, 21 Oct 2015 07:28:00 GMT", 429, "23"),
+])
+def test_responses_stream_preserves_sse_error_status_and_retry_after(client, monkeypatch, fields, nested, status, hint):
+    assert client.get("/v1/models").status_code == 200
+    event = {
+        "type": "error", **fields, "headers": {"RETRY-AFTER": " \t23 "},
+        "error": {"message": "limited refresh-tok", "headers": {"ReTrY-AfTeR": nested}},
+    }
+    wire = f"data: {json.dumps(event)}\n\n".encode()
+
+    def upstream(*_args, **_kwargs):
+        response = io.BytesIO(wire)
+        response.headers = {}
+        return response
+
+    monkeypatch.setattr("codex_as_api.provider._urlopen_no_redirect", upstream)
+    body = {"model": "gpt-5.5", "input": "test", "stream": True}
+    early = client.post("/v1/responses", json=body)
+    assert early.status_code == status
+    assert early.headers["content-type"] == "application/json"
+    assert early.headers["retry-after"] == hint
+    assert early.json()["error"]["type"] == "upstream_error"
+    assert early.json()["error"]["retry_after"] == hint
+    assert "refresh-tok" not in early.text
+
+    wire = b'data: {"type":"response.created","response":{}}\n\n' + wire
+    late = client.post("/v1/responses", json=body)
+    assert late.status_code == 200
+    assert late.text.startswith("event: response.created\n")
+    assert json.loads(late.text.split("event: error\ndata: ")[1])["error"]["retry_after"] == hint
+    assert "refresh-tok" not in late.text
+
+
+def test_responses_stream_protocol_error_before_and_after_first_event(client, monkeypatch):
+    import codex_as_api.server as server_mod
+
+    events = [{"type": "response.created", "response": 7}]
+    monkeypatch.setattr(server_mod._provider, "_post_sse", lambda *_args, **_kwargs: (yield from events))
+    body = {"model": "gpt-5.5", "input": "test", "stream": True}
+    early = client.post("/v1/responses", json=body)
+    assert early.status_code == 502
+    assert early.headers["content-type"] == "application/json"
+    assert early.json()["error"]["type"] == "upstream_protocol_error"
+
+    events.insert(0, {"type": "response.queued"})
+    late = client.post("/v1/responses", json=body)
+    assert late.status_code == 200
+    assert late.headers["content-type"].startswith("text/event-stream")
+    assert late.text.startswith('event: response.queued\ndata: {"type": "response.queued"}\n\nevent: error\n')
 
 
 def test_web_search_open_page_and_find_in_page_across_endpoints(client, monkeypatch):

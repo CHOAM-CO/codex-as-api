@@ -8,7 +8,8 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
@@ -19,6 +20,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response, Streami
 from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import Message as ASGIMessage
 
 from .anthropic_adapter import (
     anthropic_parallel_tool_calls,
@@ -53,7 +56,9 @@ from .model_capabilities import (
 )
 from .o200k_tokenizer import count_ordinary
 from .provider import (
+    _ASCII_WHITESPACE,
     ChatGPTOAuthProvider,
+    _ResponseDelivery,
     _usage_from_response,
     _validate_image_content_items,
     _validate_response_output_item,
@@ -202,8 +207,8 @@ _OPENAI_RESPONSES_FIELDS = frozenset(
         "include",
         "input",
         "instructions",
+        "max_output_tokens",
         "memgen_request",
-        "metadata",
         "model",
         "multi_agent",
         "parallel_tool_calls",
@@ -211,6 +216,7 @@ _OPENAI_RESPONSES_FIELDS = frozenset(
         "programmatic_tool_calling",
         "prompt_cache_key",
         "prompt_cache_options",
+        "prompt_cache_retention",
         "reasoning",
         "reasoning_effort",
         "responses_lite",
@@ -218,11 +224,11 @@ _OPENAI_RESPONSES_FIELDS = frozenset(
         "service_tier",
         "store",
         "stream",
-        "stream_options",
         "subagent",
         "text",
         "tool_choice",
         "tools",
+        "truncation",
         "user",
         "verbosity",
     }
@@ -566,8 +572,8 @@ def _claude_code_session_id(headers: Headers) -> str | None:
 def _anthropic_prompt_cache_key(body: dict[str, Any], claude_session_id: str | None) -> str | None:
     explicit = body.get("prompt_cache_key")
     if explicit is not None:
-        if not isinstance(explicit, str) or not explicit.strip():
-            raise ChatGPTOAuthInvalidRequestError("prompt_cache_key must be a non-empty string")
+        if not isinstance(explicit, str):
+            raise ChatGPTOAuthInvalidRequestError("prompt_cache_key must be a string")
         return explicit
     if claude_session_id is None:
         return None
@@ -627,10 +633,25 @@ def _health_error_message(exc: BaseException) -> str:
     return "health preflight failed"
 
 
-app = FastAPI(
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        await _close_login_manager()
+
+
+class _DeliveryApp(FastAPI):
+    # FastAPI can wrap both ASGI callbacks before its middleware stack runs.
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await _CommitAfterSend(super().__call__)(scope, receive, send)
+
+
+app = _DeliveryApp(
     title="codex-as-api",
+    lifespan=_lifespan,
     description="Local OpenAI-compatible API server backed by ChatGPT/Codex OAuth.",
-    version="1.1.0",
+    version="1.2.0",
     redirect_slashes=False,
 )
 
@@ -680,6 +701,105 @@ def _management_error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status, content={"error": {"code": code, "message": message}}, headers={"Cache-Control": "no-store"}
     )
+
+
+class _CommitAfterSend:
+    # BaseHTTPMiddleware buffers the inner app's sends. Only this outer ASGI
+    # boundary sees whether the final body actually reached the transport.
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        delivery: _ResponseDelivery | None = None
+        watcher: asyncio.Task[ASGIMessage] | None = None
+        success = False
+        sent = False
+        content_length: str | None = None
+        final_body = b""
+
+        async def watch(turn: _ResponseDelivery) -> ASGIMessage:
+            message = await receive()
+            if not sent and message["type"] == "http.disconnect":
+                turn.settle(False)
+            return message
+
+        def start(turn: _ResponseDelivery) -> None:
+            # The handler has consumed the body. Share the single remaining
+            # receive with Starlette's streaming disconnect listener.
+            nonlocal delivery, watcher
+            delivery = turn
+            watcher = asyncio.create_task(watch(turn))
+
+        async def shared_receive() -> ASGIMessage:
+            return await receive() if watcher is None else await asyncio.shield(watcher)
+
+        async def deliver(message: ASGIMessage) -> None:
+            nonlocal success, delivery, sent, content_length, final_body
+            if message["type"] == "http.response.start":
+                success = message["status"] == 200
+                if success and delivery:
+                    content_length = Headers(raw=message["headers"]).get("content-length")
+            if not (success and delivery and message["type"] == "http.response.body"):
+                await send(message)
+                return
+            if message.get("more_body"):
+                # BaseHTTPMiddleware separates a complete JSON body from its empty end frame.
+                if content_length and content_length == str(len(message["body"])):
+                    final_body = message["body"]
+                else:
+                    await send(message)
+                return
+            if final_body:
+                message = {**message, "body": final_body}
+            # Drain before the final body: a Content-Length client can close as soon as it reads it.
+            await send({**message, "body": b"", "more_body": True})
+            # Our first resume can precede newly polled I/O. Then let read
+            # readiness, connection loss and the watcher run before normal EOF.
+            await asyncio.sleep(0)
+            for _ in range(3):
+                await asyncio.sleep(0)
+            if watcher is not None and watcher.done():
+                return
+            # A send wrapper can leave the same Uvicorn cycle bound to receive.
+            cycle = getattr(send, "__self__", None) or getattr(receive, "__self__", None)
+            transport = getattr(cycle, "transport", None)
+            if getattr(cycle, "disconnected", False) or (transport is not None and transport.is_closing()):
+                return
+            await send(message)
+            if getattr(cycle, "disconnected", False) or not getattr(cycle, "response_complete", True):
+                return
+            # Before the next loop turn, a graceful close still has a peer; a reset does not.
+            sock = transport.get_extra_info("socket") if transport is not None else None
+            if sock is not None:
+                try:
+                    sock.getpeername()
+                except OSError:
+                    return
+            sent = True
+            flow = getattr(cycle, "flow", None)
+            if sock is not None and flow is not None and flow.write_paused:
+                # A large final write can still be queued. Keep the peer check valid
+                # even when Connection: close releases the transport during the drain.
+                with sock.dup() as pending:
+                    await flow.drain()
+                    try:
+                        pending.getpeername()
+                    except OSError:
+                        return
+            await asyncio.sleep(0)  # Observe cancellation requested by a non-suspending final send.
+            delivery.settle(True)
+            delivery = None
+
+        scope["watch_delivery"] = start
+        try:
+            await self.app(scope, shared_receive, deliver)
+        finally:
+            if delivery is not None:
+                delivery.settle(False)
+            if watcher is not None:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
 
 
 @app.middleware("http")
@@ -838,6 +958,7 @@ async def _strict_json_request_middleware(request: Request, call_next: Any) -> A
                 )
     return _attach_browser_extension_cors(await call_next(request), extension_origin)
 
+
 def _request_transport_error_response(request: Request, status: int, message: str) -> JSONResponse:
     if request.url.path.startswith("/v1/messages"):
         return JSONResponse(status_code=status, content=format_anthropic_error(status, message))
@@ -872,7 +993,6 @@ def _get_login_manager() -> DeviceLoginManager:
     return _login_manager
 
 
-@app.on_event("shutdown")
 async def _close_login_manager() -> None:
     global _login_manager, _browser_login_manager, _login_starting
     if _login_manager is not None:
@@ -2279,9 +2399,11 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
             request_has_effort=False,
         )
 
+    delivery = _ResponseDelivery(provider)
     prepared_request = await run_in_threadpool(
         provider.preflight_chat,
         messages,
+        _delivery=delivery,
         model=request.model,
         tools=tools,
         tool_choice=tool_choice,
@@ -2304,6 +2426,8 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
         verbosity=request.verbosity,
         _resolved_model=resolved_model,
     )
+    http_request.scope["watch_delivery"](delivery)
+    state = delivery.state
     effective_model = prepared_request.capability.slug
 
     if request.stream:
@@ -2361,10 +2485,12 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                         prompt_cache_options=request.prompt_cache_options,
                         verbosity=request.verbosity,
                         _prepared_request=prepared_request,
+                        _sse_request=state,
                     )
                     for provider_event in provider_events:
                         yield _validate_openai_provider_event(provider_event)
                 except Exception as exc:  # noqa: BLE001 - serialize runtime stream failures in-band
+                    delivery.settle(False)
                     yield {"type": "_stream_error", "error": exc}
 
             for event in _provider_events():
@@ -2547,6 +2673,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
         prompt_cache_options=request.prompt_cache_options,
         verbosity=request.verbosity,
         _prepared_request=prepared_request,
+        _sse_request=state,
     )
     raw_events = response.raw.get("events") if isinstance(response.raw, dict) else None
     if isinstance(raw_events, list) and any(
@@ -2890,10 +3017,12 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
         ),
     )
 
+    delivery = _ResponseDelivery(provider, provenance_only=True)
     try:
         prepared_request = await run_in_threadpool(
             provider.preflight_chat,
             messages,
+            _delivery=delivery,
             model=request_model,
             tools=tools,
             tool_choice=tool_choice,
@@ -2917,6 +3046,8 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
     except ChatGPTOAuthError as exc:
         return _anthropic_provider_error_response(exc)
 
+    http_request.scope["watch_delivery"](delivery)
+    state = delivery.state
     suppress_thinking_output = thinking_disabled or effective_reasoning_effort in {"none", "disabled"}
 
     display_client_model = client_model if isinstance(client_model, str) and client_model else request_model
@@ -2954,6 +3085,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
                         verbosity=body.get("verbosity"),
                         service_tier=service_tier,
                         _prepared_request=prepared_request,
+                        _sse_request=state,
                     ),
                     model=display_client_model,
                     request_id=request_id,
@@ -2978,6 +3110,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
                                     pass
                     yield chunk
             except Exception as exc:  # noqa: BLE001 - serialize runtime stream failures in-band
+                delivery.settle(False)
                 status = _error_status(exc) if isinstance(exc, ChatGPTOAuthError) else 500
                 error = _anthropic_provider_error(status, exc)
                 yield f"event: error\ndata: {json.dumps(error, ensure_ascii=False)}\n\n"
@@ -3016,6 +3149,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
             verbosity=body.get("verbosity"),
             service_tier=service_tier,
             _prepared_request=prepared_request,
+            _sse_request=state,
         )
     except ChatGPTOAuthError as exc:
         return _anthropic_provider_error_response(exc)
@@ -3229,26 +3363,16 @@ async def compact(request: Request) -> JSONResponse:
 
 
 def _parse_responses_tool_choice(value: object) -> str | dict[str, Any] | None:
-    if value is None:
-        return None
-    if isinstance(value, str):
-        if value not in {"auto", "none", "required"}:
-            raise ChatGPTOAuthInvalidRequestError(
-                "tool_choice must be one of: auto, none, required, or a tool choice object"
-            )
-        return value
-    if not isinstance(value, dict):
+    if value is not None and not isinstance(value, (str, dict)):
         raise ChatGPTOAuthInvalidRequestError("tool_choice must be a string or object")
-    if value.get("type") == "function":
-        if isinstance(value.get("name"), str) and value["name"]:
-            return {"type": "function", "name": value["name"]}
-        func = value.get("function")
-        if isinstance(func, dict) and isinstance(func.get("name"), str) and func["name"]:
-            return {"type": "function", "name": func["name"]}
-        raise ChatGPTOAuthInvalidRequestError("tool_choice function requires a non-empty name")
-    if value.get("type") in {"web_search", "web_search_preview"}:
-        return {"type": "web_search"}
-    raise ChatGPTOAuthInvalidRequestError("tool_choice.type must be function or web_search")
+    if isinstance(value, dict):
+        if value.get("type") in ("web_search", "web_search_preview"):
+            return {"type": "web_search"}
+        if value.get("type") == "function" and "function" not in value:
+            if set(value) != {"type", "name"} or not isinstance(value["name"], str) or not value["name"]:
+                raise ChatGPTOAuthInvalidRequestError("tool_choice function requires only a non-empty name")
+            return value
+    return _parse_openai_tool_choice(value)
 
 
 def _extract_responses_reasoning_summary(reasoning: object) -> tuple[object, str | None]:
@@ -3265,12 +3389,26 @@ def _extract_responses_reasoning_summary(reasoning: object) -> tuple[object, str
     return (rest if rest else None), cast(str | None, summary)
 
 
+def _consume_native_sdk_hints(body: dict[str, Any]) -> dict[str, str]:
+    ignored = []
+    if _positive_integer_field(body, "max_output_tokens", required=False) is not None:
+        ignored.append("max_output_tokens")
+    if "prompt_cache_retention" in body:
+        if body["prompt_cache_retention"] != "24h":
+            raise ChatGPTOAuthInvalidRequestError('prompt_cache_retention must be "24h"')
+        ignored.append("prompt_cache_retention")
+    return {"x-codex-as-api-ignored-fields": ", ".join(ignored)} if ignored else {}
+
+
 @app.post("/v1/responses", response_model=None)
 async def openai_responses(http_request: Request) -> JSONResponse | StreamingResponse:
     provider = _get_provider()
+    delivery = _ResponseDelivery(provider)
+    state = provider._sse_request(delivery)
     body = await _request_json_object(http_request)
     _reject_explicit_null_responses_lite(body)
     _reject_unknown_fields(body, _OPENAI_RESPONSES_FIELDS)
+    response_headers = _consume_native_sdk_hints(body)
     for field in (
         "model",
         "input",
@@ -3288,20 +3426,16 @@ async def openai_responses(http_request: Request) -> JSONResponse | StreamingRes
     if "input" not in body:
         raise ChatGPTOAuthInvalidRequestError("input is required")
     _validate_store_option(body.get("store"))
-    stream = body.get("stream", False)
-    if not isinstance(stream, bool):
+    stream = body.get("stream")
+    if stream is not None and not isinstance(stream, bool):
         raise ChatGPTOAuthInvalidRequestError("stream must be a boolean")
-    _validate_stream_options(body.get("stream_options"), stream=stream)
-    if body.get("user") is not None and (not isinstance(body["user"], str) or not body["user"].strip()):
+    if body.get("truncation") not in (None, "disabled"):
+        raise ChatGPTOAuthInvalidRequestError("truncation is not supported by the private Codex OAuth transport")
+    if body.get("user") is not None and (
+        not isinstance(body["user"], str) or not body["user"].strip(_ASCII_WHITESPACE)
+    ):
         raise ChatGPTOAuthInvalidRequestError("user must be a non-empty string")
-    if "multi_agent" in body or "programmatic_tool_calling" in body or "safety_identifier" in body:
-        _reject_unsupported_generation_features(
-            {
-                k: body[k]
-                for k in ("multi_agent", "programmatic_tool_calling", "safety_identifier")
-                if k in body
-            }
-        )
+    _reject_unsupported_generation_features(body)
     for str_field in (
         "instructions",
         "prompt_cache_key",
@@ -3322,6 +3456,12 @@ async def openai_responses(http_request: Request) -> JSONResponse | StreamingRes
         val = body.get(dict_field)
         if val is not None and not isinstance(val, dict):
             raise ChatGPTOAuthInvalidRequestError(f"{dict_field} must be an object when provided")
+    raw_include = body.get("include")
+    if raw_include is not None and (
+        not isinstance(raw_include, list)
+        or any(not isinstance(item, str) or not item or re.search(r"\s", item, re.ASCII) for item in raw_include)
+    ):
+        raise ChatGPTOAuthInvalidRequestError("include must be an array of non-empty strings without whitespace")
     client_metadata = body.get("client_metadata")
     if client_metadata is not None and (
         not isinstance(client_metadata, dict)
@@ -3347,57 +3487,68 @@ async def openai_responses(http_request: Request) -> JSONResponse | StreamingRes
     requested_model = body.get("model")
     if requested_model is not None and not isinstance(requested_model, str):
         raise ChatGPTOAuthInvalidRequestError("model must be a string")
-    resolved_model = await run_in_threadpool(provider.resolve_model, requested_model)
-    nested_effort = cleaned_reasoning.get("effort") if isinstance(cleaned_reasoning, dict) else None
-    _validate_configured_reasoning_effort(
-        resolved_model[1],
-        reasoning_effort,
-        request_has_effort=legacy_effort is not None or nested_effort is not None,
-    )
-    tool_choice = _parse_responses_tool_choice(body.get("tool_choice"))
-    raw_tools = body.get("tools")
-    if raw_tools is not None and not isinstance(raw_tools, list):
-        raise ChatGPTOAuthInvalidRequestError("tools must be an array")
-    raw_include = body.get("include")
-    if raw_include is not None and (
-        not isinstance(raw_include, list) or any(not isinstance(item, str) or not item.strip() for item in raw_include)
-    ):
-        raise ChatGPTOAuthInvalidRequestError("include must be an array of non-empty strings")
-    options: dict[str, Any] = {
-        "model": resolved_model[1].slug,
-        "input": body.get("input"),
-        "instructions": body.get("instructions"),
-        "tools": raw_tools,
-        "tool_choice": tool_choice,
-        "parallel_tool_calls": parallel_tool_calls,
-        "reasoning_effort": reasoning_effort,
-        "reasoning_mode": reasoning_mode,
-        "reasoning_context": reasoning_context,
-        "reasoning_summary": reasoning_summary,
-        "prompt_cache_key": body.get("prompt_cache_key"),
-        "subagent": subagent,
-        "memgen_request": memgen_request,
-        "previous_response_id": body.get("previous_response_id"),
-        "service_tier": body.get("service_tier"),
-        "text": body.get("text"),
-        "client_metadata": client_metadata,
-        "codex_metadata": codex_metadata,
-        "responses_lite": body.get("responses_lite"),
-        "safety_identifier": body.get("safety_identifier"),
-        "prompt_cache_options": body.get("prompt_cache_options"),
-        "verbosity": body.get("verbosity"),
-        "include": raw_include,
-        "_resolved_model": resolved_model,
-    }
-    prepared = await run_in_threadpool(lambda: provider._native_responses_payload(**options))
-    if stream:
 
-        def _stream() -> Iterator[str]:
+    def options() -> dict[str, Any]:
+        resolved_model = provider._resolve_responses_model(requested_model, state)
+        nested_effort = cleaned_reasoning.get("effort") if isinstance(cleaned_reasoning, dict) else None
+        _validate_configured_reasoning_effort(
+            resolved_model[1],
+            reasoning_effort,
+            request_has_effort=legacy_effort is not None or nested_effort is not None,
+        )
+        tool_choice = _parse_responses_tool_choice(body.get("tool_choice"))
+        return {
+            "model": resolved_model[1].slug,
+            "input": body.get("input"),
+            "instructions": body.get("instructions"),
+            "tools": body.get("tools"),
+            "tool_choice": tool_choice,
+            "parallel_tool_calls": parallel_tool_calls,
+            "reasoning_effort": reasoning_effort,
+            "reasoning_mode": reasoning_mode,
+            "reasoning_context": reasoning_context,
+            "reasoning_summary": reasoning_summary,
+            "prompt_cache_key": body.get("prompt_cache_key"),
+            "subagent": subagent,
+            "memgen_request": memgen_request,
+            "previous_response_id": body.get("previous_response_id"),
+            "service_tier": body.get("service_tier"),
+            "text": body.get("text"),
+            "client_metadata": client_metadata,
+            "codex_metadata": codex_metadata,
+            "responses_lite": body.get("responses_lite"),
+            "safety_identifier": body.get("safety_identifier"),
+            "prompt_cache_options": body.get("prompt_cache_options"),
+            "verbosity": body.get("verbosity"),
+            "include": raw_include,
+            "_resolved_model": resolved_model,
+        }
+
+    http_request.scope["watch_delivery"](delivery)
+
+    if stream:
+        def upstream() -> Iterator[dict[str, Any]]:
+            prepared = provider._native_responses_payload(**options())
+            yield from provider._stream_responses_payload(prepared, state)
+
+        events = upstream()
+        first: dict[str, Any]
+
+        class ResponsesStream(StreamingResponse):
+            async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+                # Delay headers so upstream HTTP errors retain their status.
+                nonlocal first
+                first = await asyncio.to_thread(next, events)
+                await self.stream_response(send)
+
+        async def _stream() -> AsyncIterator[str]:
             try:
-                for event in provider._stream_responses_payload(prepared):
-                    event_type = event.get("type") if isinstance(event.get("type"), str) else "message"
-                    yield f"event: {event_type}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+                event: dict[str, Any] | None = first
+                while event is not None:
+                    yield f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+                    event = await asyncio.to_thread(next, events, None)
             except Exception as exc:  # noqa: BLE001
+                delivery.settle(False)
                 error_type = _error_type(exc)
                 error = {
                     "type": "error",
@@ -3410,10 +3561,10 @@ async def openai_responses(http_request: Request) -> JSONResponse | StreamingRes
                 }
                 yield f"event: error\ndata: {json.dumps(error, ensure_ascii=False)}\n\n"
 
-        return StreamingResponse(_stream(), media_type="text/event-stream")
+        return ResponsesStream(_stream(), media_type="text/event-stream", headers=response_headers)
 
-    response_obj = await run_in_threadpool(lambda: provider.create_response(**options))
-    return JSONResponse(content=response_obj)
+    response_obj = await asyncio.to_thread(lambda: provider.create_response(_sse_request=state, **options()))
+    return JSONResponse(content=response_obj, headers=response_headers)
 
 
 @app.post("/v1/responses/compact")

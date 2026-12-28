@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import calendar
 import dataclasses
 import datetime as _dt
 import http.client
@@ -25,7 +26,6 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Mapping
-from email.utils import format_datetime, parsedate_to_datetime
 from typing import Any, cast
 
 from cryptography.exceptions import InvalidTag
@@ -145,15 +145,30 @@ def sanitized_error_detail(message: str) -> str:
     return re.sub(r"\bsk-[A-Za-z0-9_-]{16,}", "[redacted]", message)[:500]
 
 
-def _valid_retry_after(value: str) -> bool:
+_RETRY_AFTER_STATUSES = frozenset({429, 503})
+
+
+_HTTP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_HTTP_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _parse_retry_after(value: str) -> str | None:
+    value = value.strip(" \t")
     if value.isascii() and value.isdigit():
-        return True
-    if not value.endswith(" GMT"):
-        return False
+        return value
+    match = re.fullmatch(
+        r"([A-Z][a-z]{2}), ([0-9]{2}) ([A-Z][a-z]{2}) ([0-9]{4}) "
+        r"(?:(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]|23:59:60) GMT",
+        value,
+    )
+    if not match:
+        return None
+    weekday, day, month, year = match.groups()
     try:
-        return format_datetime(parsedate_to_datetime(value), usegmt=True) == value
-    except (ValueError, OverflowError):
-        return False
+        actual = calendar.weekday(int(year), _HTTP_MONTHS.index(month) + 1, int(day))
+    except ValueError:
+        return None
+    return value if _HTTP_WEEKDAYS[actual] == weekday else None
 
 
 class ChatGPTOAuthCatalogUnavailableError(ChatGPTOAuthError):
@@ -185,7 +200,7 @@ class ChatGPTOAuthUpstreamError(ChatGPTOAuthError):
     def __init__(self, status: int | None, message: str, retry_after: str | None = None) -> None:
         super().__init__(sanitized_error_detail(message) or "upstream request failed")
         self.retry_after = (
-            retry_after if status in {429, 503} and retry_after and _valid_retry_after(retry_after) else None
+            _parse_retry_after(retry_after) if retry_after and status in _RETRY_AFTER_STATUSES else None
         )
         self.upstream_status = status
         self.status = 502 if status is None else status

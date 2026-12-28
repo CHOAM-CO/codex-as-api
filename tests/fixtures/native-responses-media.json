@@ -1,0 +1,540 @@
+{
+  "request": {
+    "store": false,
+    "responses_lite": false,
+    "codex_metadata": false,
+    "prompt_cache_key": "세션-1",
+    "reasoning": {"effort": "low", "summary": "auto"},
+    "include": ["web_search_call.action.sources", "reasoning.encrypted_content", "reasoning.encrypted_content"],
+    "parallel_tool_calls": true,
+    "tools": [
+      {"type": "function", "name": "read_media", "parameters": {"type": "object", "properties": {}}},
+      {"type": "web_search"}
+    ],
+    "input": [
+      {"role": "system", "content": "Keep the order."},
+      {"role": "user", "content": "Inspect the clip."}
+    ]
+  },
+  "session_header": "970255df0d0f16053ef5b86a4d8af464bdad96b2544a5b89a4cacd6505f9b779",
+  "thread_id": "thread-🚀",
+  "thread_header": "af6d216e544b62cf66fa58f290436d88139b8a3b44c1e90bb9832cc35fb8319a",
+  "unicode_session": {
+    "include": ["\u0085", "\ufeff"],
+    "user": "\u0085",
+    "tools": [{"type": "function", "name": "\u0085"}, {"type": "function", "name": "\ufeff"}],
+    "input": [{"type": "reasoning", "model": "\u0085\ufeff", "summary": []}],
+    "prompt_cache_key": "\ufeff",
+    "client_metadata": {"session_id": "\u0085", "thread_id": "\ufeff"},
+    "codex_metadata": true
+  },
+  "unicode_headers": {
+    "session-id": "fceae3f6499b30717e088f2b44ee99d216f6030f71e46e5298bc8a7eb03fded3",
+    "thread-id": "31bc04bb05035eda2219143babd302dbc8d3b32cbcf17ed4b91f2911f408e2a8"
+  },
+  "replay_edits": [
+    {"phase": "final_answer"}, {"id": "msg_changed"}, {"status": "in_progress"},
+    {"content": [{"type": "output_text", "text": "Checking.", "annotations": [{"n": 1}]}]},
+    {"content": [{"type": "output_text", "text": "Checking.", "logprobs": null}]}
+  ],
+  "cross_model": {
+    "source": "gpt-5.5", "target": "gpt-5.4",
+    "output": [
+      {"type": "reasoning", "model": "gpt-5.5", "encrypted_content": "original", "summary": []},
+      {"type": "reasoning", "encrypted_content": "implicit", "summary": []},
+      {"type": "reasoning", "model": "gpt-5.4", "encrypted_content": "compatible", "summary": []},
+      {"type": "reasoning", "model": "gpt-5.5", "summary": [{"type": "summary_text", "text": "plain"}]}
+    ],
+    "expected": [
+      {"type": "reasoning", "encrypted_content": "compatible", "summary": []},
+      {"type": "reasoning", "summary": [{"type": "summary_text", "text": "plain"}]}
+    ]
+  },
+  "unverified_hint": {
+    "user": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first"}]},
+    "wire_reasoning": {"type": "reasoning", "encrypted_content": "original", "summary": []}
+  },
+  "multi_hop": {
+    "input": [
+      {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first"}]},
+      {"type": "reasoning", "model": "gpt-5.5", "encrypted_content": "original", "summary": []}
+    ],
+    "next": [
+      {"type": "reasoning", "model": "gpt-5.5", "encrypted_content": "current", "summary": []},
+      {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "second"}]}
+    ],
+    "output": [
+      {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "reply"}]}
+    ],
+    "filtered": [
+      {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first"}]},
+      {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "second"}]}
+    ],
+    "restored": [
+      {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first"}]},
+      {"type": "reasoning", "encrypted_content": "original", "summary": []},
+      {"type": "reasoning", "encrypted_content": "current", "summary": []},
+      {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "second"}]},
+      {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "reply"}]}
+    ]
+  },
+  "late_verification": {
+    "input": [
+      {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first"}]},
+      {"type": "reasoning", "encrypted_content": "late", "summary": []}
+    ],
+    "output": [{"type": "reasoning", "encrypted_content": "late", "summary": []}],
+    "conflicting": {"type": "reasoning", "encrypted_content": "late", "summary": [], "model": "gpt-5.4"},
+    "expected": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first"}]}]
+  },
+  "chain_eviction": {
+    "input": [{"type": "reasoning", "encrypted_content": "unverified", "summary": []}],
+    "output": [{"type": "reasoning", "encrypted_content": "parent-only", "summary": []}],
+    "repeated_input": [
+      {"type": "reasoning", "encrypted_content": "parent-only", "summary": []},
+      {"type": "reasoning", "encrypted_content": "parent-only", "summary": []}
+    ],
+    "other_responses": 255,
+    "intervening_input": "evict parent before child completes"
+  },
+  "normalized": [
+    {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Keep the order."}]},
+    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect the clip."}]}
+  ],
+  "output": [
+    {"type": "reasoning", "id": "rs_1", "status": "completed", "encrypted_content": "opaque-A", "summary": [], "content": null},
+    {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {
+      "type": "search", "query": "clip", "sources": [{"type": "url", "url": "https://example.org/clip"}]
+    }},
+    {"type": "message", "id": "msg_1", "role": "assistant", "phase": "commentary", "status": "completed",
+     "internal_chat_message_metadata_passthrough": {"turn_id": "turn-A", "create_time": 17},
+     "content": [{"type": "output_text", "text": "Checking.", "annotations": [], "logprobs": []}]},
+    {"type": "reasoning", "id": "rs_2", "encrypted_content": "opaque-B", "summary": [{"type": "summary_text", "text": "Read it."}]},
+    {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_media", "status": "completed",
+     "arguments": "{ \"path\": \"clip\", \"frame\": 1.0 }", "namespace": "media", "encrypted_function_args": ["opaque-C"]},
+    {"type": "image_generation_call", "id": "ig_1", "status": "completed", "result": "AQID", "revised_prompt": "clip", "output_format": "png"}
+  ],
+  "result": {
+    "type": "function_call_output", "call_id": "call_1", "output": [
+      {"type": "input_text", "text": "frame 1"},
+      {"type": "input_image", "image_url": "data:image/png;base64,AQID", "detail": "auto"},
+      {"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA=="},
+      {"type": "input_image", "image_url": "\u0085"},
+      {"type": "input_image", "image_url": "\ufeff"},
+      {"type": "input_audio", "audio_url": "\u0085"},
+      {"type": "input_audio", "audio_url": "\ufeff"},
+      {"type": "input_text", "text": "end", "prompt_cache_breakpoint": null}
+    ]
+  },
+  "include": ["reasoning.encrypted_content", "web_search_call.action.sources"],
+  "accepted": {"stream": null, "instructions": "", "user": "\ufeff", "tool_choice": {"type": "web_search_preview"}},
+  "function_choices": [
+    {"type": "function", "name": "read_media"},
+    {"type": "function", "function": {"name": "read_media"}}
+  ],
+  "valid_stream": [
+    {"type": "response.output_item.done", "output_index": 0.0, "item": {"type": "reasoning", "model": "\u0085source\ufeff", "encrypted_content": "done-only-model", "summary": []}},
+    {"type": "response.output_item.done", "item": {"type": "web_search_call", "id": "ws_1", "action": {"type": "search", "query": "clip", "sources": []}}},
+    {"type": "response.output_item.done", "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": [{"n": 17, "zeros": [-0.0, -0.0]}], "logprobs": null}]}},
+    {"type": "response.reasoning_summary_part.added", "summary_index": 0.0, "output_index": -0.0, "part": {"type": "summary_text", "text": "", "prompt_cache_breakpoint": null}},
+    {"type": "response.reasoning_summary_text.delta", "summary_index": 0.0, "delta": "ok"},
+    {"type": "response.reasoning_summary_text.done", "item_id": "rs_1", "summary_index": -0.0, "text": "ok"},
+    {"type": "response.reasoning_summary_part.done", "part": {"type": "summary_text", "text": "ok", "prompt_cache_breakpoint": null}},
+    {"type": "response.reasoning_text.delta", "content_index": -0.0, "delta": "ok"},
+    {"type": "response.reasoning_text.done", "text": "ok", "item_id": null},
+    {"type": "response.output_item.added", "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "", "annotations": [], "logprobs": null}]}},
+    {"type": "response.output_text.delta", "delta": "ok"},
+    {"type": "response.output_text.done", "text": "ok"},
+    {"type": "response.content_part.added", "part": {"type": "output_text", "text": "", "logprobs": null}},
+    {"type": "response.content_part.done", "part": {"type": "output_text", "text": "ok", "annotations": null, "logprobs": null}},
+    {"type": "response.future_event", "output_index": -1},
+    {"type": "response.completed", "response": {"id": "\u0085\ufeff", "status": "completed", "usage": {
+      "input_tokens": 2.0, "output_tokens": 1.0, "total_tokens": 3.0,
+      "input_tokens_details": {"cached_tokens": 1.0, "cache_write_tokens": 0.0},
+      "output_tokens_details": {"reasoning_tokens": 1.0}
+    }, "output": [
+      {"type": "reasoning", "encrypted_content": "done-only-model", "summary": [], "prompt_cache_breakpoint": null},
+      {"type": "web_search_call", "id": "ws_1", "action": {"type": "search", "query": "clip", "sources": []}},
+      {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": [{"n": 17.0, "zeros": [0, 0.0]}], "logprobs": null}]}
+    ]}}
+  ],
+  "invalid_streams": [
+    [
+      {"type": "response.reasoning_summary_part.added", "summary_index": 0, "part": {"type": "summary_text", "text": "ok", "prompt_cache_breakpoint": false}},
+      {"type": "response.completed", "response": {"id": "summary-added-breakpoint", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.added", "summary_index": 0, "part": {"type": "reasoning_text", "text": "ok"}},
+      {"type": "response.completed", "response": {"id": "summary-added-type", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.added", "summary_index": 0, "part": {"type": "summary_text", "text": 17}},
+      {"type": "response.completed", "response": {"id": "summary-added-text", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.added", "summary_index": 0, "part": null},
+      {"type": "response.completed", "response": {"id": "summary-added-null", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.done", "summary_index": 0, "part": {"type": "summary_text", "text": "ok", "prompt_cache_breakpoint": false}},
+      {"type": "response.completed", "response": {"id": "summary-done-breakpoint", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.done", "summary_index": 0, "part": {"type": "reasoning_text", "text": "ok"}},
+      {"type": "response.completed", "response": {"id": "summary-done-type", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.done", "summary_index": 0, "part": {"type": "summary_text", "text": 17}},
+      {"type": "response.completed", "response": {"id": "summary-done-text", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.done", "summary_index": 0, "part": null},
+      {"type": "response.completed", "response": {"id": "summary-done-null", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.added", "summary_index": 0.0, "output_index": -0.0, "part": {"type": "summary_text", "text": "ok"}, "item_id": ""},
+      {"type": "response.completed", "response": {"id": "summary-part-added-id-empty", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.added", "summary_index": 0.0, "output_index": -0.0, "part": {"type": "summary_text", "text": "ok"}, "item_id": 42},
+      {"type": "response.completed", "response": {"id": "summary-part-added-id-number", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_text.delta", "summary_index": 0.0, "delta": "ok", "item_id": ""},
+      {"type": "response.completed", "response": {"id": "summary-text-delta-id-empty", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_text.delta", "summary_index": 0.0, "delta": "ok", "item_id": 42},
+      {"type": "response.completed", "response": {"id": "summary-text-delta-id-number", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_text.done", "item_id": "", "summary_index": -0.0, "text": "ok"},
+      {"type": "response.completed", "response": {"id": "summary-text-done-id-empty", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_text.done", "item_id": 42, "summary_index": -0.0, "text": "ok"},
+      {"type": "response.completed", "response": {"id": "summary-text-done-id-number", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_text.done", "summary_index": -0.0, "text": "ok"},
+      {"type": "response.completed", "response": {"id": "summary-text-done-id-missing", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_text.done", "summary_index": -0.0, "text": "ok", "item_id": null},
+      {"type": "response.completed", "response": {"id": "summary-text-done-id-null", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_text.done", "summary_index": 0, "item_id": " \t", "text": "ok"},
+      {"type": "response.completed", "response": {"id": "summary-text-done-id-blank", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.done", "part": {"type": "summary_text", "text": "ok"}, "item_id": ""},
+      {"type": "response.completed", "response": {"id": "summary-part-done-id-empty", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.done", "part": {"type": "summary_text", "text": "ok"}, "item_id": 42},
+      {"type": "response.completed", "response": {"id": "summary-part-done-id-number", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_text.delta", "content_index": -0.0, "delta": "ok", "item_id": ""},
+      {"type": "response.completed", "response": {"id": "text-delta-id-empty", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_text.delta", "content_index": -0.0, "delta": "ok", "item_id": 42},
+      {"type": "response.completed", "response": {"id": "text-delta-id-number", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_text.done", "text": "ok", "item_id": ""},
+      {"type": "response.completed", "response": {"id": "text-done-id-empty", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_text.done", "text": "ok", "item_id": 42},
+      {"type": "response.completed", "response": {"id": "text-done-id-number", "output": []}}
+    ],
+    [
+      {"type": "response.output_item.added", "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "", "prompt_cache_breakpoint": null}]}},
+      {"type": "response.completed", "response": {"id": "added-text-breakpoint", "output": []}}
+    ],
+    [
+      {"type": "response.output_item.added", "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "", "logprobs": false}]}},
+      {"type": "response.completed", "response": {"id": "added-text-logprobs", "output": []}}
+    ],
+    [
+      {"type": "response.output_item.added", "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "", "annotations": {}}]}},
+      {"type": "response.completed", "response": {"id": "added-text-annotations", "output": []}}
+    ],
+    [
+      {"type": "response.output_item.added", "output_index": false, "item": {"type": "message", "role": "assistant", "content": []}},
+      {"type": "response.completed", "response": {"id": "added-output-index", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.done", "summary_index": -1, "part": {"type": "summary_text", "text": "ok"}},
+      {"type": "response.completed", "response": {"id": "summary-part-done-index", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_text.done", "content_index": false, "text": "ok"},
+      {"type": "response.completed", "response": {"id": "reasoning-text-done-index", "output": []}}
+    ],
+    [
+      {"type": "response.content_part.added", "output_index": 0.5, "part": {"type": "output_text", "text": ""}},
+      {"type": "response.completed", "response": {"id": "part-added-output-index", "output": []}}
+    ],
+    [
+      {"type": "response.content_part.added", "content_index": -1, "part": {"type": "output_text", "text": ""}},
+      {"type": "response.completed", "response": {"id": "part-added-content-index", "output": []}}
+    ],
+    [
+      {"type": "response.content_part.done", "output_index": false, "part": {"type": "output_text", "text": "ok"}},
+      {"type": "response.completed", "response": {"id": "part-done-output-index", "output": []}}
+    ],
+    [
+      {"type": "response.content_part.done", "content_index": 0.5, "part": {"type": "output_text", "text": "ok"}},
+      {"type": "response.completed", "response": {"id": "part-done-content-index", "output": []}}
+    ],
+    [
+      {"type": "response.output_text.delta", "output_index": -1, "delta": "ok"},
+      {"type": "response.completed", "response": {"id": "text-delta-output-index", "output": []}}
+    ],
+    [
+      {"type": "response.output_text.delta", "content_index": false, "delta": "ok"},
+      {"type": "response.completed", "response": {"id": "text-delta-content-index", "output": []}}
+    ],
+    [
+      {"type": "response.output_text.done", "output_index": 0.5, "text": "ok"},
+      {"type": "response.completed", "response": {"id": "text-done-output-index", "output": []}}
+    ],
+    [
+      {"type": "response.output_text.done", "content_index": null, "text": "ok"},
+      {"type": "response.completed", "response": {"id": "text-done-content-index", "output": []}}
+    ],
+    [
+      {"type": "response.image_generation_call.partial_image", "partial_image_index": -1, "output_index": 0},
+      {"type": "response.completed", "response": {"id": "partial-image-index", "output": []}}
+    ],
+    [
+      {"type": "response.function_call_arguments.delta", "output_index": false, "delta": "{}"},
+      {"type": "response.completed", "response": {"id": "function-output-index", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_text.delta", "summary_index": 0.9999999999999999, "delta": "ok"},
+      {"type": "response.completed", "response": {"id": "near-integer-summary-index", "output": []}}
+    ],
+    [
+      {"type": "response.content_part.added", "part": {"type": "output_text", "text": "", "prompt_cache_breakpoint": false}},
+      {"type": "response.completed", "response": {"id": "bad-part-added", "output": []}}
+    ],
+    [
+      {"type": "response.content_part.done", "part": {"type": "output_text", "text": "ok", "prompt_cache_breakpoint": null}},
+      {"type": "response.completed", "response": {"id": "bad-part-done", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_part.added", "summary_index": -1},
+      {"type": "response.completed", "response": {"id": "bad-summary-part-index", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_text.delta", "summary_index": -1, "delta": "ok"},
+      {"type": "response.completed", "response": {"id": "bad-summary-delta-index", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_text.done", "summary_index": -1, "item_id": "rs_1", "text": "ok"},
+      {"type": "response.completed", "response": {"id": "bad-summary-done-index", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_text.delta", "content_index": -1, "delta": "ok"},
+      {"type": "response.completed", "response": {"id": "bad-reasoning-index", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_text.delta", "content_index": 0.5, "delta": "ok"},
+      {"type": "response.completed", "response": {"id": "fractional-reasoning-index", "output": []}}
+    ],
+    [
+      {"type": "response.reasoning_summary_text.delta", "summary_index": false, "delta": "ok"},
+      {"type": "response.completed", "response": {"id": "boolean-summary-index", "output": []}}
+    ],
+    [
+      {"type": "response.output_item.added", "item": {"type": "reasoning", "summary": [], "prompt_cache_breakpoint": false}},
+      {"type": "response.completed", "response": {"id": "bad-added-breakpoint", "output": []}}
+    ],
+    [{"type": "response.completed", "response": {"id": "bad-item-breakpoint", "output": [{"type": "reasoning", "summary": [], "prompt_cache_breakpoint": false}]}}],
+    [
+      {"type": "response.output_item.done", "item": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "x", "prompt_cache_breakpoint": 0}]}},
+      {"type": "response.completed", "response": {"id": "bad-summary-breakpoint"}}
+    ],
+    [{"type": "response.completed", "response": {"id": "bad-content-breakpoint", "output": [{"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "x", "prompt_cache_breakpoint": {}}]}]}}],
+    [{"type": "response.completed", "response": {"id": "bad-message-breakpoint", "output": [{"type": "message", "role": "assistant", "content": [], "prompt_cache_breakpoint": false}]}}],
+    [{"type": "response.completed", "response": {"id": "\u000bid", "output": []}}],
+    [{"type": "response.completed", "response": {"id": "padded-ascii-model", "output": [{"type": "reasoning", "model": "x\f", "summary": []}]}}],
+    [{"type": "response.completed", "response": {"id": "fractional-usage", "usage": {"input_tokens": 0.5, "output_tokens": 0.5, "total_tokens": 1}}}],
+    [{"type": "response.completed", "response": {"id": "negative-usage", "usage": {"input_tokens": 2, "output_tokens": -1, "total_tokens": 1}}}],
+    [{"type": "response.completed", "response": {"id": "boolean-usage", "usage": {"input_tokens": true, "output_tokens": 0, "total_tokens": 1}}}],
+    [{"type": "response.completed", "response": {"id": "unsafe-usage", "usage": {"input_tokens": 9007199254740992, "output_tokens": 0, "total_tokens": 9007199254740992}}}],
+    [{"type": "response.completed", "response": {"id": "fractional-cache", "usage": {"input_tokens": 1, "output_tokens": 0, "total_tokens": 1, "input_tokens_details": {"cached_tokens": 0.5}}}}],
+    [{"type": "response.completed", "response": {"id": "boolean-write", "usage": {"input_tokens": 1, "output_tokens": 0, "total_tokens": 1, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": false}}}}],
+    [{"type": "response.completed", "response": {"id": "unsafe-reasoning", "usage": {"input_tokens": 1, "output_tokens": 0, "total_tokens": 1, "output_tokens_details": {"reasoning_tokens": 9007199254740992}}}}],
+    [
+      {"type": "response.output_item.done", "output_index": false, "item": {"type": "reasoning", "summary": []}},
+      {"type": "response.completed", "response": {"id": "bool-index"}}
+    ],
+    [
+      {"type": "response.output_item.done", "output_index": -1, "item": {"type": "reasoning", "summary": []}},
+      {"type": "response.completed", "response": {"id": "negative-index"}}
+    ],
+    [
+      {"type": "response.output_item.done", "output_index": 0.5, "item": {"type": "reasoning", "summary": []}},
+      {"type": "response.completed", "response": {"id": "fractional-index"}}
+    ],
+    [
+      {"type": "response.output_item.done", "output_index": 9007199254740992, "item": {"type": "reasoning", "summary": []}},
+      {"type": "response.completed", "response": {"id": "unsafe-index"}}
+    ],
+    [
+      {"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "summary": []}},
+      {"type": "response.output_item.done", "output_index": 0.0, "item": {"type": "reasoning", "summary": []}},
+      {"type": "response.completed", "response": {"id": "duplicate-index"}}
+    ],
+    [
+      {"type": "response.output_item.done", "item": {"type": "reasoning", "model": "source", "summary": []}},
+      {"type": "response.completed", "response": {"id": "conflicting-model", "output": [{"type": "reasoning", "model": "other", "summary": []}]}}
+    ],
+    [{"type": "response.completed", "response": {"id": "bad-failed", "status": "failed", "output": []}}],
+    [{"type": "response.completed", "response": {"id": "bad-incomplete", "status": "incomplete", "output": []}}],
+    [{"type": "response.completed", "response": {"id": "bad-status", "status": null, "output": []}}],
+    [{"type": "response.completed", "response": {"id": " ", "output": []}}],
+    [{"type": "response.completed", "response": {"id": " padded", "output": []}}],
+    [{"type": "response.completed", "response": {"id": "padded ", "output": []}}],
+    [
+      {"type": "response.output_item.done", "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "prompt_cache_breakpoint": false}]}},
+      {"type": "response.completed", "response": {"id": "breakpoint"}}
+    ],
+    [{"type": "response.completed", "response": {"id": "null-breakpoint", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "prompt_cache_breakpoint": null}]}]}}],
+    [{"type": "response.completed", "response": {"id": "bad-annotations", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": {}}]}]}}],
+    [{"type": "response.completed", "response": {"id": "bad-logprobs", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "logprobs": false}]}]}}],
+    [
+      {"type": "response.completed", "response": {"id": "not-an-array", "output": {}}}
+    ],
+    [
+      {"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "summary": []}},
+      {"type": "response.completed", "response": {"id": "null-output", "output": null}}
+    ],
+    [
+      {"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "summary": []}},
+      {"type": "response.completed", "response": {"id": "empty-output", "output": []}}
+    ],
+    [
+      {"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "summary": []}},
+      {"type": "response.output_item.done", "output_index": 2, "item": {"type": "message", "role": "assistant", "content": []}},
+      {"type": "response.completed", "response": {"id": "missing-index"}}
+    ],
+    [
+      {"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "summary": []}},
+      {"type": "response.completed", "response": {"id": "missing-reasoning", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]}]}}
+    ],
+    [
+      {"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "summary": []}},
+      {"type": "response.output_item.done", "output_index": 1, "item": {"type": "web_search_call", "id": "ws_1", "action": {"type": "search", "query": "clip", "sources": []}}},
+      {"type": "response.completed", "response": {"id": "missing-hosted-call", "output": [{"type": "reasoning", "summary": []}]}}
+    ],
+    [
+      {"type": "response.output_item.done", "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": [{"flag": false}]}]}},
+      {"type": "response.completed", "response": {"id": "bool-vs-number", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": [{"flag": 0}]}]}]}}
+    ],
+    [
+      {"type": "response.completed", "response": {"id": "empty-call-id", "output": [{"type": "function_call", "call_id": "", "name": "f", "arguments": "{}"}]}}
+    ],
+    [
+      {"type": "response.completed", "response": {"id": "empty-name", "output": [{"type": "function_call", "call_id": "c", "name": "", "arguments": "{}"}]}}
+    ],
+    [
+      {"type": "response.completed", "response": {"id": "null-model", "output": [{"type": "reasoning", "model": null, "summary": []}]}}
+    ],
+    [
+      {"type": "response.completed", "response": {"id": "numeric-model", "output": [{"type": "reasoning", "model": 1, "summary": []}]}}
+    ],
+    [
+      {"type": "response.completed", "response": {"id": "empty-model", "output": [{"type": "reasoning", "model": "", "summary": []}]}}
+    ],
+    [
+      {"type": "response.output_item.done", "item": {"type": "reasoning", "model": " padded ", "summary": []}},
+      {"type": "response.completed", "response": {"id": "padded-model"}}
+    ]
+  ],
+  "hints": {"prompt_cache_retention": "24h", "max_output_tokens": 4096},
+  "ignored": "max_output_tokens, prompt_cache_retention",
+  "rejected": [
+    {"metadata": null}, {"temperature": null}, {"top_p": null}, {"user": " "},
+    {"include": [""]}, {"include": [" "]}, {"include": [" padded"]}, {"include": ["padded "]}, {"include": ["a b"]},
+    {"include": ["a\tb"]}, {"include": ["a\nb"]}, {"include": ["a\rb"]}, {"include": ["a\u000bb"]}, {"include": ["a\fb"]},
+    {"tool_choice": {"type": "function", "name": "f", "function": {"name": "f"}}},
+    {"tool_choice": {"type": "function", "name": "f", "function": null}},
+    {"tool_choice": {"type": "function", "name": "f", "extra": false}},
+    {"tool_choice": {"type": "function", "function": {"name": "f"}, "extra": null}},
+    {"tool_choice": {"type": "function", "function": {"name": "f", "extra": false}}},
+    {"tool_choice": {"type": "function"}}, {"tool_choice": {"type": "function", "function": {}}},
+    {"tool_choice": {"type": "function", "name": ""}}, {"tool_choice": {"type": "function", "function": {"name": ""}}},
+    {"tool_choice": {"type": "function", "name": 1}}, {"tool_choice": {"type": "function", "function": {"name": true}}},
+    {"prompt_cache_key": ""}, {"prompt_cache_key": "   "},
+    {"client_metadata": {"session_id": " "}}, {"client_metadata": {"thread_id": ""}},
+    {"prompt_cache_key": "bad\r\nkey", "client_metadata": {"session_id": "valid"}},
+    {"prompt_cache_key": "bad\u0000key", "stream": true},
+    {"client_metadata": {"session_id": "bad\rsession"}},
+    {"client_metadata": {"thread_id": "bad\nthread"}},
+    {"client_metadata": {"thread_id": "bad\u007fthread"}},
+    {"input": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": "bad"}]}]},
+    {"input": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "logprobs": 0}]}]},
+    {"input": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "prompt_cache_breakpoint": null}]}]},
+    {"input": [{"type": "image_generation_call", "status": "completed", "result": null}]},
+    {"responses_lite": true, "parallel_tool_calls": false, "tools": [], "include": [], "input": [{"type": "image_generation_call", "status": "completed", "result": "AQID"}]},
+    {"responses_lite": true, "parallel_tool_calls": false, "tools": [], "include": [], "tool_choice": {"type": "web_search_preview"}},
+    {"max_output_tokens": 0}, {"max_output_tokens": -1}, {"max_output_tokens": 1.25},
+    {"max_output_tokens": 0.9999999999999999},
+    {"max_output_tokens": "16"}, {"max_output_tokens": true}, {"max_output_tokens": null, "stream": true},
+    {"max_output_tokens": 9007199254740992}, {"prompt_cache_retention": "in_memory"},
+    {"prompt_cache_retention": "24H"}, {"prompt_cache_retention": 24}, {"prompt_cache_retention": false},
+    {"prompt_cache_retention": null, "stream": true}, {"temperature": 0}, {"max_tokens": 16}, {"max_completion_tokens": 16},
+    {"store": true}, {"responses_lite": true},
+    {"stream_options": null}, {"stream": true, "stream_options": {"include_usage": null}},
+    {"truncation": "auto"}, {"truncation": false},
+    {"tools": [{"type": "function", "name": "f", "defer_loading": false}]},
+    {"tools": [{"type": "function", "name": "f", "allowed_callers": ["direct"]}]},
+    {"tools": [{"type": "function", "function": {"name": "f", "output_schema": {"type": "object"}}}]},
+    {"tools": [{"type": "function", "function": {"name": "f", "eager_input_streaming": true}}]},
+    {"input": [{"type": "function_call", "call_id": "", "name": "f", "arguments": "{}"}]},
+    {"input": [{"type": "function_call", "call_id": "c", "name": "", "arguments": "{}"}]},
+    {"input": [{"type": "reasoning", "model": null, "summary": []}]},
+    {"input": [{"type": "reasoning", "model": "", "summary": []}]},
+    {"metadata": {"tag": "unsupported"}}, {"tools": [{"type": []}]}, {"tool_choice": {"type": []}},
+    {"input": [{"type": null, "role": "user", "content": "x"}]},
+    {"input": [{"type": [], "role": "user", "content": "x"}]},
+    {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": ""}]}]},
+    {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": " \t\n\r\u000b\f"}]}]},
+    {"input": [{"role": "user", "content": [{"type": "input_audio", "audio_url": ""}]}]},
+    {"input": [{"role": "user", "content": [{"type": "input_audio", "audio_url": " \t\n\r\u000b\f"}]}]},
+    {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_image", "image_url": ""}]}]},
+    {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_image", "image_url": "  "}]}]},
+    {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_audio", "audio_url": ""}]}]},
+    {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_audio", "audio_url": "  "}]}]},
+    {"input": [{"role": "user", "content": [{"type": "input_text", "text": "x", "prompt_cache_breakpoint": {}}]}]},
+    {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AQID", "prompt_cache_breakpoint": false}]}]},
+    {"input": [{"role": "user", "content": [{"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==", "prompt_cache_breakpoint": 0}]}]},
+    {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_text", "text": "x", "prompt_cache_breakpoint": 0}]}]},
+    {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_image", "image_url": "data:image/png;base64,AQID", "prompt_cache_breakpoint": {}}]}]},
+    {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==", "prompt_cache_breakpoint": false}]}]},
+    {"input": [{"type": "web_search_call", "id": "ws_bad", "action": {"type": "search", "query": 1}}]},
+    {"input": [{"role": "user", "content": "x", "prompt_cache_breakpoint": false}]},
+    {"input": [{"type": "function_call_output", "call_id": "c", "output": "ok", "prompt_cache_breakpoint": 0}]},
+    {"input": [{"type": "reasoning", "summary": [], "prompt_cache_breakpoint": {}}]},
+    {"input": [{"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "x", "prompt_cache_breakpoint": false}]}]},
+    {"input": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "x", "prompt_cache_breakpoint": 0}]}]},
+    {"input": [{"type": "function_call_output", "id": [], "call_id": "c", "output": "ok"}]},
+    {"input": [{"type": "function_call_output", "status": false, "call_id": "c", "output": "ok"}]},
+    {"input": [{"type": "message", "role": "assistant", "content": "text", "status": false}]},
+    {"input": [{"role": "user", "content": "text", "status": "unknown"}]},
+    {"input": [{"type": "message", "role": "assistant", "content": "text", "phase": "unknown"}]},
+    {"input": [{"type": "function_call", "call_id": "c", "name": "read_media", "arguments": "{}", "encrypted_function_args": [0]}]},
+    {"input": [{"type": "reasoning", "encrypted_content": "opaque", "summary": [{"type": "summary_text", "text": 42}]}]},
+    {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_text", "text": 9}]}]},
+    {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_image", "image_url": {"url": "abc"}}]}]},
+    {"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_audio", "input_audio": {"format": "wav", "data": "AA=="}}]}]},
+    {"responses_lite": true, "parallel_tool_calls": false, "tools": [], "include": [], "input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_image", "detail": "auto", "image_url": "data:image/png;base64,AQID"}]}]}
+  ]
+}

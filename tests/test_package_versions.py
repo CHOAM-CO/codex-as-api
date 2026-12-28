@@ -74,6 +74,23 @@ def test_collect_versions_reads_every_release_version_surface(tmp_path: Path) ->
     assert check_package_versions.validate_versions(versions, "v1.2.3") == "1.2.3"
 
 
+def test_read_fastapi_app_version_accepts_direct_subclass(tmp_path: Path) -> None:
+    server = tmp_path / "server.py"
+    server.write_text(
+        'from fastapi import FastAPI\nclass CustomApp(FastAPI): pass\napp = CustomApp(version="1.2.3")\n',
+        encoding="utf-8",
+    )
+
+    assert check_package_versions.read_fastapi_app_version(server) == "1.2.3"
+
+
+def test_repository_fastapi_app_version_matches_pyproject() -> None:
+    root = check_package_versions.ROOT
+    assert check_package_versions.read_fastapi_app_version(
+        root / "src" / "codex_as_api" / "server.py"
+    ) == check_package_versions.read_toml_version(root / "pyproject.toml", "project")
+
+
 def test_validate_package_names_reads_every_published_identity(tmp_path: Path) -> None:
     write_release_metadata(tmp_path)
 

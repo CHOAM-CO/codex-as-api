@@ -148,7 +148,7 @@ jobs:
             binary: codex-as-api
             checks: true
           - platform: macos
-            runner: macos-latest
+            runner: macos-15-intel  # GitHub's hosted macOS arm64 runner pool lacked capacity for four consecutive release attempts
             binary: codex-as-api
             checks: false
           - platform: windows
@@ -184,13 +184,20 @@ jobs:
       - name: Package and inspect the Rust release archive
         shell: bash
         run: |
+          binary="target/release/${{ matrix.binary }}"
           set +e
-          CODEX_AS_API_PORT=0 "target/release/${{ matrix.binary }}"
+          CODEX_AS_API_PORT=0 "$binary"
           smoke_status=$?
           set -e
           test "$smoke_status" -eq 2
+          if [[ "${{ matrix.platform }}" == "macos" ]]; then
+            rustup target add aarch64-apple-darwin
+            cargo build --locked --release --target aarch64-apple-darwin
+            binary="target/aarch64-apple-darwin/release/${{ matrix.binary }}"
+            test "$(lipo -archs "$binary")" = arm64
+          fi
           python ../scripts/package_rust_release.py \
-            --binary "target/release/${{ matrix.binary }}" \
+            --binary "$binary" \
             --platform "${{ matrix.platform }}" \
             --version "${GITHUB_REF_NAME#v}" \
             --output-dir ../dist/rust

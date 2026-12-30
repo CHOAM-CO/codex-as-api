@@ -1873,14 +1873,16 @@ class ChatGPTOAuthProvider:
                 )
             elif typ == "response.completed":
                 response = event["response"]
-                if "output" in response:
-                    completed_output = response["output"]
-                    if not isinstance(completed_output, list):
-                        raise ChatGPTOAuthProtocolError("response.completed response.output must be an array")
-                    for item in completed_output:
+                raw_output = response.get("output")
+                if raw_output is not None and not isinstance(raw_output, list):
+                    raise ChatGPTOAuthProtocolError("response.completed response.output must be an array")
+                completed_output: list[dict[str, Any]] | None = None
+                if raw_output:
+                    for item in raw_output:
                         if not isinstance(item, dict):
                             raise ChatGPTOAuthProtocolError("response.output items must be objects")
                         _validate_response_output_item(item)
+                    completed_output = raw_output
                     committed_output = completed_output.copy()
                     for index, item in done.items():
                         completed = completed_output[index] if index < len(completed_output) else None
@@ -1904,7 +1906,9 @@ class ChatGPTOAuthProvider:
                     completed_response["object"] = "response"
                 completed_response.setdefault("status", "completed")
                 completed_response["model"] = model
-                completed_response.setdefault("output", committed_output)
+                completed_response["output"] = (
+                    completed_output if completed_output is not None else committed_output
+                )
                 events.close()
                 self._complete_response(state, prepared, response, committed_output)
                 yield {**event, "response": completed_response}

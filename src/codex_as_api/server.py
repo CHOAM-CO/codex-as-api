@@ -651,7 +651,7 @@ app = _DeliveryApp(
     title="codex-as-api",
     lifespan=_lifespan,
     description="Local OpenAI-compatible API server backed by ChatGPT/Codex OAuth.",
-    version="1.2.0",
+    version="1.2.1",
     redirect_slashes=False,
 )
 

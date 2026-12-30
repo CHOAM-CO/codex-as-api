@@ -1689,9 +1689,12 @@ export class ChatGPTOAuthProvider {
         done.set(index, cloneJson(event.item as Record<string, unknown>));
       } else if (typ === "response.completed") {
         const response = event.response as Record<string, unknown>;
+        const completedOutput = Array.isArray(response.output) && response.output.length > 0
+          ? (response.output as Record<string, unknown>[])
+          : undefined;
         let committedOutput: Record<string, unknown>[];
-        if (Object.hasOwn(response, "output")) {
-          committedOutput = (response.output as Record<string, unknown>[]).slice();
+        if (completedOutput !== undefined) {
+          committedOutput = completedOutput.slice();
           for (const [index, item] of done) {
             const completed = committedOutput[index];
             if (!completed || Object.entries(item).some(([key, value]) =>
@@ -1716,7 +1719,7 @@ export class ChatGPTOAuthProvider {
         }
         const model = (response.model ?? prepared.slug) as string;
         const completed = copyJsonObject(response, {
-          output: response.output ?? committedOutput,
+          output: completedOutput ?? committedOutput,
           object: response.object ?? "response",
           status: response.status ?? "completed",
           model,
@@ -2868,7 +2871,7 @@ function validateResponseEvent(event: Record<string, unknown>): boolean {
     }
   } else if (eventType === "response.completed") {
     const response = completedResponseFromEvent(event);
-    if (Object.hasOwn(response, "output")) {
+    if (response.output != null) {
       if (!Array.isArray(response.output)) {
         throw new ChatGPTOAuthProtocolError("response.completed response.output must be an array");
       }

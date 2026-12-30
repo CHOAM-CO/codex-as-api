@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.2.1
+
+### Native Responses empty completion output reconstruction (Python, TypeScript, and Rust)
+
+- Reconstruct `response.completed` output items from streamed `response.output_item.done` events when the upstream ChatGPT / Codex Responses stream returns `"output": []` or `"output": null` in `response.completed` (such as on `responses_lite: false` tool and reasoning streams), matching omitted-`output` behavior across Python, TypeScript (HTTP SSE and WebSocket), and Rust while preserving strict validation on non-empty `response.output` arrays and missing `output_index` gaps.
+
 ## v1.2.0
 
 ### Native Responses media and SDK compatibility (Python, TypeScript, and Rust)

@@ -6082,3 +6082,115 @@ def test_derive_transcribe_url_matches_codex_cli_rules(base_url, expected):
     from codex_as_api.provider import _derive_transcribe_url
 
     assert _derive_transcribe_url(base_url) == expected
+
+
+@pytest.mark.parametrize("completed_output_field", [[], None])
+def test_native_responses_restores_done_items_when_completed_output_is_empty_or_null(
+    monkeypatch,
+    completed_output_field,
+):
+    provider = ChatGPTOAuthProvider()
+    done_items = [
+        {
+            "type": "reasoning",
+            "id": "rs_empty_1",
+            "encrypted_content": "enc_empty_1",
+            "summary": [{"type": "summary_text", "text": "Check tool"}],
+        },
+        {
+            "type": "function_call",
+            "id": "fc_empty_1",
+            "call_id": "call_empty_1",
+            "name": "lookup",
+            "arguments": '{"q":"status"}',
+        },
+        {
+            "type": "message",
+            "id": "msg_empty_1",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Checking now."}],
+        },
+    ]
+    seen_inputs: list[object] = []
+    turn = 0
+
+    def fake_post_sse(_path, payload, extra_headers=None, catalog_key=None):
+        nonlocal turn
+        del extra_headers, catalog_key
+        seen_inputs.append(deepcopy(payload["input"]))
+        turn += 1
+        if turn == 1:
+            for output_index, item in enumerate(done_items):
+                yield {"type": "response.output_item.done", "output_index": output_index, "item": deepcopy(item)}
+            yield {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_empty_completed",
+                    "object": "response",
+                    "status": "completed",
+                    "output": completed_output_field,
+                },
+            }
+            return
+        yield {
+            "type": "response.completed",
+            "response": {
+                "id": f"resp_followup_{turn}",
+                "object": "response",
+                "status": "completed",
+                "output": [],
+            },
+        }
+
+    monkeypatch.setattr(provider, "_post_sse", fake_post_sse)
+
+    emitted = list(provider.create_responses_stream(model="gpt-5.5", input="Turn 1", responses_lite=False))
+    assert emitted[-1]["type"] == "response.completed"
+    assert emitted[-1]["response"]["output"] == done_items
+
+    # Follow-up via previous_response_id must replay the restored items in order.
+    provider.create_response(
+        model="gpt-5.5",
+        input=[{"type": "function_call_output", "call_id": "call_empty_1", "output": "ok"}],
+        previous_response_id="resp_empty_completed",
+        responses_lite=False,
+    )
+    assert seen_inputs[1] == [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Turn 1"}]},
+        *done_items,
+        {"type": "function_call_output", "call_id": "call_empty_1", "output": "ok"},
+    ]
+
+    # Cross-model replay drops reasoning verified to gpt-5.5 while preserving non-reasoning items.
+    provider.create_response(
+        model="gpt-5.4",
+        input=[],
+        previous_response_id="resp_empty_completed",
+        responses_lite=False,
+    )
+    assert seen_inputs[2] == [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Turn 1"}]},
+        done_items[1],
+        done_items[2],
+    ]
+
+    # Non-streaming create_response also restores output and derives output_text.
+    turn = 0
+    non_streaming = provider.create_response(model="gpt-5.5", input="Turn 1", responses_lite=False)
+    assert non_streaming["output"] == done_items
+    assert non_streaming["output_text"] == "Checking now."
+
+
+def test_native_responses_still_rejects_partial_non_empty_completed_output(monkeypatch):
+    provider = ChatGPTOAuthProvider()
+    first = {"type": "reasoning", "id": "rs_partial", "summary": []}
+    second = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}
+    events = [
+        {"type": "response.output_item.done", "output_index": 0, "item": first},
+        {"type": "response.output_item.done", "output_index": 1, "item": second},
+        {"type": "response.completed", "response": {"id": "resp_partial", "output": [first]}},
+    ]
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: (yield from events))
+
+    with pytest.raises(ChatGPTOAuthProtocolError, match="response.output disagrees with output_item.done at index 1"):
+        provider.create_response(model="gpt-5.5", input="hi", responses_lite=False)

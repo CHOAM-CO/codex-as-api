@@ -6133,4 +6133,128 @@ describe("Native /v1/responses parity", () => {
       ["response.output_text.delta", "response.completed"],
     );
   });
+
+  for (const completedOutputField of [[], null] as const) {
+    it(`restores output_item.done items when responses_lite: false completed.output is ${JSON.stringify(completedOutputField)}`, async () => {
+      const provider = testProvider();
+      const doneItems: Record<string, unknown>[] = [
+        {
+          type: "reasoning",
+          id: "rs_empty_1",
+          encrypted_content: "enc_empty_1",
+          summary: [{ type: "summary_text", text: "Check tool" }],
+        },
+        {
+          type: "function_call",
+          id: "fc_empty_1",
+          call_id: "call_empty_1",
+          name: "lookup",
+          arguments: "{\"q\":\"status\"}",
+        },
+        {
+          type: "message",
+          id: "msg_empty_1",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Checking now." }],
+        },
+      ];
+      const seenInputs: unknown[] = [];
+      let turn = 0;
+
+      (provider as unknown as {
+        postSSE(path: string, payload: Record<string, unknown>): AsyncGenerator<Record<string, unknown>>;
+      }).postSSE = async function* (_path, payload) {
+        seenInputs.push(payload.input);
+        turn += 1;
+        if (turn === 1) {
+          for (const [output_index, item] of doneItems.entries()) {
+            yield { type: "response.output_item.done", output_index, item };
+          }
+          yield {
+            type: "response.completed",
+            response: {
+              id: "resp_empty_completed",
+              object: "response",
+              status: "completed",
+              output: completedOutputField,
+            },
+          };
+          return;
+        }
+        yield {
+          type: "response.completed",
+          response: { id: `resp_followup_${turn}`, object: "response", status: "completed", output: [] },
+        };
+      };
+
+      const emitted: Record<string, unknown>[] = [];
+      for await (const event of await provider.createResponsesStream({
+        model: "gpt-5.5",
+        input: "Turn 1",
+        responsesLite: false,
+      })) {
+        emitted.push(event);
+      }
+      const completedEvent = emitted.at(-1);
+      assert.equal(completedEvent?.type, "response.completed");
+      const completedResponse = completedEvent?.response as Record<string, unknown>;
+      assert.deepEqual(completedResponse.output, doneItems);
+
+      // Follow-up via previousResponseId must replay the restored items in order.
+      await provider.createResponse({
+        model: "gpt-5.5",
+        input: [{ type: "function_call_output", call_id: "call_empty_1", output: "ok" }],
+        previousResponseId: "resp_empty_completed",
+        responsesLite: false,
+      });
+      assert.deepEqual(seenInputs[1], [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "Turn 1" }] },
+        ...doneItems,
+        { type: "function_call_output", call_id: "call_empty_1", output: "ok" },
+      ]);
+      // Cross-model replay drops reasoning verified to gpt-5.5 while preserving non-reasoning items.
+      await provider.createResponse({
+        model: "gpt-5.4",
+        input: [],
+        previousResponseId: "resp_empty_completed",
+        responsesLite: false,
+      });
+      assert.deepEqual(seenInputs[2], [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "Turn 1" }] },
+        doneItems[1],
+        doneItems[2],
+      ]);
+
+      // Non-streaming createResponse also restores output and derives output_text.
+      turn = 0;
+      const nonStreaming = await provider.createResponse({
+        model: "gpt-5.5",
+        input: "Turn 1",
+        responsesLite: false,
+      });
+      assert.deepEqual(nonStreaming.output, doneItems);
+      assert.equal(nonStreaming.output_text, "Checking now.");
+    });
+  }
+
+  it("still rejects partial non-empty completed.output shorter than output_item.done", async () => {
+    const provider = testProvider();
+    const first = { type: "reasoning", id: "rs_partial", summary: [] };
+    const second = { type: "message", role: "assistant", content: [{ type: "output_text", text: "hi" }] };
+    (provider as unknown as {
+      postSSE(): AsyncGenerator<Record<string, unknown>>;
+    }).postSSE = async function* () {
+      yield { type: "response.output_item.done", output_index: 0, item: first };
+      yield { type: "response.output_item.done", output_index: 1, item: second };
+      yield {
+        type: "response.completed",
+        response: { id: "resp_partial", output: [first] },
+      };
+    };
+
+    await assert.rejects(
+      provider.createResponse({ model: "gpt-5.5", input: "hi", responsesLite: false }),
+      /response\.output disagrees with output_item\.done at index 1/,
+    );
+  });
 });

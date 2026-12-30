@@ -2938,17 +2938,22 @@ impl ChatGPTOAuthProvider {
                     "response.completed" => {
                         // emit_sse_block has already validated the response envelope and done items.
                         let response = event["response"].as_object_mut().unwrap();
-                        if let Some(output) = response.get("output") {
-                            let output = output.as_array().ok_or_else(|| {
-                                ProviderError::UpstreamProtocol(
+                        let has_non_empty_output = match response.get("output") {
+                            None | Some(Value::Null) => false,
+                            Some(Value::Array(output)) => {
+                                for item in output {
+                                    validate_response_output_item(item)?;
+                                }
+                                !output.is_empty()
+                            }
+                            Some(_) => {
+                                return Err(ProviderError::UpstreamProtocol(
                                     "response.completed response.output must be an array"
                                         .to_string(),
-                                )
-                            })?;
-                            for item in output {
-                                validate_response_output_item(item)?;
+                                ));
                             }
-                        } else {
+                        };
+                        if !has_non_empty_output {
                             if done.keys().copied().ne(0..done.len()) {
                                 return Err(ProviderError::UpstreamProtocol(
                                     "response.output_item.done has a gap in output_index"
@@ -12911,5 +12916,305 @@ mod tests {
             transcribe_url_for_base("http://127.0.0.1:18081"),
             "http://127.0.0.1:18081/transcribe"
         );
+    }
+
+    #[test]
+    fn native_responses_restores_done_items_when_completed_output_is_empty_or_null() {
+        use std::io::{Read, Write};
+
+        let done_items = vec![
+            json!({
+                "type": "reasoning",
+                "id": "rs_empty_1",
+                "encrypted_content": "enc_empty_1",
+                "summary": [{"type": "summary_text", "text": "Check tool"}]
+            }),
+            json!({
+                "type": "function_call",
+                "id": "fc_empty_1",
+                "call_id": "call_empty_1",
+                "name": "lookup",
+                "arguments": "{\"q\":\"status\"}"
+            }),
+            json!({
+                "type": "message",
+                "id": "msg_empty_1",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Checking now."}]
+            }),
+        ];
+
+        for completed_output_field in [json!([]), Value::Null] {
+            let auth_path = std::env::temp_dir().join(format!(
+                "codex-provider-empty-completed-{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::write(
+                &auth_path,
+                serde_json::to_vec(&json!({
+                    "auth_mode": "chatgpt",
+                    "tokens": {
+                        "access_token": "header.e30.signature",
+                        "refresh_token": "refresh-token",
+                        "id_token": "header.e30.signature",
+                        "account_id": TEST_ACCOUNT_ID
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let server_items = done_items.clone();
+            let server_output_field = completed_output_field.clone();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut seen_bodies: Vec<Value> = Vec::new();
+                for step in 0..4 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut buf = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    let mut content_length = None;
+                    let mut header_end = None;
+                    loop {
+                        let read = stream.read(&mut chunk).unwrap();
+                        if read == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..read]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let head = String::from_utf8_lossy(&buf[..pos]);
+                                for line in head.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse::<usize>().ok();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some(end), Some(len)) = (header_end, content_length) {
+                            if buf.len() >= end + len {
+                                let body: Value =
+                                    serde_json::from_slice(&buf[end..end + len]).unwrap();
+                                seen_bodies.push(body);
+                                break;
+                            }
+                        }
+                    }
+
+                    let body = if step == 0 || step == 3 {
+                        let mut sse = String::new();
+                        for (output_index, item) in server_items.iter().enumerate() {
+                            let ev = json!({
+                                "type": "response.output_item.done",
+                                "output_index": output_index,
+                                "item": item
+                            });
+                            sse.push_str(&format!(
+                                "data: {}\n\n",
+                                serde_json::to_string(&ev).unwrap()
+                            ));
+                        }
+                        let completed = json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": if step == 0 { "resp_empty_completed" } else { "resp_empty_nonstream" },
+                                "object": "response",
+                                "status": "completed",
+                                "output": server_output_field
+                            }
+                        });
+                        sse.push_str(&format!(
+                            "data: {}\n\n",
+                            serde_json::to_string(&completed).unwrap()
+                        ));
+                        sse
+                    } else {
+                        let completed = json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": format!("resp_followup_{step}"),
+                                "object": "response",
+                                "status": "completed",
+                                "output": []
+                            }
+                        });
+                        format!("data: {}\n\n", serde_json::to_string(&completed).unwrap())
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                    stream.flush().unwrap();
+                }
+                seen_bodies
+            });
+
+            let provider = ChatGPTOAuthProvider::new(
+                "gpt-5.5".to_string(),
+                format!("http://{address}"),
+                Some(auth_path.to_string_lossy().to_string()),
+                Some(std::time::Duration::from_secs(2)),
+            )
+            .unwrap();
+            let responses_lite = json!(false);
+
+            // 1. Streaming path restores committed output in the emitted response.completed event.
+            let prepared1 = provider
+                .prepare_native_responses_stream(
+                    &json!("Turn 1"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    resolved_model_for_test("gpt-5.5", false, true),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&responses_lite),
+                    None,
+                    &GenerationControls::default(),
+                )
+                .unwrap();
+            let mut emitted_events = Vec::new();
+            provider
+                .stream_prepared_native_responses(prepared1, |ev| {
+                    emitted_events.push(ev);
+                    Ok(())
+                })
+                .unwrap();
+            let completed_event = emitted_events.last().unwrap();
+            assert_eq!(completed_event["type"], "response.completed");
+            assert_eq!(completed_event["response"]["output"], json!(done_items));
+
+            // 2. Follow-up via previous_response_id replays restored items in order.
+            let prepared2 = provider
+                .prepare_native_responses_stream(
+                    &json!([{"type": "function_call_output", "call_id": "call_empty_1", "output": "ok"}]),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("resp_empty_completed"),
+                    resolved_model_for_test("gpt-5.5", false, true),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&responses_lite),
+                    None,
+                    &GenerationControls::default(),
+                )
+                .unwrap();
+            provider.create_native_response(prepared2).unwrap();
+
+            // 3. Cross-model replay drops reasoning verified to gpt-5.5 while preserving other items.
+            let prepared3 = provider
+                .prepare_native_responses_stream(
+                    &json!([]),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("resp_empty_completed"),
+                    resolved_model_for_test("gpt-5.4", false, true),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&responses_lite),
+                    None,
+                    &GenerationControls::default(),
+                )
+                .unwrap();
+            provider.create_native_response(prepared3).unwrap();
+
+            // 4. Non-streaming create_native_response restores output and derives output_text.
+            let prepared4 = provider
+                .prepare_native_responses_stream(
+                    &json!("Turn 1"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    resolved_model_for_test("gpt-5.5", false, true),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&responses_lite),
+                    None,
+                    &GenerationControls::default(),
+                )
+                .unwrap();
+            let non_streaming = provider.create_native_response(prepared4).unwrap();
+            assert_eq!(non_streaming["output"], json!(done_items));
+            assert_eq!(non_streaming["output_text"], "Checking now.");
+
+            let seen_bodies = server.join().unwrap();
+            std::fs::remove_file(auth_path).unwrap();
+            assert_eq!(
+                seen_bodies[1]["input"],
+                json!([
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Turn 1"}]},
+                    done_items[0],
+                    done_items[1],
+                    done_items[2],
+                    {"type": "function_call_output", "call_id": "call_empty_1", "output": "ok"}
+                ])
+            );
+            assert_eq!(
+                seen_bodies[2]["input"],
+                json!([
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Turn 1"}]},
+                    done_items[1],
+                    done_items[2]
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn native_responses_still_rejects_partial_non_empty_completed_output() {
+        let first = json!({"type": "reasoning", "id": "rs_partial", "summary": []});
+        let second = json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]});
+        let events = vec![
+            json!({"type": "response.output_item.done", "output_index": 0, "item": first}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": second}),
+            json!({"type": "response.completed", "response": {"id": "resp_partial", "output": [first]}}),
+        ];
+        with_response_events(events, |provider, mut prepared| {
+            prepared.request.payload["model"] = json!("gpt-5.5");
+            let err = provider.create_native_response(prepared).unwrap_err();
+            assert!(
+                matches!(err, ProviderError::UpstreamProtocol(ref msg) if msg.contains("response.output disagrees with output_item.done at index 1")),
+                "unexpected error: {err:?}"
+            );
+        });
     }
 }

@@ -414,16 +414,13 @@
     ],
     [
       {"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "summary": []}},
-      {"type": "response.completed", "response": {"id": "null-output", "output": null}}
-    ],
-    [
-      {"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "summary": []}},
-      {"type": "response.completed", "response": {"id": "empty-output", "output": []}}
+      {"type": "response.output_item.done", "output_index": 2, "item": {"type": "message", "role": "assistant", "content": []}},
+      {"type": "response.completed", "response": {"id": "missing-index"}}
     ],
     [
       {"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "summary": []}},
       {"type": "response.output_item.done", "output_index": 2, "item": {"type": "message", "role": "assistant", "content": []}},
-      {"type": "response.completed", "response": {"id": "missing-index"}}
+      {"type": "response.completed", "response": {"id": "missing-index-empty-output", "output": []}}
     ],
     [
       {"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "summary": []}},

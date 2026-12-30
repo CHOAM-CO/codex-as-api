@@ -1265,7 +1265,7 @@ it("never resends full input on a new socket if the full retry disconnected befo
 });
 
 for (const [terminal, status, hint] of [
-  [{ type: "response.completed", response: { id: "bad", output: null } }, 502, null],
+  [{ type: "response.completed", response: { id: "bad", output: {} } }, 502, null],
   [{ type: "error", status: 429, headers: { "Retry-After": 17 } }, 429, "17"],
 ] as const) {
   it(`keeps ignored annotations from exposing a reused WS prelude before ${status}`, async t => {
@@ -1282,7 +1282,7 @@ for (const [terminal, status, hint] of [
   });
 }
 
-for (const output of [null, [null], [{ type: "web_search_call" }]]) {
+for (const output of [{}, [null], [{ type: "web_search_call" }]]) {
   it(`rejects malformed completed output ${JSON.stringify(output)} before reused WS prelude`, async t => {
     const { server, post, frames } = await fixture(t, {
       reply: n => n === 2 ? [events(n)[0], { type: "response.completed", response: { id: "bad", output } }] : events(n),
@@ -1912,4 +1912,31 @@ it("does not commit malformed, incomplete, or conflicting output to local or WS 
   assert.equal(frames.length, media.invalid_streams.length);
   assert.equal(handshakes.length, frames.length);
   assert.ok(frames.every(frame => frame.previous_response_id === undefined));
+});
+
+it("restores done items when WS response.completed arrives with empty output and continues on the same socket", async t => {
+  const doneItems: Item[] = [
+    { type: "reasoning", id: "rs_ws_1", encrypted_content: "enc_ws_1", summary: [{ type: "summary_text", text: "plan" }] },
+    { type: "function_call", id: "fc_ws_1", call_id: "call_ws_1", name: "lookup", arguments: "{\"id\":1}" },
+    { type: "message", id: "msg_ws_1", role: "assistant", content: [{ type: "output_text", text: "Calling tool." }] },
+  ];
+  const { provider, frames, handshakes } = await fixture(t, {
+    transport: "ws",
+    reply: n => n === 1 ? [
+      ...doneItems.map((item, output_index) => ({ type: "response.output_item.done", output_index, item })),
+      { type: "response.completed", response: { id: "resp_ws_empty", output: [] } },
+    ] : events(n),
+  });
+  const first = await provider.createResponse({ ...request, input: "first", responsesLite: false });
+  assert.deepEqual(first.output, doneItems);
+  assert.equal(first.output_text, "Calling tool.");
+  const toolResult = { type: "function_call_output", call_id: "call_ws_1", output: "done" };
+  await provider.createResponse({
+    ...request,
+    input: [...frames[0].input, ...doneItems, toolResult],
+    responsesLite: false,
+  });
+  assert.equal(handshakes.length, 1);
+  assert.equal(frames[1].previous_response_id, "resp_ws_empty");
+  assert.deepEqual(frames[1].input, [toolResult]);
 });

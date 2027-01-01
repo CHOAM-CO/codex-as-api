@@ -2918,84 +2918,23 @@ impl ChatGPTOAuthProvider {
             &client_version,
             prepared.cancellation.clone(),
             |mut event| {
-                match event["type"].as_str().unwrap() {
-                    "response.output_item.done" => {
-                        let index = event["output_index"]
-                            .as_f64()
-                            .map_or(done.len(), |n| n as usize);
-                        if done.insert(index, event["item"].clone()).is_some() {
-                            return Err(ProviderError::UpstreamProtocol(
-                                "response.output_item.done has duplicate output_index".to_string(),
-                            ));
+                if let Some(committed_output) =
+                    reconcile_native_response_event(&mut event, &mut done)?
+                {
+                    let response = event["response"].as_object_mut().unwrap();
+                    for (key, default) in [
+                        ("object", "response"),
+                        ("status", "completed"),
+                        ("model", model_slug.as_str()),
+                    ] {
+                        if response.get(key).is_none_or(Value::is_null) {
+                            response.insert(key.to_owned(), Value::String(default.to_owned()));
                         }
                     }
-                    "response.incomplete" => {
-                        return Err(ProviderError::UpstreamTransport(response_failure_message(
-                            &event,
-                            "incomplete",
-                        )));
-                    }
-                    "response.completed" => {
-                        // emit_sse_block has already validated the response envelope and done items.
-                        let response = event["response"].as_object_mut().unwrap();
-                        let has_non_empty_output = match response.get("output") {
-                            None | Some(Value::Null) => false,
-                            Some(Value::Array(output)) => {
-                                for item in output {
-                                    validate_response_output_item(item)?;
-                                }
-                                !output.is_empty()
-                            }
-                            Some(_) => {
-                                return Err(ProviderError::UpstreamProtocol(
-                                    "response.completed response.output must be an array"
-                                        .to_string(),
-                                ));
-                            }
-                        };
-                        if !has_non_empty_output {
-                            if done.keys().copied().ne(0..done.len()) {
-                                return Err(ProviderError::UpstreamProtocol(
-                                    "response.output_item.done has a gap in output_index"
-                                        .to_string(),
-                                ));
-                            }
-                            let output = std::mem::take(&mut done).into_values().collect();
-                            response.insert("output".to_string(), Value::Array(output));
-                        }
-                        let mut committed_output = response["output"].as_array().unwrap().clone();
-                        for (&index, item) in &done {
-                            let mismatch = || {
-                                ProviderError::UpstreamProtocol(format!(
-                                    "response.output disagrees with output_item.done at index {index}"
-                                ))
-                            };
-                            let completed = committed_output.get_mut(index).ok_or_else(mismatch)?;
-                            for (key, value) in item.as_object().unwrap() {
-                                match completed.get(key) {
-                                    Some(actual) if json_equal(actual, value) => {}
-                                    None if item["type"] == "reasoning" && key == "model" => {
-                                        completed[key] = value.clone();
-                                    }
-                                    _ => return Err(mismatch()),
-                                }
-                            }
-                        }
-                        for (key, default) in [
-                            ("object", "response"),
-                            ("status", "completed"),
-                            ("model", model_slug.as_str()),
-                        ] {
-                            if response.get(key).is_none_or(Value::is_null) {
-                                response.insert(key.to_owned(), Value::String(default.to_owned()));
-                            }
-                        }
-                        let id = response["id"].as_str().unwrap().to_owned();
-                        let model = response["model"].as_str().unwrap().to_owned();
-                        check_sse_active(prepared.cancellation.as_deref())?;
-                        completion = Some((id, committed_output, model));
-                    }
-                    _ => {}
+                    let id = response["id"].as_str().unwrap().to_owned();
+                    let model = response["model"].as_str().unwrap().to_owned();
+                    check_sse_active(prepared.cancellation.as_deref())?;
+                    completion = Some((id, committed_output, model));
                 }
                 emit(event)
             },
@@ -4783,6 +4722,86 @@ fn validate_added_response_output_item(item: &Value) -> Result<(), ProviderError
         }
     }
     Ok(())
+}
+
+fn reconcile_native_response_event(
+    event: &mut Value,
+    done: &mut BTreeMap<usize, Value>,
+) -> Result<Option<Vec<Value>>, ProviderError> {
+    match event["type"].as_str().unwrap() {
+        "response.output_item.done" => {
+            let index = event["output_index"]
+                .as_f64()
+                .map_or(done.len(), |n| n as usize);
+            if done.insert(index, event["item"].clone()).is_some() {
+                return Err(ProviderError::UpstreamProtocol(
+                    "response.output_item.done has duplicate output_index".to_string(),
+                ));
+            }
+        }
+        "response.incomplete" => {
+            return Err(ProviderError::UpstreamTransport(response_failure_message(
+                event,
+                "incomplete",
+            )));
+        }
+        "response.completed" => {
+            // emit_sse_block has already validated the response envelope and done items.
+            let response = event["response"].as_object_mut().unwrap();
+            let has_non_empty_output = match response.get("output") {
+                None | Some(Value::Null) => false,
+                Some(Value::Array(output)) => {
+                    for item in output {
+                        validate_response_output_item(item)?;
+                    }
+                    !output.is_empty()
+                }
+                Some(_) => {
+                    return Err(ProviderError::UpstreamProtocol(
+                        "response.completed response.output must be an array".to_string(),
+                    ));
+                }
+            };
+            if !has_non_empty_output {
+                if done.keys().copied().ne(0..done.len()) {
+                    return Err(ProviderError::UpstreamProtocol(
+                        "response.output_item.done has a gap in output_index".to_string(),
+                    ));
+                }
+                let output = std::mem::take(done).into_values().collect();
+                response.insert("output".to_string(), Value::Array(output));
+            }
+            let output = response.get_mut("output").unwrap().as_array_mut().unwrap();
+            let mut committed_output = output.clone();
+            for (&index, item) in done.iter() {
+                let mismatch = || {
+                    ProviderError::UpstreamProtocol(format!(
+                        "response.output disagrees with output_item.done at index {index}"
+                    ))
+                };
+                let completed = committed_output.get_mut(index).ok_or_else(mismatch)?;
+                let sealed_at_completion = item["type"] == "reasoning"
+                    && item.get("encrypted_content") == Some(&Value::Null)
+                    && completed["encrypted_content"].is_string();
+                for (key, value) in item.as_object().unwrap() {
+                    match completed.get(key) {
+                        Some(actual) if json_equal(actual, value) => {}
+                        Some(_) if sealed_at_completion && key == "encrypted_content" => {}
+                        None if item["type"] == "reasoning" && key == "model" => {
+                            completed[key] = value.clone();
+                            if sealed_at_completion {
+                                output[index][key] = value.clone();
+                            }
+                        }
+                        _ => return Err(mismatch()),
+                    }
+                }
+            }
+            return Ok(Some(committed_output));
+        }
+        _ => {}
+    }
+    Ok(None)
 }
 
 fn json_equal(left: &Value, right: &Value) -> bool {
@@ -13196,6 +13215,76 @@ mod tests {
                     done_items[2]
                 ])
             );
+        }
+    }
+
+    #[test]
+    fn native_responses_emit_and_replay_reasoning_sealed_at_completion() {
+        let sealed = json!({
+            "type": "reasoning", "id": "rs_1", "encrypted_content": "gAAAA_cipher",
+            "summary": [{"type": "summary_text", "text": "Check"}]
+        });
+        let message = json!({"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"OK"}]});
+        for model in [None, Some("gpt-5.4")] {
+            let mut expected = sealed.clone();
+            if let Some(model) = model {
+                expected["model"] = json!(model);
+            }
+            let mut item = expected.clone();
+            item["encrypted_content"] = Value::Null;
+            let events = [
+                json!({"type":"response.output_item.done", "output_index":0, "item":item}),
+                json!({"type":"response.output_item.done", "output_index":1, "item":message}),
+                json!({"type":"response.completed", "response":{"id":"resp_1", "output":[sealed, message]}}),
+            ];
+            let store = ResponseChainStore::new(RESPONSE_CHAIN_CAPACITY);
+            let mut done = BTreeMap::new();
+            for event in events {
+                let mut block = vec![format!("data: {event}")];
+                emit_sse_block(&mut block, &[], &mut |mut event, terminal| {
+                    let output = reconcile_native_response_event(&mut event, &mut done)?;
+                    assert_eq!(output.is_some(), terminal);
+                    if let Some(output) = output {
+                        let response = &event["response"];
+                        assert_eq!(response["output"], json!([expected, message]));
+                        store.commit_for_model(
+                            TEST_ACCOUNT_ID,
+                            response["id"].as_str().unwrap(),
+                            &ReplayInput::default(),
+                            output,
+                            None,
+                            "gpt-5.5",
+                            None,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let replay = store
+                .replay_input(TEST_ACCOUNT_ID, Some("resp_1"), None, vec![])
+                .unwrap();
+            assert_eq!(replay.items, [expected, message.clone()]);
+            assert_eq!(
+                replay.wire_input(model.unwrap_or("gpt-5.5")),
+                [sealed.clone(), message.clone()]
+            );
+        }
+    }
+
+    #[test]
+    fn native_responses_reject_changed_ciphertext_or_reasoning_id() {
+        let sealed =
+            json!({"type":"reasoning", "id":"rs_1", "summary":[], "encrypted_content":"cipher_b"});
+        for (id, ciphertext) in [("rs_1", Some("cipher_a")), ("rs_2", None)] {
+            let item =
+                json!({"type":"reasoning", "id":id, "summary":[], "encrypted_content":ciphertext});
+            let mut done = BTreeMap::from([(0, item)]);
+            let mut event = json!({"type":"response.completed", "response":{"id":"conflict", "output":[sealed]}});
+            assert!(matches!(
+                reconcile_native_response_event(&mut event, &mut done),
+                Err(ProviderError::UpstreamProtocol(_))
+            ));
         }
     }
 

@@ -6181,6 +6181,53 @@ def test_native_responses_restores_done_items_when_completed_output_is_empty_or_
     assert non_streaming["output_text"] == "Checking now."
 
 
+@pytest.mark.parametrize("source", [{}, {"model": "gpt-5.4"}])
+def test_native_responses_emit_and_replay_reasoning_sealed_at_completion(monkeypatch, model_catalog_snapshot, source):
+    provider = ChatGPTOAuthProvider()
+    reasoning = {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Check"}]}
+    done = {**reasoning, **source, "encrypted_content": None}
+    sealed = {**reasoning, "encrypted_content": "gAAAA_cipher"}
+    message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]}
+    events = [
+        {"type": "response.output_item.done", "output_index": 0, "item": done},
+        {"type": "response.output_item.done", "output_index": 1, "item": message},
+        {"type": "response.completed", "response": {"id": "resp_1", "output": [sealed, message]}},
+    ]
+    inputs = []
+
+    def open_request(request, **kwargs):
+        inputs.append(json.loads(request.data)["input"])
+        reply = events if len(inputs) == 1 else [{"type": "response.completed", "response": {"id": "resp_2"}}]
+        return _BufferedUpstreamResponse("".join(f"data: {json.dumps(event)}\n\n" for event in reply).encode())
+
+    token = _test_token()
+    token.account_id = model_catalog_snapshot.account_id
+    monkeypatch.setattr(provider_module, "token_for_request", lambda _path: token)
+    monkeypatch.setattr(provider_module, "_urlopen_no_redirect", open_request)
+    emitted = list(provider.create_responses_stream(model="gpt-5.5", input="hi", responses_lite=False))
+    assert emitted[-1]["type"] == "response.completed"
+    completed = emitted[-1]["response"]
+    assert completed["output"] == [{**sealed, **source}, message]
+    provider.create_response(
+        model=source.get("model", "gpt-5.5"), input=[], previous_response_id=completed["id"], responses_lite=False,
+    )
+    assert inputs[1] == [*normalize_native_responses_input("hi"), sealed, message]
+
+
+@pytest.mark.parametrize(("item_id", "ciphertext"), [("rs_1", "cipher_a"), ("rs_2", None)])
+def test_native_responses_reject_changed_ciphertext_or_reasoning_id(monkeypatch, item_id, ciphertext):
+    provider = ChatGPTOAuthProvider()
+    sealed = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "cipher_b"}
+    item = {**sealed, "id": item_id, "encrypted_content": ciphertext}
+    events = [
+        {"type": "response.output_item.done", "item": item},
+        {"type": "response.completed", "response": {"id": "conflict", "output": [sealed]}},
+    ]
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: (yield from events))
+    with pytest.raises(ChatGPTOAuthProtocolError):
+        provider.create_response(model="gpt-5.5", input="hi")
+
+
 def test_native_responses_still_rejects_partial_non_empty_completed_output(monkeypatch):
     provider = ChatGPTOAuthProvider()
     first = {"type": "reasoning", "id": "rs_partial", "summary": []}

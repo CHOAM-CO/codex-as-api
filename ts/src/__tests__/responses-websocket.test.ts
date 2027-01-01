@@ -1914,6 +1914,26 @@ it("does not commit malformed, incomplete, or conflicting output to local or WS 
   assert.ok(frames.every(frame => frame.previous_response_id === undefined));
 });
 
+it("continues on the same socket with reasoning sealed at completion", async t => {
+  const sealed = { ...reasoning, encrypted_content: "gAAAA_cipher" };
+  const { provider, frames, handshakes } = await fixture(t, {
+    transport: "ws",
+    reply: n => n === 1 ? [
+      { type: "response.output_item.done", output_index: 0, item: { ...reasoning, encrypted_content: null } },
+      { type: "response.output_item.done", output_index: 1, item: call },
+      { type: "response.completed", response: { id: "resp_1", output: [sealed, call] } },
+    ] : events(n),
+  });
+  const options = { model, promptCacheKey: "test-session", responsesLite: false };
+  const first = await provider.createResponse({ ...options, input: "first" });
+  assert.deepEqual(first.output, [sealed, call]);
+  const result = { type: "function_call_output", call_id: call.call_id, output: "done" };
+  await provider.createResponse({ ...options, input: [...frames[0].input, sealed, call, result] });
+  assert.equal(handshakes.length, 1);
+  assert.equal(frames[1].previous_response_id, first.id);
+  assert.deepEqual(frames[1].input, [result]);
+});
+
 it("restores done items when WS response.completed arrives with empty output and continues on the same socket", async t => {
   const doneItems: Item[] = [
     { type: "reasoning", id: "rs_ws_1", encrypted_content: "enc_ws_1", summary: [{ type: "summary_text", text: "plan" }] },

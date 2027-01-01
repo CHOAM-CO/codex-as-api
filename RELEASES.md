@@ -1,5 +1,9 @@
 # Release Notes
 
+## v1.2.2
+
+- Python, TypeScript and Rust now return and replay reasoning ciphertext when `encrypted_content` is `null` in `response.output_item.done` and a string in `response.completed`. Changes to existing ciphertext still fail validation.
+
 ## v1.2.1
 
 ### Native Responses empty completion output reconstruction (Python, TypeScript, and Rust)

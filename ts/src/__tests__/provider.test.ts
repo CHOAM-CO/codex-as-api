@@ -6237,6 +6237,53 @@ describe("Native /v1/responses parity", () => {
     });
   }
 
+  for (const source of [{}, { model: "gpt-5.4" }]) {
+    it(`emits and replays reasoning sealed at completion with${source.model ? "" : "out"} a done-only model`, async t => {
+      const authJsonPath = writeAuthFile();
+      t.after(() => fs.rmSync(path.dirname(authJsonPath), { recursive: true, force: true }));
+      const provider = testProvider({ authJsonPath });
+      const reasoning = { type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "Check" }] };
+      const done = { ...reasoning, ...source, encrypted_content: null };
+      const sealed = { ...reasoning, encrypted_content: "gAAAA_cipher" };
+      const message = { type: "message", role: "assistant", content: [{ type: "output_text", text: "OK" }] };
+      const events = [
+        { type: "response.output_item.done", output_index: 0, item: done },
+        { type: "response.output_item.done", output_index: 1, item: message },
+        { type: "response.completed", response: { id: "resp_1", output: [sealed, message] } },
+      ];
+      const inputs: unknown[] = [];
+      t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+        inputs.push(JSON.parse(init.body as string).input);
+        const reply = inputs.length === 1 ? events : [{ type: "response.completed", response: { id: "resp_2" } }];
+        return new Response(reply.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+      });
+
+      const stream = await provider.createResponsesStream({ model: "gpt-5.5", input: "hi", responsesLite: false });
+      const emitted = [];
+      for await (const event of stream) emitted.push(event);
+      const last = emitted.at(-1);
+      assert.equal(last?.type, "response.completed");
+      const completed = last.response as Record<string, unknown>;
+      assert.deepEqual(completed.output, [{ ...sealed, ...source }, message]);
+      await provider.createResponse({
+        model: source.model ?? "gpt-5.5", input: [], previousResponseId: completed.id as string, responsesLite: false,
+      });
+      assert.deepEqual(inputs[1], [...normalizeNativeResponsesInput("hi"), sealed, message]);
+    });
+  }
+
+  it("rejects changes to sealed ciphertext or the reasoning ID at completion", async () => {
+    const provider = testProvider();
+    const sealed = { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "cipher_b" };
+    for (const item of [{ ...sealed, encrypted_content: "cipher_a" }, { ...sealed, id: "rs_2", encrypted_content: null }]) {
+      provider["postSSE"] = async function* () {
+        yield { type: "response.output_item.done", item };
+        yield { type: "response.completed", response: { id: "conflict", output: [sealed] } };
+      };
+      await assert.rejects(provider.createResponse({ input: "hi" }), ChatGPTOAuthProtocolError);
+    }
+  });
+
   it("still rejects partial non-empty completed.output shorter than output_item.done", async () => {
     const provider = testProvider();
     const first = { type: "reasoning", id: "rs_partial", summary: [] };

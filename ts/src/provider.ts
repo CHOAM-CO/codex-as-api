@@ -1697,14 +1697,17 @@ export class ChatGPTOAuthProvider {
           committedOutput = completedOutput.slice();
           for (const [index, item] of done) {
             const completed = committedOutput[index];
+            const sealedAtCompletion = item.type === "reasoning" && item.encrypted_content === null
+              && typeof completed?.encrypted_content === "string";
             if (!completed || Object.entries(item).some(([key, value]) =>
               Object.hasOwn(completed, key)
-                ? !jsonEqual(completed[key], value)
+                ? !(sealedAtCompletion && key === "encrypted_content") && !jsonEqual(completed[key], value)
                 : !(item.type === "reasoning" && key === "model"))) {
               throw new ChatGPTOAuthProtocolError(`response.output disagrees with output_item.done at index ${index}`);
             }
             if (item.type === "reasoning" && item.model !== undefined && completed.model === undefined) {
               committedOutput[index] = copyJsonObject(completed, { model: item.model });
+              if (sealedAtCompletion) completedOutput[index] = committedOutput[index];
             }
           }
         } else {

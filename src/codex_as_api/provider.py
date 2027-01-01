@@ -1886,16 +1886,26 @@ class ChatGPTOAuthProvider:
                     committed_output = completed_output.copy()
                     for index, item in done.items():
                         completed = completed_output[index] if index < len(completed_output) else None
+                        sealed_at_completion = (
+                            item["type"] == "reasoning"
+                            and "encrypted_content" in item
+                            and item["encrypted_content"] is None
+                            and completed is not None
+                            and isinstance(completed.get("encrypted_content"), str)
+                        )
                         if completed is None or any(
                             not _json_equal(completed[key], value)
                             if key in completed else not (item["type"] == "reasoning" and key == "model")
                             for key, value in item.items()
+                            if not (sealed_at_completion and key == "encrypted_content")
                         ):
                             raise ChatGPTOAuthProtocolError(
                                 f"response.output disagrees with output_item.done at index {index}"
                             )
                         if item["type"] == "reasoning" and "model" in item and "model" not in completed:
                             committed_output[index] = {**completed, "model": item["model"]}
+                            if sealed_at_completion:
+                                completed_output[index] = committed_output[index]
                 else:
                     if done and max(done) >= len(done):
                         raise ChatGPTOAuthProtocolError("response.output_item.done has a gap in output_index")
